@@ -577,6 +577,17 @@ namespace rhi {
 		// value completes is reported (VkCheckListIdleLocked).
 		QueueHandle submittedQueue{};
 		uint64_t submittedProgress = 0;
+		// Counts the list's resets, so a link to one recording of it can tell that the list was recorded again since.
+		uint64_t recordingSerial = 0;
+		// Links between primaries and the secondaries they execute (ExecuteCommands), for the post-hang2 checks. A primary keeps
+		// the secondaries this recording executes; a secondary keeps the recordings of primaries that execute it. Under
+		// timelinesMutex.
+		struct ListLink {
+			CommandListHandle list{};
+			uint64_t serial = 0;  // the linked list's recordingSerial when linked
+		};
+		std::vector<ListLink> executedSecondaries;
+		std::vector<ListLink> executors;
 		std::array<char, 48> name{};  // SetName's, truncated
 		// A secondary (VK_COMMAND_BUFFER_LEVEL_SECONDARY, Device::CreateSecondaryCommandList).
 		bool secondary = false;

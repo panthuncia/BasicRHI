@@ -356,7 +356,8 @@ namespace rhi {
 				}
 				if (diagnostic.find("VUID-vkDestroyImage-image-01000") != std::string::npos
 					|| diagnostic.find("VUID-vkDestroyImageView-imageView-01026") != std::string::npos
-					|| diagnostic.find("VUID-vkDestroyBuffer-buffer-00922") != std::string::npos) {
+					|| diagnostic.find("VUID-vkDestroyBuffer-buffer-00922") != std::string::npos
+					|| diagnostic.find("Threading") != std::string::npos) {
 					void* frames[48]{};
 					const USHORT count = RtlCaptureStackBackTrace(1, 48, frames, nullptr);
 					diagnostic += "\n  stack:";
@@ -4515,34 +4516,127 @@ namespace rhi {
 		// timeline, so that value tells. Doing either to a pending list is invalid; the NVIDIA driver then spins in
 		// vkResetCommandBuffer (post-hang). So it is logged, with what the queue's pending submissions wait for. a_what names the
 		// call. timelinesMutex must be held.
-		static void VkCheckListIdleLocked(VulkanDevice* impl, const VulkanCommandList& list, const char* a_what) noexcept {
-			if (!list.submittedProgress) return;
-			try {
-				VulkanQueueState* queue = VkQueueStateForHandle(impl, list.submittedQueue);
-				if (!queue || !queue->hasProgress || queue->progressCompleted >= list.submittedProgress) return;
-				const VulkanTimeline* progress = VkTimelineState(impl, queue->progress);
-				uint64_t completed = 0;
-				if (!progress || vkGetSemaphoreCounterValue(impl->device, progress->semaphore, &completed) != VK_SUCCESS) return;
-				queue->progressCompleted = (std::max)(queue->progressCompleted, completed);
-				if (completed >= list.submittedProgress) return;
-				// A batch's signals are not updated at once: its own signal can read reached a moment before the progress one. Any
-				// signal of that submission reached means it completed.
-				const auto& log = queue->submitLog;
-				for (uint64_t index = log.count > VulkanSubmitLog::kEntries ? log.count - VulkanSubmitLog::kEntries : 0; index < log.count; ++index) {
-					const auto& entry = log.entries[index % VulkanSubmitLog::kEntries];
-					if (entry.progress != list.submittedProgress) continue;
-					for (uint8_t i = 0; i < entry.signalCount; ++i) {
-						const VulkanTimeline* timeline = VkTimelineState(impl, entry.signals[i].t);
-						uint64_t reached = 0;
-						if (timeline && timeline->semaphore != VK_NULL_HANDLE && vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &reached) == VK_SUCCESS &&
-							reached >= entry.signals[i].value)
-							return;
-					}
+		// The list's queue when its last submission may still run, with that queue's completed progress; null when it is done.
+		// timelinesMutex must be held.
+		static VulkanQueueState* VkListPendingQueueLocked(VulkanDevice* impl, const VulkanCommandList& list, uint64_t& a_completed) {
+			if (!list.submittedProgress) return nullptr;
+			VulkanQueueState* queue = VkQueueStateForHandle(impl, list.submittedQueue);
+			if (!queue || !queue->hasProgress || queue->progressCompleted >= list.submittedProgress) return nullptr;
+			const VulkanTimeline* progress = VkTimelineState(impl, queue->progress);
+			uint64_t completed = 0;
+			if (!progress || vkGetSemaphoreCounterValue(impl->device, progress->semaphore, &completed) != VK_SUCCESS) return nullptr;
+			queue->progressCompleted = (std::max)(queue->progressCompleted, completed);
+			if (completed >= list.submittedProgress) return nullptr;
+			// A batch's signals are not updated at once: its own signal can read reached a moment before the progress one. Any
+			// signal of that submission reached means it completed.
+			const auto& log = queue->submitLog;
+			for (uint64_t index = log.count > VulkanSubmitLog::kEntries ? log.count - VulkanSubmitLog::kEntries : 0; index < log.count; ++index) {
+				const auto& entry = log.entries[index % VulkanSubmitLog::kEntries];
+				if (entry.progress != list.submittedProgress) continue;
+				for (uint8_t i = 0; i < entry.signalCount; ++i) {
+					const VulkanTimeline* timeline = VkTimelineState(impl, entry.signals[i].t);
+					uint64_t reached = 0;
+					if (timeline && timeline->semaphore != VK_NULL_HANDLE && vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &reached) == VK_SUCCESS &&
+						reached >= entry.signals[i].value)
+						return nullptr;
 				}
+			}
+			a_completed = completed;
+			return queue;
+		}
+
+		static void VkCheckListIdleLocked(VulkanDevice* impl, const VulkanCommandList& list, const char* a_what) noexcept {
+			try {
+				uint64_t completed = 0;
+				VulkanQueueState* queue = VkListPendingQueueLocked(impl, list, completed);
+				if (!queue) return;
 				spdlog::critical("Vulkan command list '{}' is {} while its last submission is pending: queue family {} index {}, its progress {}, "
 					"completed {}, submitted {}. The queue's pending submissions follow",
 					list.name.data(), a_what, queue->familyIndex, queue->queueIndex, list.submittedProgress, completed, queue->progressSubmitted);
 				VkLogPendingSubmissionsLocked(impl, *queue, completed, spdlog::level::critical);
+			} catch (...) {
+			}
+		}
+
+		// A secondary is reset or freed only once no primary that executes it can still run: a pending primary that executes it
+		// keeps it pending. A primary reset after a secondary it executed was freed or recorded again is valid (the primary was
+		// invalid), but it is the pattern the post-hang2 hang points at in the driver, so it is counted. a_what names the call.
+		// timelinesMutex must be held.
+		static void VkCheckListLinksLocked(VulkanDevice* impl, VulkanCommandList& list, const char* a_what) noexcept {
+			try {
+				for (const auto& link : list.executors) {
+					const VulkanCommandList* primary = VkCommandListState(impl, link.list);
+					if (!primary || primary->recordingSerial != link.serial) continue;
+					uint64_t completed = 0;
+					if (VulkanQueueState* queue = VkListPendingQueueLocked(impl, *primary, completed)) {
+						spdlog::critical("Vulkan secondary '{}' is {} while primary '{}', which executes it, is pending: queue family {} index {}, its "
+							"progress {}, completed {}",
+							list.name.data(), a_what, primary->name.data(), queue->familyIndex, queue->queueIndex, primary->submittedProgress, completed);
+						VkLogPendingSubmissionsLocked(impl, *queue, completed, spdlog::level::critical);
+					}
+				}
+				for (const auto& link : list.executedSecondaries) {
+					const VulkanCommandList* secondary = VkCommandListState(impl, link.list);
+					if (secondary && secondary->recordingSerial == link.serial) continue;
+					static std::atomic<uint32_t> stale{ 0 };
+					const uint32_t count = stale.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (count <= 64 || count % 256 == 0)
+						spdlog::info("Vulkan primary '{}' is {} after a secondary it executed was {} ({} so far)", list.name.data(), a_what,
+							secondary ? "recorded again" : "freed", count);
+					break;
+				}
+			} catch (...) {
+			}
+			list.executors.clear();
+			list.executedSecondaries.clear();
+		}
+
+		// A timeline is destroyed only once no submission that names it can still run. Destroying it earlier is invalid; destroying it
+		// after its points read reached but before the queue's progress shows the submission done is valid, yet the driver may still
+		// track the submission through it (post-hang2). Both are logged, with the queue's pending submissions. timelinesMutex must be held.
+		static void VkCheckTimelineDestroyLocked(VulkanDevice* impl, TimelineHandle handle, const VulkanTimeline& timeline) noexcept {
+			try {
+				static std::atomic<uint32_t> destroyed{ 0 };
+				const uint32_t count = destroyed.fetch_add(1, std::memory_order_relaxed) + 1;
+				const auto names = submittrace::TimelineNames();
+				const auto name = names.find(handle.index);
+				const std::string label = name != names.end() ? name->second : std::string("?");
+				if (count <= 64 || count % 256 == 0)
+					spdlog::info("Vulkan timeline t{} '{}' destroyed on thread {} ({} so far)", handle.index, label, GetCurrentThreadId(), count);
+				uint64_t reached = 0;
+				if (timeline.semaphore == VK_NULL_HANDLE || vkGetSemaphoreCounterValue(impl->device, timeline.semaphore, &reached) != VK_SUCCESS) return;
+				if (!timeline.importedD3D12Fence && timeline.lastSubmittedSignalValue > reached)
+					spdlog::critical("Vulkan timeline t{} '{}' destroyed with a signal pending: at {}, last submitted {}", handle.index, label, reached,
+						timeline.lastSubmittedSignalValue);
+				for (auto& slot : impl->queues.slots) {
+					if (!slot.alive || !slot.obj.hasProgress) continue;
+					const VulkanTimeline* progress = VkTimelineState(impl, slot.obj.progress);
+					uint64_t completed = 0;
+					if (!progress || vkGetSemaphoreCounterValue(impl->device, progress->semaphore, &completed) != VK_SUCCESS) continue;
+					const auto& log = slot.obj.submitLog;
+					for (uint64_t index = log.count > VulkanSubmitLog::kEntries ? log.count - VulkanSubmitLog::kEntries : 0; index < log.count; ++index) {
+						const auto& entry = log.entries[index % VulkanSubmitLog::kEntries];
+						if (entry.progress <= completed) continue;
+						bool named = false, unreached = false;
+						for (uint8_t w = 0; w < entry.waitCount; ++w)
+							if (entry.waits[w].t.index == handle.index && entry.waits[w].t.generation == handle.generation) {
+								named = true;
+								unreached = unreached || reached < entry.waits[w].value;
+							}
+						for (uint8_t i = 0; i < entry.signalCount; ++i)
+							if (entry.signals[i].t.index == handle.index && entry.signals[i].t.generation == handle.generation) {
+								named = true;
+								unreached = unreached || reached < entry.signals[i].value;
+							}
+						if (!named) continue;
+						spdlog::log(unreached ? spdlog::level::critical : spdlog::level::warn,
+							"Vulkan timeline t{} '{}' destroyed while queue family {} index {} still runs a submission that names it (progress {}, "
+							"completed {}, the point {}reached). The queue's pending submissions follow",
+							handle.index, label, slot.obj.familyIndex, slot.obj.queueIndex, entry.progress, completed, unreached ? "not " : "");
+						VkLogPendingSubmissionsLocked(impl, slot.obj, completed, unreached ? spdlog::level::critical : spdlog::level::warn);
+						break;
+					}
+				}
 			} catch (...) {
 			}
 		}
@@ -7866,6 +7960,8 @@ namespace rhi {
 			{
 				const std::lock_guard lock(impl->timelinesMutex);
 				VkCheckListIdleLocked(impl, *commandListState, "reset");
+				VkCheckListLinksLocked(impl, *commandListState, "reset");
+				++commandListState->recordingSerial;
 			}
 			VkDestroyCommandListTransientQueryPools(impl, *commandListState);
 			commandListState->tracyGpuZoneStack.clear();
@@ -10887,6 +10983,20 @@ namespace rhi {
 				continuesOwnersRendering = continuesOwnersRendering || (!commandListState->passActive && secondaryState->continuesRendering);
 			}
 			vkCmdExecuteCommands(commandListState->commandBuffer, static_cast<uint32_t>(commandBuffers.size()), commandBuffers.data());
+			try {
+				const std::lock_guard lock(impl->timelinesMutex);
+				for (uint32_t index = 0; index < lists.size; ++index) {
+					VulkanCommandList* secondaryState = VkCommandListState(lists.data[index]);
+					commandListState->executedSecondaries.push_back({ lists.data[index]->GetHandle(), secondaryState->recordingSerial });
+					// Links to primaries recorded again or freed since are dropped, so a kept secondary's list stays short.
+					std::erase_if(secondaryState->executors, [&](const VulkanCommandList::ListLink& a_link) {
+						const VulkanCommandList* primary = VkCommandListState(impl, a_link.list);
+						return !primary || primary->recordingSerial != a_link.serial;
+					});
+					secondaryState->executors.push_back({ commandList->GetHandle(), commandListState->recordingSerial });
+				}
+			} catch (...) {
+			}
 			commandListState->boundPipeline = {};
 			commandListState->boundPipelineRecorded = false;
 			// Dynamic state is undefined too: the next pipeline that reads it sets the list's values again.
@@ -14190,6 +14300,11 @@ namespace rhi {
 
 			VkBarrierProbeRelease(*commandListState);
 			if (commandListState->commandBuffer != VK_NULL_HANDLE && !commandListState->adopted) {
+				{
+					const std::lock_guard lock(impl->timelinesMutex);
+					VkCheckListIdleLocked(impl, *commandListState, "freed");
+					VkCheckListLinksLocked(impl, *commandListState, "freed");
+				}
 				if (VulkanCommandAllocator* allocatorState = VkAllocatorState(impl, commandListState->allocatorHandle);
 					allocatorState && allocatorState->pool != VK_NULL_HANDLE && impl->device != VK_NULL_HANDLE) {
 					vkFreeCommandBuffers(impl->device, allocatorState->pool, 1, &commandListState->commandBuffer);
@@ -16962,6 +17077,7 @@ namespace rhi {
 			if (!timeline) {
 				return;
 			}
+			VkCheckTimelineDestroyLocked(impl, handle, *timeline);
 			if (timeline->semaphore != VK_NULL_HANDLE) {
 				vkDestroySemaphore(impl->device, timeline->semaphore, nullptr);
 			}
