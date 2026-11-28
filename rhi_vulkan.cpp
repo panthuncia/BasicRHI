@@ -7963,6 +7963,18 @@ namespace rhi {
 				VkCheckListLinksLocked(impl, *commandListState, "reset");
 				++commandListState->recordingSerial;
 			}
+			// A list still recording is ended before its reset. NVIDIA's driver has a race in vkResetCommandBuffer on a recording
+			// buffer (NVIDIA's guidance in Mesa MR 27220: begin, end, then reset). A pass this list began is closed first, since a
+			// buffer cannot end inside one.
+			if (commandListState->commandBuffer != VK_NULL_HANDLE && commandListState->isRecording) {
+				if (commandListState->passActive && !commandListState->continuesRendering) cl_endPass(commandList);
+				(void)vkEndCommandBuffer(commandListState->commandBuffer);
+				commandListState->isRecording = false;
+				static std::atomic<uint32_t> recordingResets{ 0 };
+				const uint32_t count = recordingResets.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (count <= 16 || count % 256 == 0)
+					spdlog::info("Vulkan command list '{}' was still recording at its reset: ended first ({} so far)", commandListState->name.data(), count);
+			}
 			VkDestroyCommandListTransientQueryPools(impl, *commandListState);
 			commandListState->tracyGpuZoneStack.clear();
 			commandListState->tracyGpuZoneEvents.clear();
