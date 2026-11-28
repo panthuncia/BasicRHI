@@ -922,6 +922,22 @@ namespace rhi {
 			std::array<RetiredBuffer, 4096> entries{};
 			uint64_t next = 0;
 		} retiredBuffers;
+		// The last images destroyed with memory BasicRHI bound (placed or committed), for the fault report: a write in one is a
+		// use after free, and with the live images it shows which image, or which unbound gap, a faulting address is in.
+		struct RetiredImage {
+			VkDeviceMemory memory = VK_NULL_HANDLE;
+			uint64_t offset = 0;
+			uint64_t size = 0;
+			int64_t ticks = 0;  // QueryPerformanceCounter
+			uint32_t width = 0;
+			uint32_t height = 0;
+			std::array<char, 48> name{};
+		};
+		struct RetiredImageRing {
+			std::mutex mutex;
+			std::array<RetiredImage, 2048> entries{};
+			uint64_t next = 0;
+		} retiredImages;
 		// VK_EXT_device_address_binding_report events (with crash markers): every bind and unbind of GPU addresses
 		// to images, buffers and memory, for the fault report. A read in an unbound range names the freed object.
 		struct AddressBinding {

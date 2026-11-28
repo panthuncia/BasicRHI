@@ -4298,6 +4298,99 @@ namespace rhi {
 						}
 					}
 				}
+				{
+					// The images BasicRHI placed in the memory that holds the address. The driver reports an image's bind with its
+					// memory's whole range, so the events above cannot say which image, or which unbound gap, the address is in.
+					// The memory's address comes from its newest bind event; each image's range is its offset and size in it.
+					std::unordered_map<uint64_t, uint64_t> memoryBase;
+					{
+						auto& ring = impl->addressBindings;
+						std::unique_lock lock(ring.mutex, std::try_to_lock);
+						if (lock.owns_lock() && !ring.entries.empty()) {
+							const uint64_t count = (std::min<uint64_t>)(ring.next, ring.entries.size());
+							std::unordered_set<uint64_t> seen;
+							for (uint64_t k = 0; k < count; ++k) {
+								const auto& e = ring.entries[(ring.next - 1 - k) % ring.entries.size()];
+								if (e.objectType != VK_OBJECT_TYPE_DEVICE_MEMORY || !seen.insert(e.handle).second)
+									continue;
+								if (e.bound && a >= e.address && a - e.address < e.size)
+									memoryBase.emplace(e.handle, e.address);
+							}
+						}
+					}
+					LARGE_INTEGER now{}, frequency{};
+					QueryPerformanceCounter(&now);
+					QueryPerformanceFrequency(&frequency);
+					const auto msAgo = [&](int64_t ticks) {
+						return frequency.QuadPart ? 1000.0 * double(now.QuadPart - ticks) / double(frequency.QuadPart) : 0.0;
+					};
+					if (memoryBase.empty()) {
+						spdlog::error("Vulkan fault attribution: no live memory's bind event holds the address; images not checked");
+					} else {
+						std::shared_lock lock(impl->resources.mutex, std::try_to_lock);
+						if (!lock.owns_lock()) {
+							spdlog::error("Vulkan fault attribution: the resource registry is locked; placed images not checked");
+						} else {
+							for (const auto& [memoryHandle, base] : memoryBase) {
+								struct Placed {
+									uint64_t start = 0, size = 0;
+									const VulkanResource* resource = nullptr;
+								};
+								std::vector<Placed> placed;
+								for (const auto& slot : impl->resources.slots) {
+									const auto& res = slot.obj;
+									if (!slot.alive || res.image == VK_NULL_HANDLE || reinterpret_cast<uint64_t>(res.memory) != memoryHandle)
+										continue;
+									VkMemoryRequirements requirements{};
+									vkGetImageMemoryRequirements(impl->device, res.image, &requirements);
+									placed.push_back({ base + res.memoryOffset, requirements.size, &res });
+								}
+								std::sort(placed.begin(), placed.end(), [](const Placed& l, const Placed& r) { return l.start < r.start; });
+								const Placed* below = nullptr;
+								const Placed* above = nullptr;
+								bool inside = false;
+								for (const auto& p : placed) {
+									if (a >= p.start && a - p.start < p.size) {
+										inside = true;
+										spdlog::error("Vulkan fault attribution: live image '{}' ({}x{}x{}, {} mips, format {}) at memory 0x{:x} offset 0x{:x}, "
+											"0x{:x} bytes: {}", p.resource->name.data(), p.resource->width, p.resource->height, p.resource->depthOrLayers,
+											p.resource->mipLevels, static_cast<int>(p.resource->format), memoryHandle, p.start - base, p.size, where(p.start, p.size));
+									}
+									if (p.start + p.size <= a && (!below || p.start + p.size > below->start + below->size))
+										below = &p;
+									if (p.start > a && (!above || p.start < above->start))
+										above = &p;
+								}
+								spdlog::error("Vulkan fault attribution: memory 0x{:x} at 0x{:x} holds {} live images; the address is at offset 0x{:x}{}", memoryHandle,
+									base, placed.size(), a - base, inside ? "" : ", in no live image (an unbound gap)");
+								for (const Placed* p : { below, above })
+									if (p)
+										spdlog::error("Vulkan fault attribution: nearest live image {} in it: '{}' ({}x{}x{}, {} mips, format {}) at offset 0x{:x}, "
+											"0x{:x} bytes: {}", p == below ? "below" : "above", p->resource->name.data(), p->resource->width, p->resource->height,
+											p->resource->depthOrLayers, p->resource->mipLevels, static_cast<int>(p->resource->format), p->start - base, p->size,
+											where(p->start, p->size));
+							}
+						}
+						auto& ring = impl->retiredImages;
+						std::unique_lock ringLock(ring.mutex, std::try_to_lock);
+						if (ringLock.owns_lock()) {
+							uint32_t logged = 0;
+							const uint64_t count = (std::min<uint64_t>)(ring.next, ring.entries.size());
+							for (uint64_t k = 0; k < count && logged < 16; ++k) {
+								const auto& e = ring.entries[(ring.next - 1 - k) % ring.entries.size()];
+								const auto found = memoryBase.find(reinterpret_cast<uint64_t>(e.memory));
+								if (found == memoryBase.end() || !nextTo(found->second + e.offset, e.size))
+									continue;
+								++logged;
+								spdlog::error("Vulkan fault attribution: destroyed image '{}' ({}x{}) at memory 0x{:x} offset 0x{:x}, 0x{:x} bytes, {:.1f} ms "
+									"before the report: {}", e.name.data(), e.width, e.height, found->first, e.offset, e.size, msAgo(e.ticks),
+									where(found->second + e.offset, e.size));
+							}
+							if (!logged)
+								spdlog::error("Vulkan fault attribution: none of the last {} destroyed images in that memory covers or neighbours the address", count);
+						}
+					}
+				}
 			} catch (...) {
 			}
 		}
@@ -14036,6 +14129,17 @@ namespace rhi {
 					const std::scoped_lock ringLock(ring.mutex);
 					ring.entries[ring.next++ % ring.entries.size()] = { resource->deviceAddress, resource->bufferSize,
 						(uint64_t(handle.generation) << 32) | handle.index, resource->ownsBuffer, resource->name };
+				}
+				// So does an image with memory BasicRHI bound: a later write in its range is a use after free.
+				if (resource->image != VK_NULL_HANDLE && resource->memory != VK_NULL_HANDLE && resource->ownsImage) {
+					VkMemoryRequirements requirements{};
+					vkGetImageMemoryRequirements(impl->device, resource->image, &requirements);
+					LARGE_INTEGER now{};
+					QueryPerformanceCounter(&now);
+					auto& ring = impl->retiredImages;
+					const std::scoped_lock ringLock(ring.mutex);
+					ring.entries[ring.next++ % ring.entries.size()] = { resource->memory, resource->memoryOffset, requirements.size, now.QuadPart,
+						resource->width, resource->height, resource->name };
 				}
 				VkDestroyResource(impl, *resource);
 			}
