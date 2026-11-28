@@ -1812,6 +1812,37 @@ namespace rhi {
 		// Pipelines and queries too: driver memory neither DXVK's nor ORG's allocator sees.
 		static std::atomic<int64_t> g_liveCommandPools{ 0 }, g_liveCommandBuffers{ 0 }, g_loggedCommandPools{ 0 };
 		static std::atomic<int64_t> g_livePipelines{ 0 }, g_loggedPipelines{ 0 }, g_liveQueryPools{ 0 }, g_liveQueries{ 0 };
+		// Driver calls made so far (vulkan::GetDriverCallCounts).
+		struct VulkanDriverCalls {
+			std::atomic<uint64_t> commandBufferResets{ 0 }, commandBuffersFreed{ 0 }, commandPoolsDestroyed{ 0 }, pipelinesDestroyed{ 0 },
+				queryPoolsDestroyed{ 0 }, descriptorPoolsDestroyed{ 0 }, semaphoresDestroyed{ 0 }, resourcesDestroyed{ 0 }, memoryFreed{ 0 };
+		};
+		static VulkanDriverCalls g_driverCalls;
+
+		// Resets in progress, a slot per thread, so the hang report can name a reset that never returns and the submission the list last
+		// ran in. Written by the resetting thread only; the report reads them without a lock.
+		struct VulkanResetInProgress {
+			std::atomic<uint32_t> thread{ 0 };
+			std::atomic<const void*> device{ nullptr };
+			std::atomic<const char*> list{ nullptr };  // the list's name, which lives as long as the list
+			std::atomic<uint32_t> queueIndex{ 0 }, queueGeneration{ 0 };
+			std::atomic<uint64_t> progress{ 0 };  // its last submission's queue progress value (0: never submitted)
+			std::atomic<int64_t> since{ 0 };      // steady_clock ticks when the reset began; 0 while none runs
+		};
+		static std::array<VulkanResetInProgress, 128> g_resetsInProgress;
+		// The calling thread's slot, claimed at its first reset. Null once every slot is taken (the reset is then not reported).
+		static VulkanResetInProgress* VkResetSlot() noexcept {
+			thread_local VulkanResetInProgress* slot = [] () -> VulkanResetInProgress* {
+				const uint32_t self = static_cast<uint32_t>(GetCurrentThreadId());
+				for (auto& candidate : g_resetsInProgress) {
+					uint32_t expected = 0;
+					if (candidate.thread.compare_exchange_strong(expected, self, std::memory_order_acq_rel)) return &candidate;
+				}
+				return nullptr;
+			}();
+			return slot;
+		}
+		static void CountDriverCall(std::atomic<uint64_t>& counter) noexcept { counter.fetch_add(1, std::memory_order_relaxed); }
 		// Scratch pages alive, held by lists or pooled (CommandMemoryFeatureInfo): emulated root constants' and DGC preprocess pages.
 		static std::atomic<int64_t> g_scratchPages{ 0 }, g_scratchBytes{ 0 }, g_dgcPages{ 0 }, g_dgcBytes{ 0 };
 		static void LogDriverObjects() noexcept {
@@ -1972,6 +2003,7 @@ namespace rhi {
 				}
 			}
 			vkFreeMemory(device, memory, nullptr);
+			CountDriverCall(g_driverCalls.memoryFreed);
 		}
 		// BASICRHI_DEVICE_MEMORY_REPORT=1: the driver's own device memory by object type (VK_EXT_device_memory_report), logged with
 		// the live memory. It covers what no vkAllocateMemory shows: command pools, pipelines, query pools, the swap chain.
@@ -3637,6 +3669,7 @@ namespace rhi {
 			if (pipeline.pipeline != VK_NULL_HANDLE) {
 				vkDestroyPipeline(impl->device, pipeline.pipeline, nullptr);
 				NotePipelines(-1);
+				CountDriverCall(g_driverCalls.pipelinesDestroyed);
 			}
 			if (pipeline.layout != VK_NULL_HANDLE) {
 				vkDestroyPipelineLayout(impl->device, pipeline.layout, nullptr);
@@ -3657,6 +3690,7 @@ namespace rhi {
 				for (VkQueryPool queryPool : commandList.transientQueryPools) {
 					if (queryPool != VK_NULL_HANDLE) {
 						vkDestroyQueryPool(impl->device, queryPool, nullptr);
+						CountDriverCall(g_driverCalls.queryPoolsDestroyed);
 					}
 				}
 			}
@@ -3685,6 +3719,7 @@ namespace rhi {
 			// Descriptor-sets model: the pool frees the heap's set with it.
 			if (heap.descriptorPool != VK_NULL_HANDLE) {
 				vkDestroyDescriptorPool(impl->device, heap.descriptorPool, nullptr);
+				CountDriverCall(g_driverCalls.descriptorPoolsDestroyed);
 			}
 
 			heap.descriptorPool = VK_NULL_HANDLE;
@@ -4455,7 +4490,9 @@ namespace rhi {
 		// A queue's submissions past its completed progress, oldest first, each with what it waits for. A wait past its timeline's
 		// completed value holds the queue; one past every signal submitted so far waits for work nobody has submitted yet.
 		// timelinesMutex must be held. Returns the lines logged.
-		static uint32_t VkLogPendingSubmissionsLocked(VulkanDevice* impl, const VulkanQueueState& queue, uint64_t completed, spdlog::level::level_enum level) noexcept {
+		// only: log just the submission that signalled this progress value, pending or not.
+		static uint32_t VkLogPendingSubmissionsLocked(VulkanDevice* impl, const VulkanQueueState& queue, uint64_t completed, spdlog::level::level_enum level,
+			uint64_t only = 0) noexcept {
 			uint32_t lines = 0;
 			try {
 				const auto names = submittrace::TimelineNames();
@@ -4478,9 +4515,9 @@ namespace rhi {
 				const uint64_t first = log.count > VulkanSubmitLog::kEntries ? log.count - VulkanSubmitLog::kEntries : 0;
 				for (uint64_t index = first; index < log.count; ++index) {
 					const auto& entry = log.entries[index % VulkanSubmitLog::kEntries];
-					if (entry.progress <= completed) continue;
-					std::string text = std::format("Vulkan queue family {} index {}: pending {} (progress {}) on thread {}, {} lists, waits:", queue.familyIndex,
-						queue.queueIndex, entry.kind, entry.progress, entry.thread, entry.lists);
+					if (only ? entry.progress != only : entry.progress <= completed) continue;
+					std::string text = std::format("Vulkan queue family {} index {}: {} {} (progress {}) on thread {}, {} lists, waits:", queue.familyIndex,
+						queue.queueIndex, entry.progress <= completed ? "completed" : "pending", entry.kind, entry.progress, entry.thread, entry.lists);
 					for (uint8_t w = 0; w < entry.waitCount; ++w) text += describe(entry.waits[w], true);
 					text += "; signals:";
 					for (uint8_t i = 0; i < entry.signalCount; ++i) text += describe(entry.signals[i], false);
@@ -5878,6 +5915,8 @@ namespace rhi {
 				resource.mapRefCount = 0;
 			}
 
+			if ((resource.ownsBuffer && resource.buffer != VK_NULL_HANDLE) || (resource.ownsImage && resource.image != VK_NULL_HANDLE))
+				CountDriverCall(g_driverCalls.resourcesDestroyed);
 			if (resource.ownsBuffer && resource.buffer != VK_NULL_HANDLE) {
 				vkDestroyBuffer(impl->device, resource.buffer, nullptr);
 			}
@@ -7260,6 +7299,7 @@ namespace rhi {
 				(void)vkWaitSemaphores(impl->device, &waitInfo, UINT64_MAX);
 				lock.lock();
 				vkDestroySemaphore(impl->device, semaphore, nullptr);
+				CountDriverCall(g_driverCalls.semaphoresDestroyed);
 			}
 			impl->timelines.free(queueState.progress);
 			queueState.hasProgress = false;
@@ -7987,6 +8027,7 @@ namespace rhi {
 						oldAllocator && oldAllocator->pool != VK_NULL_HANDLE) {
 						vkFreeCommandBuffers(impl->device, oldAllocator->pool, 1, &commandListState->commandBuffer);
 						g_liveCommandBuffers.fetch_sub(1, std::memory_order_relaxed);
+						CountDriverCall(g_driverCalls.commandBuffersFreed);
 					}
 					commandListState->commandBuffer = VK_NULL_HANDLE;
 				}
@@ -8000,8 +8041,19 @@ namespace rhi {
 				commandListState->commandBuffer = newCommandBuffer;
 			}
 			else {
+				VulkanResetInProgress* inProgress = VkResetSlot();
+				if (inProgress) {
+					inProgress->device.store(impl, std::memory_order_relaxed);
+					inProgress->list.store(commandListState->name.data(), std::memory_order_relaxed);
+					inProgress->queueIndex.store(commandListState->submittedQueue.index, std::memory_order_relaxed);
+					inProgress->queueGeneration.store(commandListState->submittedQueue.generation, std::memory_order_relaxed);
+					inProgress->progress.store(commandListState->submittedProgress, std::memory_order_relaxed);
+					inProgress->since.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
+				}
 				const VkResult resetResult = vkResetCommandBuffer(commandListState->commandBuffer,
 					ReleaseCommandMemoryOnReset() ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0);
+				if (inProgress) inProgress->since.store(0, std::memory_order_release);
+				CountDriverCall(g_driverCalls.commandBufferResets);
 				if (resetResult != VK_SUCCESS) {
 					spdlog::error("Vulkan command list reset failed with VkResult {}", static_cast<int>(resetResult));
 					return;
@@ -14321,6 +14373,7 @@ namespace rhi {
 					allocatorState && allocatorState->pool != VK_NULL_HANDLE && impl->device != VK_NULL_HANDLE) {
 					vkFreeCommandBuffers(impl->device, allocatorState->pool, 1, &commandListState->commandBuffer);
 					g_liveCommandBuffers.fetch_sub(1, std::memory_order_relaxed);
+					CountDriverCall(g_driverCalls.commandBuffersFreed);
 				}
 			}
 
@@ -16728,6 +16781,7 @@ namespace rhi {
 				VkNotePoolSite(allocatorState->pool, false);
 				vkDestroyCommandPool(impl->device, allocatorState->pool, nullptr);
 				NoteCommandPools(-1);
+				CountDriverCall(g_driverCalls.commandPoolsDestroyed);
 			}
 
 			impl->allocators.free(allocator->GetHandle());
@@ -17092,6 +17146,7 @@ namespace rhi {
 			VkCheckTimelineDestroyLocked(impl, handle, *timeline);
 			if (timeline->semaphore != VK_NULL_HANDLE) {
 				vkDestroySemaphore(impl->device, timeline->semaphore, nullptr);
+				CountDriverCall(g_driverCalls.semaphoresDestroyed);
 			}
 			impl->timelines.free(handle);
 		}
@@ -17472,6 +17527,7 @@ namespace rhi {
 			}
 			if (queryPool->pool != VK_NULL_HANDLE) {
 				vkDestroyQueryPool(impl->device, queryPool->pool, nullptr);
+				CountDriverCall(g_driverCalls.queryPoolsDestroyed);
 				g_liveQueryPools.fetch_sub(1, std::memory_order_relaxed);
 				g_liveQueries.fetch_sub(queryPool->count, std::memory_order_relaxed);
 			}
@@ -21282,10 +21338,58 @@ namespace rhi {
 			return state;
 		}
 
+		DriverCallCounts GetDriverCallCounts() noexcept {
+			const auto read = [](const std::atomic<uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
+			DriverCallCounts counts;
+			counts.commandBufferResets = read(g_driverCalls.commandBufferResets);
+			counts.commandBuffersFreed = read(g_driverCalls.commandBuffersFreed);
+			counts.commandPoolsDestroyed = read(g_driverCalls.commandPoolsDestroyed);
+			counts.pipelinesDestroyed = read(g_driverCalls.pipelinesDestroyed);
+			counts.queryPoolsDestroyed = read(g_driverCalls.queryPoolsDestroyed);
+			counts.descriptorPoolsDestroyed = read(g_driverCalls.descriptorPoolsDestroyed);
+			counts.semaphoresDestroyed = read(g_driverCalls.semaphoresDestroyed);
+			counts.resourcesDestroyed = read(g_driverCalls.resourcesDestroyed);
+			counts.memoryFreed = read(g_driverCalls.memoryFreed);
+			return counts;
+		}
+
+		// Resets that have run for a second or more: the list, and the submission it last ran in with that submission's waits and signals.
+		static uint32_t VkLogLongResets(VulkanDevice* impl) noexcept {
+			uint32_t lines = 0;
+			try {
+				const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+				const auto second = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(1)).count();
+				const std::lock_guard lock(impl->timelinesMutex);
+				for (const auto& slot : g_resetsInProgress) {
+					const auto since = slot.since.load(std::memory_order_acquire);
+					if (!since || now - since < second || slot.device.load(std::memory_order_relaxed) != impl) continue;
+					const char* name = slot.list.load(std::memory_order_relaxed);
+					const uint64_t progress = slot.progress.load(std::memory_order_relaxed);
+					const QueueHandle handle{ slot.queueIndex.load(std::memory_order_relaxed), slot.queueGeneration.load(std::memory_order_relaxed) };
+					const VulkanQueueState* queue = progress ? VkQueueStateForHandle(impl, handle) : nullptr;
+					uint64_t completed = 0;
+					if (queue && queue->hasProgress)
+						if (const VulkanTimeline* timeline = VkTimelineState(impl, queue->progress))
+							(void)vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &completed);
+					spdlog::critical("Vulkan: thread {} has been in vkResetCommandBuffer for {:.1f} s on list '{}'; its last submission: {}",
+						slot.thread.load(std::memory_order_relaxed),
+						std::chrono::duration<double>(std::chrono::steady_clock::duration(now - since)).count(), name ? name : "?",
+						!progress ? std::string("none")
+						: queue ? std::format("queue family {} index {}, progress {} (the queue completed {})", queue->familyIndex, queue->queueIndex, progress, completed)
+								: std::format("progress {} on a queue that is gone", progress));
+					++lines;
+					if (queue && VkLogPendingSubmissionsLocked(impl, *queue, completed, spdlog::level::critical, progress) == 0)
+						spdlog::critical("Vulkan: that submission is older than the queue's last {} in its log", VulkanSubmitLog::kEntries);
+				}
+			} catch (...) {
+			}
+			return lines;
+		}
+
 		uint32_t DumpCrashDiagnostics(Device device, bool deviceLost) noexcept {
 			if (!device || device.vt != &g_vkdevvt || !device.impl) return 0;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
-			const uint32_t pending = deviceLost ? 0 : VkLogPendingSubmissions(impl, spdlog::level::critical);
+			const uint32_t pending = deviceLost ? 0 : VkLogPendingSubmissions(impl, spdlog::level::critical) + VkLogLongResets(impl);
 			return pending + VkDumpCrashMarkers(impl, deviceLost);
 		}
 

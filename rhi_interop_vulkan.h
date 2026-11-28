@@ -242,6 +242,21 @@ namespace rhi::vulkan {
     /// @return The number of marker lines logged; 0 when crash markers are off.
     uint32_t DumpCrashDiagnostics(rhi::Device device, bool deviceLost) noexcept;
 
+    /// Driver calls made so far, every Vulkan device together. The difference over a window shows what ran in it: a
+    /// graph teardown on one thread against the command buffer resets on the others, say.
+    struct DriverCallCounts {
+        uint64_t commandBufferResets = 0;
+        uint64_t commandBuffersFreed = 0;
+        uint64_t commandPoolsDestroyed = 0;
+        uint64_t pipelinesDestroyed = 0;
+        uint64_t queryPoolsDestroyed = 0;
+        uint64_t descriptorPoolsDestroyed = 0;
+        uint64_t semaphoresDestroyed = 0;
+        uint64_t resourcesDestroyed = 0;  // buffers and images
+        uint64_t memoryFreed = 0;
+    };
+    DriverCallCounts GetDriverCallCounts() noexcept;
+
     // Non-owning import of a host image. currentLayout is the layout the image is in
     // when BasicRHI first uses it; the host keeps ownership of image and memory.
     struct ImportedImageDesc {
