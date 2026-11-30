@@ -84,6 +84,11 @@ namespace rhi {
 		// avoids priority inversion if a short writer is preempted.
 		mutable std::shared_mutex mutex;
 
+		VulkanRegistry() = default;
+		VulkanRegistry(const VulkanRegistry&) = delete;
+		VulkanRegistry& operator=(const VulkanRegistry&) = delete;
+		~VulkanRegistry() { FreeIndex(); }
+
 		HandleT alloc(const T& value) {
 			const std::scoped_lock lock(mutex);
 			if (!freelist.empty()) {
@@ -91,13 +96,15 @@ namespace rhi {
 				freelist.pop_back();
 				auto& slot = slots[index];
 				slot.obj = value;
-				slot.alive = true;
-				++slot.generation;
+				// The generation before alive: a reader that sees the slot alive sees its new generation (get).
+				std::atomic_ref(slot.generation).store(slot.generation + 1, std::memory_order_relaxed);
+				std::atomic_ref(slot.alive).store(true, std::memory_order_release);
 				return HandleT{ index, slot.generation };
 			}
 
 			const uint32_t index = static_cast<uint32_t>(slots.size());
 			slots.push_back({ value, 1u, true });
+			Publish(index, &slots.back());
 			return HandleT{ index, 1u };
 		}
 
@@ -115,7 +122,7 @@ namespace rhi {
 					return;
 				}
 
-				slot.alive = false;
+				std::atomic_ref(slot.alive).store(false, std::memory_order_relaxed);
 				using std::swap;
 				swap(retired, slot.obj);
 				freelist.push_back(index);
@@ -124,40 +131,70 @@ namespace rhi {
 			// registry's exclusive critical section.
 		}
 
+		// Lock-free for every slot the index holds: the recording threads look handles up per command, and a shared lock's
+		// atomic word moved between their cores on every call. Slots past the index's capacity take the lock.
 		T* get(HandleT handle) {
-			const std::shared_lock lock(mutex);
-			const uint32_t index = handle.index;
-			if (index >= slots.size()) {
+			VulkanSlot<T>* slot = Find(handle.index);
+			if (!slot) {
 				return nullptr;
 			}
-
-			auto& slot = slots[index];
-			if (!slot.alive || slot.generation != handle.generation) {
+			if (!std::atomic_ref(slot->alive).load(std::memory_order_acquire) ||
+				std::atomic_ref(slot->generation).load(std::memory_order_relaxed) != handle.generation) {
 				return nullptr;
 			}
-
-			return &slot.obj;
+			return &slot->obj;
 		}
 
 		const T* get(HandleT handle) const {
-			const std::shared_lock lock(mutex);
-			const uint32_t index = handle.index;
-			if (index >= slots.size()) {
-				return nullptr;
-			}
-
-			const auto& slot = slots[index];
-			if (!slot.alive || slot.generation != handle.generation) {
-				return nullptr;
-			}
-
-			return &slot.obj;
+			return const_cast<VulkanRegistry*>(this)->get(handle);
 		}
 
 		void clear() {
 			const std::scoped_lock lock(mutex);
+			FreeIndex();
 			slots.clear();
 			freelist.clear();
+		}
+
+	private:
+		// The index: chunks of slot pointers that never move (a deque's elements keep their address when it grows). Readers take
+		// no lock: published bounds the indices whose pointers are written. Written under mutex.
+		static constexpr uint32_t kChunkBits = 12;
+		static constexpr uint32_t kChunkSize = 1u << kChunkBits;
+		static constexpr uint32_t kChunks = 1024;
+		std::array<std::atomic<VulkanSlot<T>**>, kChunks> chunks{};
+		std::atomic<uint32_t> published{ 0 };
+
+		void Publish(uint32_t index, VulkanSlot<T>* slot) {
+			const uint32_t chunk = index >> kChunkBits;
+			if (chunk >= kChunks) {
+				return;  // past the index: get() takes the lock for it
+			}
+			VulkanSlot<T>** pointers = chunks[chunk].load(std::memory_order_relaxed);
+			if (!pointers) {
+				pointers = new VulkanSlot<T>*[kChunkSize]{};
+				chunks[chunk].store(pointers, std::memory_order_release);
+			}
+			pointers[index & (kChunkSize - 1)] = slot;
+			published.store(index + 1, std::memory_order_release);
+		}
+
+		VulkanSlot<T>* Find(uint32_t index) {
+			if (index < published.load(std::memory_order_acquire)) {
+				return chunks[index >> kChunkBits].load(std::memory_order_acquire)[index & (kChunkSize - 1)];
+			}
+			if ((index >> kChunkBits) < kChunks) {
+				return nullptr;  // never allocated
+			}
+			const std::shared_lock lock(mutex);
+			return index < slots.size() ? &slots[index] : nullptr;
+		}
+
+		void FreeIndex() {
+			published.store(0, std::memory_order_release);
+			for (auto& chunk : chunks) {
+				delete[] chunk.exchange(nullptr, std::memory_order_acq_rel);
+			}
 		}
 	};
 

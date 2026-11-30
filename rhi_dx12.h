@@ -668,15 +668,24 @@ namespace rhi {
 		// a preempted writer cannot make all recording workers spin and starve it.
 		std::shared_mutex mutex;
 
+		Registry() = default;
+		Registry(const Registry&) = delete;
+		Registry& operator=(const Registry&) = delete;
+		~Registry() { FreeIndex(); }
+
 		HandleT alloc(const T& v) {
 			std::lock_guard lock(mutex);
 			if (!freelist.empty()) {
 				const uint32_t i = freelist.back(); freelist.pop_back();
-				auto& s = slots[i]; s.obj = v; s.alive = true; ++s.generation;
+				auto& s = slots[i]; s.obj = v;
+				// The generation before alive: a reader that sees the slot alive sees its new generation (get).
+				std::atomic_ref(s.generation).store(s.generation + 1, std::memory_order_relaxed);
+				std::atomic_ref(s.alive).store(true, std::memory_order_release);
 				return HandleT{ i, s.generation };
 			}
 			const uint32_t i = (uint32_t)slots.size();
 			slots.push_back({ v, 1u, true });
+			Publish(i, &slots.back());
 			return HandleT{ i, 1u };
 		}
 
@@ -688,7 +697,7 @@ namespace rhi {
 				if (i >= slots.size()) return;
 				auto& s = slots[i];
 				if (!s.alive || s.generation != h.generation) return;
-				s.alive = false;
+				std::atomic_ref(s.alive).store(false, std::memory_order_relaxed);
 				using std::swap;
 				swap(retired, s.obj);
 				freelist.push_back(i);
@@ -697,25 +706,57 @@ namespace rhi {
 			// releasing the registry so unrelated recording reads never wait on it.
 		}
 
+		// Lock-free for every slot the index holds: the recording threads look handles up per command, and a shared lock's
+		// atomic word moved between their cores on every call. Slots past the index's capacity take the lock.
 		T* get(HandleT h) {
-			T* result = nullptr;
-			{
-				std::shared_lock lock(mutex);
-				uint32_t i = h.index;
-				if (i < slots.size()) {
-					auto& s = slots[i];
-					if (s.alive && s.generation == h.generation) result = &s.obj;
-				}
-			}
-			return result;
+			Slot<T>* s = Find(h.index);
+			if (!s) return nullptr;
+			if (!std::atomic_ref(s->alive).load(std::memory_order_acquire) ||
+				std::atomic_ref(s->generation).load(std::memory_order_relaxed) != h.generation)
+				return nullptr;
+			return &s->obj;
 		}
 
 		void clear() {
 			std::lock_guard lock(mutex);
+			FreeIndex();
 			slots.clear();
 			freelist.clear();
 		}
 
+	private:
+		// The index: chunks of slot pointers that never move (a deque's elements keep their address when it grows). Readers take
+		// no lock: published bounds the indices whose pointers are written. Written under mutex.
+		static constexpr uint32_t kChunkBits = 12;
+		static constexpr uint32_t kChunkSize = 1u << kChunkBits;
+		static constexpr uint32_t kChunks = 1024;
+		std::array<std::atomic<Slot<T>**>, kChunks> chunks{};
+		std::atomic<uint32_t> published{ 0 };
+
+		void Publish(uint32_t i, Slot<T>* s) {
+			const uint32_t chunk = i >> kChunkBits;
+			if (chunk >= kChunks) return;  // past the index: get() takes the lock for it
+			Slot<T>** pointers = chunks[chunk].load(std::memory_order_relaxed);
+			if (!pointers) {
+				pointers = new Slot<T>*[kChunkSize]{};
+				chunks[chunk].store(pointers, std::memory_order_release);
+			}
+			pointers[i & (kChunkSize - 1)] = s;
+			published.store(i + 1, std::memory_order_release);
+		}
+
+		Slot<T>* Find(uint32_t i) {
+			if (i < published.load(std::memory_order_acquire))
+				return chunks[i >> kChunkBits].load(std::memory_order_acquire)[i & (kChunkSize - 1)];
+			if ((i >> kChunkBits) < kChunks) return nullptr;  // never allocated
+			std::shared_lock lock(mutex);
+			return i < slots.size() ? &slots[i] : nullptr;
+		}
+
+		void FreeIndex() {
+			published.store(0, std::memory_order_release);
+			for (auto& chunk : chunks) delete[] chunk.exchange(nullptr, std::memory_order_acq_rel);
+		}
 	};
 
 	/**
