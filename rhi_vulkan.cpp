@@ -11482,6 +11482,12 @@ namespace rhi {
 			return TimelinePoint{ swapchainState->acquireTimeline, swapchainState->acquireValue };
 		}
 
+		static void sc_extent(Swapchain* swapchain, uint32_t* width, uint32_t* height) noexcept {
+			const VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
+			if (width) *width = swapchainState ? swapchainState->width : 0;
+			if (height) *height = swapchainState ? swapchainState->height : 0;
+		}
+
 		static Result sc_waitForPresent(Swapchain* swapchain, uint64_t presentId, uint64_t timeoutNs) noexcept {
 			auto* impl = swapchain ? static_cast<VulkanDevice*>(swapchain->impl) : nullptr;
 			VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
@@ -18386,7 +18392,7 @@ namespace rhi {
 		&sc_present,
 		&sc_resizeBuffers,
 		&sc_setName,
-		3u,
+		4u,
 		&sc_caps,
 		&sc_isColorSpaceSupported,
 		&sc_setColorSpace,
@@ -18397,7 +18403,8 @@ namespace rhi {
 		&sc_frameLatencyWaitableObject,
 		&sc_presentCount,
 		&sc_waitForPresent,
-		&sc_acquirePoint
+		&sc_acquirePoint,
+		&sc_extent
 	};
 
 	const ResourceVTable g_vkbuf_rvt = {

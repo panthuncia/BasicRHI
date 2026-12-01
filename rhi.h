@@ -3364,6 +3364,8 @@ namespace rhi {
 		Result(*waitForPresent)(Swapchain*, uint64_t presentId, uint64_t timeoutNs) noexcept = nullptr;
 		// abi_version 3.
 		TimelinePoint(*acquirePoint)(Swapchain*) noexcept = nullptr;
+		// abi_version 4.
+		void (*extent)(Swapchain*, uint32_t* width, uint32_t* height) noexcept = nullptr;
 	};
 
 	class Swapchain {
@@ -3458,6 +3460,17 @@ namespace rhi {
 		 */
 		TimelinePoint AcquirePoint() noexcept {
 			return vt->abi_version >= 3 && vt->acquirePoint ? vt->acquirePoint(this) : TimelinePoint{};
+		}
+
+		/**
+		 * @brief The size of the images, which can differ from the size asked for. Vulkan: the surface's current extent
+		 * when the images were made, so a window that changed size since the request gives images of the new size. Read
+		 * it again after every Present, ResizeBuffers and SetColorSpace. Returns false when the backend cannot say.
+		 */
+		bool Extent(uint32_t& width, uint32_t& height) noexcept {
+			if (vt->abi_version < 4 || !vt->extent) return false;
+			vt->extent(this, &width, &height);
+			return true;
 		}
 	private:
 		// A version 2 entry the backend filled in.

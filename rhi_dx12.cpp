@@ -11747,6 +11747,12 @@ namespace rhi {
 		static TimelinePoint sc_acquirePoint(Swapchain*) noexcept {
 			return {};
 		}
+
+		static void sc_extent(Swapchain* sc, uint32_t* width, uint32_t* height) noexcept {
+			auto* s = dx12_detail::SC(sc);
+			if (width) *width = s ? s->w : 0;
+			if (height) *height = s ? s->h : 0;
+		}
 		// ---------------- Resource vtable funcs ----------------
 
 		static void buf_map(Resource* r, void** data, uint64_t offset, uint64_t size) noexcept {
@@ -12842,7 +12848,7 @@ namespace rhi {
 		&sc_present,
 		&sc_resizeBuffers,
 		&sc_setName,
-		3u,
+		4u,
 		&sc_caps,
 		&sc_isColorSpaceSupported,
 		&sc_setColorSpace,
@@ -12853,7 +12859,8 @@ namespace rhi {
 		&sc_frameLatencyWaitableObject,
 		&sc_presentCount,
 		&sc_waitForPresent,
-		&sc_acquirePoint };
+		&sc_acquirePoint,
+		&sc_extent };
 	const ResourceVTable g_buf_rvt = {
 		&buf_map,
 		&buf_unmap,
