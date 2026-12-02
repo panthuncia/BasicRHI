@@ -818,9 +818,11 @@ namespace rhi {
 
 		// The on-disk pipeline cache (Device::OpenPipelineCache): an ID3D12PipelineLibrary that keys each pipeline by a hash
 		// of its description. Creation reads `library` under a shared lock, so threads create pipelines in parallel. Opening,
-		// closing and saving take it exclusively: Serialize must not race StorePipeline.
+		// closing and a save's serialization take it exclusively: Serialize must not race StorePipeline. The save writes the
+		// file after dropping it.
 		struct PipelineCacheState {
 			mutable std::shared_mutex mutex;
+			std::mutex saveMutex; // one save at a time; taken before `mutex`
 			ComPtr<ID3D12PipelineLibrary1> library;
 			// The file's payload: the stored keys, then the serialized library. The library reads its part in place, so the
 			// bytes live as long as the library.

@@ -13080,15 +13080,16 @@ namespace rhi {
 				feedbackInfo.pNext = info.pNext;
 				info.pNext = &feedbackInfo;
 			}
+			const auto start = std::chrono::steady_clock::now();
 			const VkResult result = create(state.cache);
+			const auto nanoseconds = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
 			info.pNext = next;
 			if (result == VK_SUCCESS) {
 				const bool hit = (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0 &&
 					(feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
-				if (hit) {
-					++state.counters.hits;
-				} else {
-					++state.counters.misses;
+				state.counters.Count(hit, nanoseconds);
+				if (!hit) {
 					++state.counters.added;
 				}
 			}

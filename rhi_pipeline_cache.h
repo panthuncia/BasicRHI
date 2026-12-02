@@ -8,6 +8,7 @@
 // truncated or damaged file is rejected too.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -271,6 +272,18 @@ namespace rhi::detail {
 		// Pipelines added since the last load or save; a save with none skips the write.
 		std::atomic<uint64_t> added{ 0 };
 		std::atomic<PipelineCacheLoadResult> load{ PipelineCacheLoadResult::Off };
+		std::atomic<uint64_t> hitNanoseconds{ 0 };
+		std::atomic<uint64_t> missNanoseconds{ 0 };
+		std::atomic<uint64_t> slowestNanoseconds{ 0 };
+
+		/** @brief Counts one creation call that took `nanoseconds`, as a hit or a miss. */
+		void Count(bool hit, uint64_t nanoseconds) noexcept {
+			(hit ? hits : misses).fetch_add(1, std::memory_order_relaxed);
+			(hit ? hitNanoseconds : missNanoseconds).fetch_add(nanoseconds, std::memory_order_relaxed);
+			uint64_t slowest = slowestNanoseconds.load(std::memory_order_relaxed);
+			while (nanoseconds > slowest && !slowestNanoseconds.compare_exchange_weak(slowest, nanoseconds, std::memory_order_relaxed)) {
+			}
+		}
 
 		void Reset(PipelineCacheLoadResult result, uint64_t payloadBytes) noexcept {
 			hits = 0;
@@ -278,6 +291,9 @@ namespace rhi::detail {
 			savedBytes = 0;
 			saves = 0;
 			added = 0;
+			hitNanoseconds = 0;
+			missNanoseconds = 0;
+			slowestNanoseconds = 0;
 			loadedBytes = payloadBytes;
 			load = result;
 		}
@@ -288,6 +304,9 @@ namespace rhi::detail {
 			out.loadedBytes = loadedBytes.load();
 			out.savedBytes = savedBytes.load();
 			out.saves = saves.load();
+			out.hitNanoseconds = hitNanoseconds.load();
+			out.missNanoseconds = missNanoseconds.load();
+			out.slowestNanoseconds = slowestNanoseconds.load();
 		}
 	};
 

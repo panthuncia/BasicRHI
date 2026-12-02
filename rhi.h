@@ -3071,6 +3071,11 @@ namespace rhi {
 		// Changes since the store was opened (entries added, loaded entries used for the first time): a save writes the store
 		// when this moved. Callers that save when `misses` moves should watch this too.
 		uint64_t binaryChanges = 0;
+		// Time spent in the driver's pipeline creation calls made through the cache, split as `hits` and `misses` are, and the
+		// slowest single call. Calls of several threads add up, so the totals can exceed the wall time.
+		uint64_t hitNanoseconds = 0;
+		uint64_t missNanoseconds = 0;
+		uint64_t slowestNanoseconds = 0;
 	};
 
 	/** @brief What an optimally tiled texture of a format can be used as (FormatSupport::usage). */

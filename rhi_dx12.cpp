@@ -1472,12 +1472,17 @@ namespace rhi {
 				const std::lock_guard keysLock(state.keysMutex);
 				stored = state.keys.contains(key);
 			}
+			using Clock = std::chrono::steady_clock;
+			const auto since = [](Clock::time_point start) {
+				return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+			};
+			const auto start = Clock::now();
 			if (stored) {
 				D3D12_PIPELINE_STATE_STREAM_DESC loadStream = stream;
 				const std::lock_guard stripe(state.keyStripes[key % state.keyStripes.size()]);
 				// A description that differs from the stored one under the same key fails here and is compiled below.
 				if (SUCCEEDED(state.library->LoadPipeline(name, &loadStream, IID_PPV_ARGS(&pso)))) {
-					++state.counters.hits;
+					state.counters.Count(true, since(start));
 					return S_OK;
 				}
 			}
@@ -1485,7 +1490,7 @@ namespace rhi {
 			if (FAILED(hr)) {
 				return hr;
 			}
-			++state.counters.misses;
+			state.counters.Count(false, since(start));
 			if (stored) {
 				return S_OK;
 			}
@@ -1593,42 +1598,51 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			auto& state = impl->pipelineCache;
-			const std::unique_lock lock(state.mutex);
-			if (!state.library) {
-				return Result::Ok;
-			}
-			const uint64_t added = state.counters.added.exchange(0);
-			if (added == 0) {
-				return Result::Ok;
-			}
+			// One save at a time; the file write runs after the exclusive lock is dropped, so pipeline creation waits only for
+			// the serialization.
+			const std::lock_guard saveLock(state.saveMutex);
+			std::vector<uint8_t> data;
+			std::string path;
+			detail::PipelineCacheIdentity identity{};
+			uint64_t added = 0;
 			try {
+				const std::unique_lock lock(state.mutex);
+				if (!state.library) {
+					return Result::Ok;
+				}
+				added = state.counters.added.exchange(0);
+				if (added == 0) {
+					return Result::Ok;
+				}
 				// Stores take the shared lock, so the keys and the library are consistent here.
 				const uint64_t keyCount = state.keys.size();
 				const size_t libraryOffset = sizeof(keyCount) + static_cast<size_t>(keyCount) * sizeof(uint64_t);
-				std::vector<uint8_t> data(libraryOffset + state.library->GetSerializedSize());
+				data.resize(libraryOffset + state.library->GetSerializedSize());
 				std::memcpy(data.data(), &keyCount, sizeof(keyCount));
 				size_t keyOffset = sizeof(keyCount);
 				for (const uint64_t key : state.keys) {
 					std::memcpy(data.data() + keyOffset, &key, sizeof(key));
 					keyOffset += sizeof(key);
 				}
-				HRESULT hr = state.library->Serialize(data.data() + libraryOffset, data.size() - libraryOffset);
-				Result written = ToRHI(hr);
-				if (SUCCEEDED(hr)) {
-					written = detail::WritePipelineCacheFile(state.path.c_str(), state.identity, data.data(), data.size());
-				}
-				if (written != Result::Ok) {
+				if (const HRESULT hr = state.library->Serialize(data.data() + libraryOffset, data.size() - libraryOffset); FAILED(hr)) {
 					state.counters.added += added;
-					spdlog::warn("DX12 pipeline cache '{}': save failed", state.path);
-					return written;
+					spdlog::warn("DX12 pipeline cache '{}': Serialize failed (hr=0x{:08X})", state.path, static_cast<uint32_t>(hr));
+					return ToRHI(hr);
 				}
-				state.counters.savedBytes = data.size();
-				++state.counters.saves;
-				return Result::Ok;
+				path = state.path;
+				identity = state.identity;
 			} catch (...) {
 				state.counters.added += added;
 				RHI_FAIL(Result::OutOfMemory);
 			}
+			if (const Result written = detail::WritePipelineCacheFile(path.c_str(), identity, data.data(), data.size()); written != Result::Ok) {
+				state.counters.added += added;
+				spdlog::warn("DX12 pipeline cache '{}': save failed", path);
+				return written;
+			}
+			state.counters.savedBytes = data.size();
+			++state.counters.saves;
+			return Result::Ok;
 		}
 
 		static Result d_openPipelineCache(Device* d, const char* path) noexcept {
