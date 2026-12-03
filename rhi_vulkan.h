@@ -273,7 +273,7 @@ namespace rhi {
 		ResourceSyncState submittedSync = ResourceSyncState::All;
 		uint32_t width = 0;
 		uint32_t height = 0;
-		uint16_t depthOrLayers = 1;
+		uint16_t depthOrLayers = 1;  // a Texture3D's depth, else its array layers (VkTextureLayerCount gives the layers)
 		uint16_t mipLevels = 1;
 		VkImageCreateFlags imageCreateFlags = 0;
 		VkImageUsageFlags imageUsage = 0;

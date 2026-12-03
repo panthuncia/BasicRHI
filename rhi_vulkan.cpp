@@ -4903,7 +4903,7 @@ namespace rhi {
 				range.baseMip = desc.tex1DArray.mostDetailedMip;
 				range.mipCount = desc.tex1DArray.mipLevels != 0 ? desc.tex1DArray.mipLevels : static_cast<uint32_t>(resource.mipLevels - desc.tex1DArray.mostDetailedMip);
 				range.baseLayer = desc.tex1DArray.firstArraySlice;
-				range.layerCount = desc.tex1DArray.arraySize != 0 ? desc.tex1DArray.arraySize : static_cast<uint32_t>(resource.depthOrLayers - desc.tex1DArray.firstArraySlice);
+				range.layerCount = desc.tex1DArray.arraySize != 0 ? desc.tex1DArray.arraySize : static_cast<uint32_t>(VkTextureLayerCount(resource) - desc.tex1DArray.firstArraySlice);
 				break;
 			case SrvDim::Texture2D:
 			case SrvDim::Texture2DMS:
@@ -4918,8 +4918,8 @@ namespace rhi {
 				range.mipCount = desc.dimension == SrvDim::Texture2DMSArray ? 1u : (desc.tex2DArray.mipLevels != 0 ? desc.tex2DArray.mipLevels : static_cast<uint32_t>(resource.mipLevels - desc.tex2DArray.mostDetailedMip));
 				range.baseLayer = desc.dimension == SrvDim::Texture2DMSArray ? desc.tex2DMSArray.firstArraySlice : desc.tex2DArray.firstArraySlice;
 				range.layerCount = desc.dimension == SrvDim::Texture2DMSArray
-					? (desc.tex2DMSArray.arraySize != 0 ? desc.tex2DMSArray.arraySize : static_cast<uint32_t>(resource.depthOrLayers - desc.tex2DMSArray.firstArraySlice))
-					: (desc.tex2DArray.arraySize != 0 ? desc.tex2DArray.arraySize : static_cast<uint32_t>(resource.depthOrLayers - desc.tex2DArray.firstArraySlice));
+					? (desc.tex2DMSArray.arraySize != 0 ? desc.tex2DMSArray.arraySize : static_cast<uint32_t>(VkTextureLayerCount(resource) - desc.tex2DMSArray.firstArraySlice))
+					: (desc.tex2DArray.arraySize != 0 ? desc.tex2DArray.arraySize : static_cast<uint32_t>(VkTextureLayerCount(resource) - desc.tex2DArray.firstArraySlice));
 				break;
 			case SrvDim::Texture3D:
 				range.baseMip = desc.tex3D.mostDetailedMip;
@@ -4937,7 +4937,7 @@ namespace rhi {
 				range.baseMip = desc.cubeArray.mostDetailedMip;
 				range.mipCount = desc.cubeArray.mipLevels != 0 ? desc.cubeArray.mipLevels : static_cast<uint32_t>(resource.mipLevels - desc.cubeArray.mostDetailedMip);
 				range.baseLayer = desc.cubeArray.first2DArrayFace;
-				range.layerCount = desc.cubeArray.numCubes != 0 ? desc.cubeArray.numCubes * 6u : static_cast<uint32_t>(resource.depthOrLayers - desc.cubeArray.first2DArrayFace);
+				range.layerCount = desc.cubeArray.numCubes != 0 ? desc.cubeArray.numCubes * 6u : static_cast<uint32_t>(VkTextureLayerCount(resource) - desc.cubeArray.first2DArrayFace);
 				break;
 			default:
 				break;
@@ -4958,7 +4958,7 @@ namespace rhi {
 				range.baseMip = desc.texture1DArray.mipSlice;
 				range.mipCount = 1;
 				range.baseLayer = desc.texture1DArray.firstArraySlice;
-				range.layerCount = desc.texture1DArray.arraySize != 0 ? desc.texture1DArray.arraySize : static_cast<uint32_t>(resource.depthOrLayers - desc.texture1DArray.firstArraySlice);
+				range.layerCount = desc.texture1DArray.arraySize != 0 ? desc.texture1DArray.arraySize : static_cast<uint32_t>(VkTextureLayerCount(resource) - desc.texture1DArray.firstArraySlice);
 				break;
 			case UavDim::Texture2D:
 			case UavDim::Texture2DMS:
@@ -4973,8 +4973,8 @@ namespace rhi {
 				range.mipCount = 1;
 				range.baseLayer = desc.dimension == UavDim::Texture2DMSArray ? desc.texture2DMSArray.firstArraySlice : desc.texture2DArray.firstArraySlice;
 				range.layerCount = desc.dimension == UavDim::Texture2DMSArray
-					? (desc.texture2DMSArray.arraySize != 0 ? desc.texture2DMSArray.arraySize : static_cast<uint32_t>(resource.depthOrLayers - desc.texture2DMSArray.firstArraySlice))
-					: (desc.texture2DArray.arraySize != 0 ? desc.texture2DArray.arraySize : static_cast<uint32_t>(resource.depthOrLayers - desc.texture2DArray.firstArraySlice));
+					? (desc.texture2DMSArray.arraySize != 0 ? desc.texture2DMSArray.arraySize : static_cast<uint32_t>(VkTextureLayerCount(resource) - desc.texture2DMSArray.firstArraySlice))
+					: (desc.texture2DArray.arraySize != 0 ? desc.texture2DArray.arraySize : static_cast<uint32_t>(VkTextureLayerCount(resource) - desc.texture2DArray.firstArraySlice));
 				break;
 			case UavDim::Texture3D:
 				range.baseMip = desc.texture3D.mipSlice;
@@ -5679,7 +5679,7 @@ namespace rhi {
 			subresourceRange.baseMipLevel = range.baseMip;
 			subresourceRange.levelCount = range.mipCount != 0 ? range.mipCount : resource.mipLevels;
 			subresourceRange.baseArrayLayer = range.baseLayer;
-			subresourceRange.layerCount = range.layerCount != 0 ? range.layerCount : resource.depthOrLayers;
+			subresourceRange.layerCount = range.layerCount != 0 ? range.layerCount : VkTextureLayerCount(resource);
 			return subresourceRange;
 		}
 
@@ -5825,7 +5825,7 @@ namespace rhi {
 			barrier.subresourceRange.baseMipLevel = 0;
 			barrier.subresourceRange.levelCount = resource.mipLevels;
 			barrier.subresourceRange.baseArrayLayer = 0;
-			barrier.subresourceRange.layerCount = resource.depthOrLayers;
+			barrier.subresourceRange.layerCount = VkTextureLayerCount(resource);
 
 			vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 			resource.currentLayout = newLayout;
@@ -17089,7 +17089,7 @@ namespace rhi {
 			resourceState.currentLayout = ResourceLayout::Undefined;
 			resourceState.width = desc.texture.width;
 			resourceState.height = desc.type == ResourceType::Texture1D ? 1u : desc.texture.height;
-			resourceState.depthOrLayers = desc.type == ResourceType::Texture3D ? 1u : desc.texture.depthOrLayers;
+			resourceState.depthOrLayers = desc.texture.depthOrLayers;
 			resourceState.mipLevels = desc.texture.mipLevels;
 			resourceState.imageCreateFlags = createInfo.flags;
 			resourceState.imageUsage = createInfo.usage;
@@ -17394,7 +17394,7 @@ namespace rhi {
 			resourceState.currentLayout = ResourceLayout::Undefined;
 			resourceState.width = desc.texture.width;
 			resourceState.height = desc.type == ResourceType::Texture1D ? 1u : desc.texture.height;
-			resourceState.depthOrLayers = desc.type == ResourceType::Texture3D ? 1u : desc.texture.depthOrLayers;
+			resourceState.depthOrLayers = desc.texture.depthOrLayers;
 			resourceState.mipLevels = desc.texture.mipLevels;
 			resourceState.imageCreateFlags = createInfo.flags;
 			resourceState.imageUsage = createInfo.usage;
