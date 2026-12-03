@@ -154,6 +154,13 @@ namespace rhi::detail {
 		uint64_t payloadHash = 0;
 	};
 
+	/** @brief The payload hash a cache file carries. */
+	inline uint64_t PipelineCachePayloadHash(const void* payload, size_t payloadBytes) noexcept {
+		Fnv1a64 hash;
+		hash.Add(payload, payloadBytes);
+		return hash.Value();
+	}
+
 	/** @brief A load result for logs. */
 	inline const char* PipelineCacheLoadName(PipelineCacheLoadResult result) noexcept {
 		switch (result) {
@@ -178,9 +185,11 @@ namespace rhi::detail {
 
 	/**
 	 * @brief Reads a cache file into `payload`. Returns Empty when there is no file, Stale when it is for another device
-	 * or driver, Corrupt when it is damaged, and Loaded with the payload otherwise.
+	 * or driver, Corrupt when it is damaged, and Loaded with the payload otherwise. `payloadHash`, when given, receives the
+	 * loaded payload's hash, so a later save can tell an unchanged payload.
 	 */
-	inline PipelineCacheLoadResult ReadPipelineCacheFile(const char* utf8Path, const PipelineCacheIdentity& identity, std::vector<uint8_t>& payload) noexcept {
+	inline PipelineCacheLoadResult ReadPipelineCacheFile(const char* utf8Path, const PipelineCacheIdentity& identity, std::vector<uint8_t>& payload,
+		uint64_t* payloadHash = nullptr) noexcept {
 		payload.clear();
 		try {
 			const std::filesystem::path path = PipelineCachePath(utf8Path);
@@ -209,11 +218,12 @@ namespace rhi::detail {
 				payload.clear();
 				return PipelineCacheLoadResult::Corrupt;
 			}
-			Fnv1a64 hash;
-			hash.Add(payload.data(), payload.size());
-			if (hash.Value() != header.payloadHash) {
+			if (PipelineCachePayloadHash(payload.data(), payload.size()) != header.payloadHash) {
 				payload.clear();
 				return PipelineCacheLoadResult::Corrupt;
+			}
+			if (payloadHash) {
+				*payloadHash = header.payloadHash;
 			}
 			return PipelineCacheLoadResult::Loaded;
 		}
@@ -241,9 +251,7 @@ namespace rhi::detail {
 				PipelineCacheFileHeader header{};
 				header.identity = identity;
 				header.payloadBytes = payloadBytes;
-				Fnv1a64 hash;
-				hash.Add(payload, payloadBytes);
-				header.payloadHash = hash.Value();
+				header.payloadHash = PipelineCachePayloadHash(payload, payloadBytes);
 				file.write(reinterpret_cast<const char*>(&header), sizeof(header));
 				file.write(static_cast<const char*>(payload), static_cast<std::streamsize>(payloadBytes));
 				if (!file) {
@@ -269,6 +277,8 @@ namespace rhi::detail {
 		std::atomic<uint64_t> loadedBytes{ 0 };
 		std::atomic<uint64_t> savedBytes{ 0 };
 		std::atomic<uint32_t> saves{ 0 };
+		std::atomic<uint32_t> unchangedSaves{ 0 };
+		std::atomic<uint64_t> skippedBytes{ 0 };
 		// Pipelines added since the last load or save; a save with none skips the write.
 		std::atomic<uint64_t> added{ 0 };
 		std::atomic<PipelineCacheLoadResult> load{ PipelineCacheLoadResult::Off };
@@ -290,6 +300,8 @@ namespace rhi::detail {
 			misses = 0;
 			savedBytes = 0;
 			saves = 0;
+			unchangedSaves = 0;
+			skippedBytes = 0;
 			added = 0;
 			hitNanoseconds = 0;
 			missNanoseconds = 0;
@@ -304,6 +316,8 @@ namespace rhi::detail {
 			out.loadedBytes = loadedBytes.load();
 			out.savedBytes = savedBytes.load();
 			out.saves = saves.load();
+			out.unchangedSaves = unchangedSaves.load();
+			out.skippedBytes = skippedBytes.load();
 			out.hitNanoseconds = hitNanoseconds.load();
 			out.missNanoseconds = missNanoseconds.load();
 			out.slowestNanoseconds = slowestNanoseconds.load();

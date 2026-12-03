@@ -12873,26 +12873,38 @@ namespace rhi {
 			try {
 				state.identity = VkPipelineCacheIdentity(impl);
 				std::vector<uint8_t> payload;
-				// With the binary store open, the lowered pipelines no longer go through the cache. A VkPipelineCache cannot drop
-				// entries, so a file that grew from them before the store would be read every run for nothing. Past
-				// kStoreEraCacheBytes the cache starts empty and the next save rewrites the file with what still goes through it
-				// (ray tracing, pipelines made while a diagnostic is on); a file under it is read as usual.
+				// A VkPipelineCache cannot drop entries, so its file keeps every pipeline made on this driver, by every build and
+				// shader change, and a start reads all of it. Past a cap the cache starts empty and the next save rewrites the file
+				// with this session's pipelines.
+				// - With the binary store open, the lowered pipelines no longer go through the cache: kStoreEraCacheBytes.
+				// - Otherwise BASICRHI_VK_PIPELINE_CACHE_MAX_MB (default kDefaultCacheMegabytes, 0 for none). Module identifiers and
+				//   the driver's own disk cache keep the start after a reset warm. NVIDIA, 2026-12-02: a 3.6 GB file whose
+				//   session needed 117 MB; reading it cost about 6 s, and the start without it reached the main menu 7 s sooner.
 				constexpr uint64_t kStoreEraCacheBytes = uint64_t(64) << 20;
+				constexpr uint64_t kDefaultCacheMegabytes = 1024;
 				const bool binaryStoreOpen = VkOpenPipelineBinaryStore(impl, path);
 				if (!binaryStoreOpen) VkOpenModuleIdentifierStore(impl, path);
+				uint64_t capBytes = binaryStoreOpen ? kStoreEraCacheBytes : kDefaultCacheMegabytes << 20;
+				if (!binaryStoreOpen) {
+					if (const char* text = std::getenv("BASICRHI_VK_PIPELINE_CACHE_MAX_MB"); text && *text) {
+						char* end = nullptr;
+						const unsigned long long megabytes = std::strtoull(text, &end, 10);
+						if (end && *end == '\0') capBytes = megabytes == 0 ? UINT64_MAX : megabytes << 20;
+					}
+				}
 				PipelineCacheLoadResult load = PipelineCacheLoadResult::Empty;
 				uint64_t fileBytes = 0;
-				if (binaryStoreOpen) {
+				{
 					std::error_code error;
 					const auto filePath = detail::PipelineCachePath(path);
 					if (std::filesystem::exists(filePath, error)) {
 						fileBytes = static_cast<uint64_t>(std::filesystem::file_size(filePath, error));
 						if (error) fileBytes = 0;
 					}
-					state.rewritePending = fileBytes > kStoreEraCacheBytes;
+					state.rewritePending = fileBytes > capBytes;
 				}
 				if (!state.rewritePending) {
-					load = detail::ReadPipelineCacheFile(path, state.identity, payload);
+					load = detail::ReadPipelineCacheFile(path, state.identity, payload, &state.fileHash);
 				}
 				if (load == PipelineCacheLoadResult::Loaded && !VkPipelineCacheDataMatchesDevice(impl, payload)) {
 					load = PipelineCacheLoadResult::Stale;
@@ -12917,12 +12929,20 @@ namespace rhi {
 					return ToRHI(result);
 				}
 				state.path = path;
+				state.fileKnown = load == PipelineCacheLoadResult::Loaded;
+				state.fileBytes = payload.size();
 				const uint32_t apiVersion = (std::min)(impl->instanceApiVersion, impl->physicalDeviceProperties.apiVersion);
 				state.creationFeedback = apiVersion >= VK_API_VERSION_1_3;
 				state.counters.Reset(load, payload.size());
+				if (state.rewritePending) state.counters.skippedBytes = fileBytes;
 				if (state.rewritePending) {
-					spdlog::info("Vulkan pipeline cache '{}': not read ({} bytes): the pipeline binary store holds the lowered pipelines, so the next save "
-						"rewrites it with the rest", path, fileBytes);
+					if (binaryStoreOpen) {
+						spdlog::info("Vulkan pipeline cache '{}': not read ({} bytes): the pipeline binary store holds the lowered pipelines, so the next save "
+							"rewrites it with the rest", path, fileBytes);
+					} else {
+						spdlog::info("Vulkan pipeline cache '{}': not read ({} MB, over its {} MB cap): it starts empty and the next save rewrites it with "
+							"this session's pipelines (BASICRHI_VK_PIPELINE_CACHE_MAX_MB)", path, fileBytes >> 20, capBytes >> 20);
+					}
 				} else {
 					spdlog::info("Vulkan pipeline cache '{}': {} ({} bytes)", path, detail::PipelineCacheLoadName(load), payload.size());
 				}
@@ -12965,7 +12985,14 @@ namespace rhi {
 					data.resize(size);
 				}
 				Result written = ToRHI(result);
+				uint64_t dataHash = 0;
 				if (result == VK_SUCCESS) {
+					dataHash = detail::PipelineCachePayloadHash(data.data(), data.size());
+					if (state.fileKnown && !state.rewritePending && dataHash == state.fileHash && data.size() == state.fileBytes) {
+						// The pipelines added since were ones the driver does not keep here: the file already holds this payload.
+						++state.counters.unchangedSaves;
+						return binariesSaved;
+					}
 					written = detail::WritePipelineCacheFile(state.path.c_str(), state.identity, data.data(), data.size());
 				}
 				if (written != Result::Ok) {
@@ -12976,6 +13003,9 @@ namespace rhi {
 				state.counters.savedBytes = data.size();
 				++state.counters.saves;
 				state.rewritePending = false;
+				state.fileHash = dataHash;
+				state.fileBytes = data.size();
+				state.fileKnown = true;
 				return binariesSaved;
 			} catch (...) {
 				state.counters.added += added;

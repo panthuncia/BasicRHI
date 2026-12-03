@@ -1182,6 +1182,11 @@ namespace rhi {
 			// The file was not loaded because the pipeline binary store holds the lowered pipelines: the next save writes the
 			// cache even with nothing added, so the file shrinks to what still goes through it.
 			bool rewritePending = false;
+			// The payload the file holds, as loaded or last written. The driver often returns the same data after a session
+			// that added nothing it keeps, and a save then leaves the file alone.
+			uint64_t fileHash = 0;
+			uint64_t fileBytes = 0;
+			bool fileKnown = false;
 			std::mutex saveMutex;
 			detail::PipelineCacheCounters counters;
 		} pipelineCache;

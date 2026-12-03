@@ -3058,6 +3058,8 @@ namespace rhi {
 		uint64_t loadedBytes = 0; // payload read from the file
 		uint64_t savedBytes = 0;  // payload of the last save
 		uint32_t saves = 0;
+		uint32_t unchangedSaves = 0;  // saves that left the file alone: the payload was the one it holds
+		uint64_t skippedBytes = 0;    // a file over its size cap, not read: the next save replaces it with this session's pipelines
 		// Vulkan's pipeline binary store (VK_KHR_pipeline_binary, beside the cache file): pipelines of the lowered binding models
 		// made from stored driver binaries, with no shader lowering and no compile. Off on other backends and devices.
 		PipelineCacheLoadResult binaryLoad = PipelineCacheLoadResult::Off;
