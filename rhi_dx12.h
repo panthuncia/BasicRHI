@@ -319,6 +319,21 @@ namespace rhi {
 		static constexpr uint32_t kMaxLabels = 1024;
 		std::vector<std::string> labels;
 		std::vector<uint32_t> openLabels;
+		// With the submit log on (Dx12SubmitLogEnabled): the list's first indirect commands since the reset, for a stall report. The
+		// argument buffer is held, so the report can read what a stuck command reads.
+		struct IndirectRecord {
+			Microsoft::WRL::ComPtr<ID3D12Resource> argument;
+			uint64_t offset = 0;        // in argument
+			uint32_t commandBytes = 0;  // one command's arguments
+			uint32_t maxCount = 0;
+			bool counted = false;       // with a count buffer
+			std::string label;          // the innermost open debug label
+			// The first words of its arguments as the submission found them, when the buffer is CPU-visible (wordCount 0 otherwise).
+			std::array<uint32_t, 8> words{};
+			uint8_t wordCount = 0;
+		};
+		static constexpr uint32_t kIndirects = 16;
+		std::vector<IndirectRecord> indirects;
 		std::string instrumentationPassName;
 		std::string instrumentationTechniquePath;
 		std::vector<RootCbvScratchPage> rootCbvScratchPages;
@@ -444,6 +459,19 @@ namespace rhi {
 
 	// A queue's last submissions, waits and signals, for a stall report (rhi::dx12::DumpTimelineHistories). Written under the
 	// queue's progressMutex by q_submit, and by q_wait and q_signal.
+	// BASICRHI_DX12_SUBMIT_LOG=1: each queue keeps its last submissions (Dx12SubmitLog) and their indirect commands for a stall report.
+	inline bool Dx12SubmitLogEnabled() noexcept
+	{
+		static const bool enabled = [] {
+			char* value = nullptr;
+			size_t length = 0;
+			const bool on = _dupenv_s(&value, &length, "BASICRHI_DX12_SUBMIT_LOG") == 0 && value && value[0] == '1';
+			std::free(value);
+			return on;
+		}();
+		return enabled;
+	}
+
 	struct Dx12SubmitLog {
 		struct Entry {
 			uint64_t seq = 0;
@@ -452,20 +480,17 @@ namespace rhi {
 			const char* kind = "";
 			uint8_t waitCount = 0, signalCount = 0;
 			std::array<std::pair<uint32_t, uint64_t>, 6> waits{}, signals{};  // timeline index, value (the first six)
+			uint64_t progress = 0;  // the queue's progress value this submission signals (0: none)
+			std::vector<Dx12CommandList::IndirectRecord> indirects;  // its lists' indirect commands, the first kIndirects
 		};
 		static constexpr uint32_t kEntries = 64;
+		static constexpr uint32_t kIndirects = 48;
 		std::array<Entry, kEntries> entries{};
 		uint64_t count = 0;
-		void Note(const char* a_kind, uint32_t a_lists, std::span<const TimelinePoint> a_waits, std::span<const TimelinePoint> a_signals) noexcept
+		void Note(const char* a_kind, uint32_t a_lists, std::span<const TimelinePoint> a_waits, std::span<const TimelinePoint> a_signals,
+			std::span<Dx12CommandList* const> a_commandLists = {}, uint64_t a_progress = 0) noexcept
 		{
-			static const bool enabled = [] {
-				char* value = nullptr;
-				size_t length = 0;
-				const bool on = _dupenv_s(&value, &length, "BASICRHI_DX12_SUBMIT_LOG") == 0 && value && value[0] == '1';
-				std::free(value);
-				return on;
-			}();
-			if (!enabled)
+			if (!Dx12SubmitLogEnabled())
 				return;
 			auto& entry = entries[count % kEntries];
 			entry = {};
@@ -473,6 +498,13 @@ namespace rhi {
 			entry.thread = GetCurrentThreadId();
 			entry.lists = a_lists;
 			entry.kind = a_kind;
+			entry.progress = a_progress;
+			try {
+				for (auto* list : a_commandLists)
+					for (const auto& record : list->indirects)
+						if (entry.indirects.size() < kIndirects) entry.indirects.push_back(record);
+			} catch (...) {
+			}
 			for (const auto& w : a_waits)
 				if (entry.waitCount < entry.waits.size()) entry.waits[entry.waitCount++] = { w.t.index, w.value };
 			for (const auto& s : a_signals)

@@ -484,6 +484,9 @@ namespace rhi {
 	// ---- DRED (Device Removed Extended Data) support ----
 
 	static ID3D12Device* g_dredDevice = nullptr;
+	// The device's state, for the submit log's indirect commands in the DRED report (Dx12LogQueueIndirects).
+	static Dx12Device* g_dredImpl = nullptr;
+	static void (*g_logQueueIndirects)(Dx12Device* impl) noexcept = nullptr;
 	// Device removal is observed from several queue/device polling paths. Keep
 	// the report single-writer so concurrent threads cannot interleave copies.
 	static std::atomic_uint32_t g_dredReportState{ 0 }; // 0=ready, 1=writing, 2=written
@@ -940,6 +943,7 @@ namespace rhi {
 		spdlog::default_logger()->flush();
 
 		Dx12LogInfoQueueMessagesSince(g_dredDevice, 0, 256);
+		if (g_logQueueIndirects) g_logQueueIndirects(g_dredImpl);
 
 		spdlog::error("======== END DRED Report ========");
 		g_dredReportState.store(2, std::memory_order_release);
@@ -6388,6 +6392,85 @@ namespace rhi {
 		}
 #endif
 
+		/** @brief Copies the first words of an indirect command's arguments when its buffer is CPU-visible (upload, GPU upload, readback). */
+		static void Dx12ReadIndirectWords(Dx12CommandList::IndirectRecord& a_record) noexcept {
+			a_record.wordCount = 0;
+			D3D12_HEAP_PROPERTIES heap{};
+			D3D12_HEAP_FLAGS flags{};
+			if (!a_record.argument || FAILED(a_record.argument->GetHeapProperties(&heap, &flags)) ||
+				!(heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK))
+				return;
+			void* mapped = nullptr;
+			if (FAILED(a_record.argument->Map(0, nullptr, &mapped)) || !mapped)
+				return;
+			const uint32_t count = (std::min)(a_record.commandBytes / 4u, static_cast<uint32_t>(a_record.words.size()));
+			std::memcpy(a_record.words.data(), static_cast<const uint8_t*>(mapped) + a_record.offset, count * 4u);
+			a_record.wordCount = static_cast<uint8_t>(count);
+			const D3D12_RANGE none{ 0, 0 };
+			a_record.argument->Unmap(0, &none);
+		}
+
+		/** @brief One indirect command of a submit log entry, with the words its submission read. */
+		static void Dx12LogIndirectRecord(const Dx12CommandList::IndirectRecord& a_record) noexcept {
+			std::string words = a_record.wordCount ? "" : "not CPU-visible";
+			for (uint32_t w = 0; w < a_record.wordCount; ++w)
+				words += fmt::format("{}{}", w ? " " : "", a_record.words[w]);
+			spdlog::critical("  '{}' offset {} max count {}{}: {}", a_record.label, a_record.offset, a_record.maxCount, a_record.counted ? " (counted)" : "", words);
+		}
+
+		/**
+		 * @brief For a stall or a lost device: each queue's logged indirect commands (BASICRHI_DX12_SUBMIT_LOG=1). With a_unfinishedOnly,
+		 * those of the first three submissions the queue has not finished, which a stuck queue runs. Otherwise every logged command
+		 * whose first words reach 2^24 (counts past any real work), since a removed device reports no progress.
+		 */
+		static void Dx12LogQueueIndirects(Dx12Device* impl, bool a_unfinishedOnly) noexcept {
+			if (!impl || !Dx12SubmitLogEnabled())
+				return;
+			try {
+				std::shared_lock queueLock(impl->queues.mutex);
+				for (uint32_t q = 0; q < impl->queues.slots.size(); ++q) {
+					const auto& queue = impl->queues.slots[q];
+					if (!queue.alive || !queue.obj.submitLog || queue.obj.submitLog->count == 0)
+						continue;
+					// Under the queue's lock, which q_submit holds while it writes the log; skipped while a submission holds it.
+					std::unique_lock submitLock(*queue.obj.progressMutex, std::try_to_lock);
+					if (!submitLock.owns_lock())
+						continue;
+					const auto& log = *queue.obj.submitLog;
+					const uint64_t first = log.count > Dx12SubmitLog::kEntries ? log.count - Dx12SubmitLog::kEntries : 0;
+					uint64_t done = 0;
+					if (queue.obj.hasProgress && queue.obj.progress.index < impl->timelines.slots.size() && impl->timelines.slots[queue.obj.progress.index].alive)
+						if (const auto& fence = impl->timelines.slots[queue.obj.progress.index].obj.fence) done = fence->GetCompletedValue();
+					uint32_t shown = 0;
+					for (uint64_t seq = first; seq < log.count; ++seq) {
+						const auto& e = log.entries[seq % Dx12SubmitLog::kEntries];
+						if (a_unfinishedOnly) {
+							if (shown >= 3 || !e.progress || e.progress <= done)
+								continue;
+							++shown;
+							spdlog::critical("DX12 queue {}: submission #{} is not done (queue progress {} of {}); its {} indirect commands, with the words it read:", q,
+								e.seq, done, e.progress, e.indirects.size());
+							for (const auto& record : e.indirects)
+								Dx12LogIndirectRecord(record);
+							continue;
+						}
+						for (const auto& record : e.indirects) {
+							bool large = false;
+							for (uint32_t w = 0; w < (std::min)(static_cast<uint32_t>(record.wordCount), 4u); ++w)
+								large = large || record.words[w] >= (1u << 24);
+							if (!large)
+								continue;
+							spdlog::critical("DX12 queue {} submission #{}: an indirect command with large words:", q, e.seq);
+							Dx12LogIndirectRecord(record);
+						}
+					}
+				}
+			} catch (...) {
+			}
+		}
+
+		static void Dx12LogQueueIndirectsForReport(Dx12Device* impl) noexcept { Dx12LogQueueIndirects(impl, false); }
+
 		static QueueProgress q_progress(const Queue* q) noexcept {
 			auto* qs = dx12_detail::QState(const_cast<Queue*>(q));
 			if (!qs || !qs->dev) return {};
@@ -6560,9 +6643,18 @@ namespace rhi {
 				}
 				Dx12RecordTimelineSignal(*TL, *q, sgn.value, completedBefore, lists.size, "q_submit");
 			}
-			if (qs->submitLog)
+			if (qs->submitLog) {
+				std::vector<Dx12CommandList*> submitted;
+				if (Dx12SubmitLogEnabled())
+					for (auto& L : lists) {
+						auto* list = dx12_detail::CL(&L);
+						for (auto& record : list->indirects)
+							Dx12ReadIndirectWords(record);
+						submitted.push_back(list);
+					}
 				qs->submitLog->Note("submit", static_cast<uint32_t>(lists.size), std::span<const TimelinePoint>(s.waits.data, s.waits.size),
-					std::span<const TimelinePoint>(s.signals.data, s.signals.size));
+					std::span<const TimelinePoint>(s.signals.data, s.signals.size), submitted, qs->hasProgress ? qs->progressSubmitted + 1 : 0);
+			}
 			if (qs->hasProgress) {
 				if (auto* progress = dev->timelines.get(qs->progress)) {
 					const uint64_t value = qs->progressSubmitted + 1;
@@ -9390,6 +9482,7 @@ namespace rhi {
 			l.recordedCount = 0;
 			l.labels.clear();
 			l.openLabels.clear();
+			l.indirects.clear();
 		}
 
 		/**
@@ -10378,6 +10471,12 @@ namespace rhi {
 #endif
 
 			Dx12NoteCommand(l, "ExecuteIndirect(argument offset, max count, count offset)", argOff, maxCount, cntRes ? cntOff : UINT64_MAX);
+			if (Dx12SubmitLogEnabled() && l->indirects.size() < Dx12CommandList::kIndirects) {
+				try {
+					l->indirects.push_back({ argB->res, argB->BufferOffset() + argOff, S->commandBytes, maxCount, cntRes != nullptr, Dx12OpenLabel(*l) });
+				} catch (...) {
+				}
+			}
 			l->cl->ExecuteIndirect(
 				S->sig.Get(),
 				maxCount,
@@ -10929,6 +11028,7 @@ namespace rhi {
 				BreakIfDebugging();
 				return;
 			}
+
 
 			// Build D3D12 copy locations
 			D3D12_TEXTURE_COPY_LOCATION dxDst{};
@@ -12608,6 +12708,7 @@ namespace rhi {
 
 		// Clear DRED globals before tearing down the device
 		g_dredDevice = nullptr;
+		g_dredImpl = nullptr;
 		g_dredReportState.store(0, std::memory_order_release);
 		g_breakCallback = nullptr;
 
@@ -13222,6 +13323,8 @@ namespace rhi {
 
 		// Register for process-wide abnormal-exit diagnostics in every build.
 		g_dredDevice = impl->pNativeDevice.Get();
+		g_dredImpl = impl.get();
+		g_logQueueIndirects = &Dx12LogQueueIndirectsForReport;
 		g_dredReportState.store(0, std::memory_order_release);
 		g_breakCallback = &LogDredData;
 
@@ -13429,6 +13532,7 @@ namespace rhi {
 				}
 			} catch (...) {
 			}
+			Dx12LogQueueIndirects(impl, true);
 			return logged;
 		}
 
