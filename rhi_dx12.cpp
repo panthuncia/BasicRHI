@@ -6511,6 +6511,62 @@ namespace rhi {
 			}
 		}
 
+		/**
+		 * @brief BASICRHI_LIST_LIFETIME: 0 off, 1 log each list submitted again, or its allocator reset, before its last submission
+		 * completed, 2 log and end the process. D3D12 allows neither.
+		 */
+		static int Dx12ListLifetimeMode() noexcept {
+			static const int mode = [] {
+				char value[16]{};
+				const DWORD n = GetEnvironmentVariableA("BASICRHI_LIST_LIFETIME", value, sizeof(value));
+				return n && n < sizeof(value) ? std::atoi(value) : 0;
+			}();
+			return mode;
+		}
+
+		/** @brief Whether the list's last submission is still pending. Writes the completed value to a_completed. */
+		static bool Dx12ListPending(const Dx12CommandList& a_list, uint64_t& a_completed) noexcept {
+			a_completed = 0;
+			if (!a_list.lastSubmitFence || !a_list.lastSubmitValue)
+				return false;
+			a_completed = a_list.lastSubmitFence->GetCompletedValue();
+			return a_completed != UINT64_MAX && a_completed < a_list.lastSubmitValue;
+		}
+
+		static std::string Dx12DescribeAddress(void* a_address) noexcept;
+
+		/** @brief Logs a list lifetime violation (BASICRHI_LIST_LIFETIME): the list, its passes (debug labels) and both fence values. */
+		static void Dx12ListLifetimeViolation(const char* a_what, const Dx12CommandList& a_list, uint64_t a_completed, int a_queueKind, bool a_fatal = true) noexcept {
+			static std::atomic<uint64_t> count{ 0 };
+			const uint64_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 256 || (n & (n - 1)) == 0) {
+				std::string passes;
+				try {
+					for (size_t i = 0; i < a_list.labels.size() && i < 8; ++i)
+						passes += fmt::format("{}'{}'", i ? ", " : "", a_list.labels[i]);
+					if (a_list.labels.size() > 8)
+						passes += fmt::format(" and {} more", a_list.labels.size() - 8);
+				} catch (...) {
+				}
+				spdlog::critical("BasicRHI list lifetime #{}: {}: list '{}' (submitted {} times) last submitted on queue kind {} with signal {}, "
+								 "that fence has completed {}{}; passes: {}",
+					n, a_what, a_list.debugName, a_list.submitCount, a_list.lastSubmitQueueKind, a_list.lastSubmitValue, a_completed,
+					a_queueKind >= 0 ? fmt::format(", now on queue kind {}", a_queueKind) : std::string{}, passes.empty() ? "none" : passes);
+				if (n <= 32) {
+					std::array<void*, 24> stack{};
+					const USHORT depth = CaptureStackBackTrace(1, static_cast<DWORD>(stack.size()), stack.data(), nullptr);
+					for (USHORT i = 0; i < depth; ++i)
+						spdlog::critical("BasicRHI list lifetime #{}:   #{} {}", n, i, Dx12DescribeAddress(stack[i]));
+				}
+				spdlog::default_logger()->flush();
+			}
+			if (a_fatal && Dx12ListLifetimeMode() >= 2) {
+				spdlog::critical("BasicRHI list lifetime: BASICRHI_LIST_LIFETIME=2 ends the process");
+				spdlog::default_logger()->flush();
+				std::abort();
+			}
+		}
+
 		static Result q_submit(Queue* q, Span<CommandList> lists, const SubmitDesc& s) noexcept {
 			auto* qs = dx12_detail::QState(q);
 			auto* dev = qs->dev;
@@ -6576,6 +6632,18 @@ namespace rhi {
 				}
 				if (FAILED(qs->pNativeQueue->Wait(TL->fence.Get(), w.value))) {
 					RHI_FAIL(Result::InvalidArgument);
+				}
+			}
+
+			if (Dx12ListLifetimeMode() > 0) {
+				for (uint32_t i = 0; i < lists.size; ++i) {
+					auto* listState = dx12_detail::CL(&lists.data[i]);
+					uint64_t completed = 0;
+					if (Dx12ListPending(*listState, completed))
+						Dx12ListLifetimeViolation("submitted while its last submission is pending", *listState, completed, static_cast<int>(q->GetKind()));
+					for (uint32_t j = 0; j < i; ++j)
+						if (dx12_detail::CL(&lists.data[j]) == listState)
+							Dx12ListLifetimeViolation("submitted twice in one submission", *listState, completed, static_cast<int>(q->GetKind()));
 				}
 			}
 
@@ -6661,6 +6729,24 @@ namespace rhi {
 					if (SUCCEEDED(qs->pNativeQueue->Signal(progress->fence.Get(), value))) {
 						qs->progressSubmitted = value;
 						progress->lastSubmittedSignalValue = value;
+						if (Dx12ListLifetimeMode() > 0) {
+							// The submission's first signal: the GPU signals it once the lists are done, before the later ones.
+							// A caller that waits on it may reuse the lists before the queue's progress fence follows.
+							ID3D12Fence* doneFence = progress->fence.Get();
+							uint64_t doneValue = value;
+							if (s.signals.size)
+								if (auto* first = dev->timelines.get(s.signals.data[0].t); first && first->fence) {
+									doneFence = first->fence.Get();
+									doneValue = s.signals.data[0].value;
+								}
+							for (auto& L : lists) {
+								auto* listState = dx12_detail::CL(&L);
+								listState->lastSubmitFence = doneFence;
+								listState->lastSubmitValue = doneValue;
+								listState->lastSubmitQueueKind = static_cast<int>(q->GetKind());
+								++listState->submitCount;
+							}
+						}
 					}
 				}
 			}
@@ -9685,6 +9771,9 @@ namespace rhi {
 			// The RHI lets a list be reset while it records (Vulkan resets a recording command buffer). D3D12 resets only a closed
 			// list, so a list still recording is closed first and its commands are dropped.
 			Dx12CloseRecording(*l);
+			// D3D12 lets a list be reset while its last submission runs (only its allocator must wait), so this is logged, never fatal.
+			if (uint64_t completed = 0; Dx12ListLifetimeMode() > 0 && Dx12ListPending(*l, completed))
+				Dx12ListLifetimeViolation("list reset while its last submission is pending (legal on D3D12 by itself)", *l, completed, -1, false);
 			// A secondary (a bundle) does not record after Recycle, as on Vulkan: D3D12's Reset would open it, so the Reset waits for
 			// BeginSecondary, which makes it record. Recycle -> not recording, BeginSecondary -> recording, End -> closed.
 			if (l->bundle) {
@@ -12020,6 +12109,8 @@ namespace rhi {
 					if (!list)
 						return true;
 					Dx12CloseRecording(*list);
+					if (uint64_t completed = 0; Dx12ListLifetimeMode() > 0 && Dx12ListPending(*list, completed))
+						Dx12ListLifetimeViolation("allocator reset while this list's last submission is pending", *list, completed, -1);
 					return false;
 				});
 			}

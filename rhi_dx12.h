@@ -334,6 +334,12 @@ namespace rhi {
 		};
 		static constexpr uint32_t kIndirects = 16;
 		std::vector<IndirectRecord> indirects;
+		// BASICRHI_LIST_LIFETIME: the first fence its last submission signals, and that value (the queue's progress fence when
+		// the submission signals nothing else).
+		Microsoft::WRL::ComPtr<ID3D12Fence> lastSubmitFence;
+		uint64_t lastSubmitValue = 0;
+		int lastSubmitQueueKind = -1;
+		uint64_t submitCount = 0;
 		std::string instrumentationPassName;
 		std::string instrumentationTechniquePath;
 		std::vector<RootCbvScratchPage> rootCbvScratchPages;
