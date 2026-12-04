@@ -99,6 +99,10 @@ namespace rhi {
 		D3D12_RESOURCE_FLAGS packedFlags = D3D12_RESOURCE_FLAG_NONE;  // the flags it was asked for (the shared buffer may have more)
 		std::shared_ptr<Dx12HeapSpan> span;  // the heap's shared buffers, for a packed buffer
 		std::string name;  // a packed buffer's name: the shared buffer cannot carry it
+		// Where a placed or packed resource sits: its heap and byte range (null heap for a committed one). The kept list check
+		// (BASICRHI_KEPT_LIST_CHECK) compares it with the resources placed later.
+		ID3D12Heap* placedHeap = nullptr;
+		uint64_t placedOffset = 0, placedSize = 0;
 
 		/** @brief Where the buffer starts in res. 0 for a texture or a buffer of its own. */
 		uint64_t BufferOffset() const noexcept { return kind == Dx12ResourceKind::Buffer ? buf.offset : 0; }
@@ -340,6 +344,30 @@ namespace rhi {
 		uint64_t lastSubmitValue = 0;
 		int lastSubmitQueueKind = -1;
 		uint64_t submitCount = 0;
+		// BASICRHI_KEPT_LIST_CHECK: what the recording baked in, checked each time the list is submitted again without a reset.
+		struct KeptResource {
+			ResourceHandle handle{};
+			ID3D12Resource* res = nullptr;  // what the handle named at record time
+			ID3D12Heap* heap = nullptr;     // its placement then (null for a committed resource)
+			uint64_t offset = 0, size = 0;
+			const char* use = "";           // a literal: barrier, indirect arguments, ...
+			uint32_t label = UINT32_MAX;
+		};
+		struct KeptSlot {
+			SIZE_T cpu = 0;                 // the descriptor's CPU address
+			ID3D12Resource* res = nullptr;  // what the slot described at record time
+			uint32_t index = 0;             // the slot index (heap slot)
+			const char* use = "";           // a literal: render target, depth, push table, root constant
+			uint32_t label = UINT32_MAX;
+		};
+		std::vector<KeptResource> keptResources;
+		std::vector<KeptSlot> keptSlots;
+		D3D12_CPU_DESCRIPTOR_HANDLE csuHeapCpuStart{};  // the shader-visible CBV/SRV/UAV heap set, for its slots' CPU addresses
+		uint32_t csuHeapCapacity = 0;
+		uint64_t keptCloseSeq = 0;    // the check's event count when the list was closed
+		uint64_t keptCheckedSeq = 0;  // ... when it was last checked
+		uint32_t submitsSinceReset = 0;
+		uint32_t keptRootLookups = 0;  // root constant values looked up as slots since the reset
 		std::string instrumentationPassName;
 		std::string instrumentationTechniquePath;
 		std::vector<RootCbvScratchPage> rootCbvScratchPages;
@@ -488,6 +516,9 @@ namespace rhi {
 			std::array<std::pair<uint32_t, uint64_t>, 6> waits{}, signals{};  // timeline index, value (the first six)
 			uint64_t progress = 0;  // the queue's progress value this submission signals (0: none)
 			std::vector<Dx12CommandList::IndirectRecord> indirects;  // its lists' indirect commands, the first kIndirects
+			// Its lists, for the kept list check's report (BASICRHI_KEPT_LIST_CHECK): read only for a submission the GPU has not
+			// finished, whose lists are still pending and so alive.
+			std::vector<Dx12CommandList*> commandLists;
 		};
 		static constexpr uint32_t kEntries = 64;
 		static constexpr uint32_t kIndirects = 1024;
@@ -509,6 +540,7 @@ namespace rhi {
 				for (auto* list : a_commandLists)
 					for (const auto& record : list->indirects)
 						if (entry.indirects.size() < kIndirects) entry.indirects.push_back(record);
+				entry.commandLists.assign(a_commandLists.begin(), a_commandLists.end());
 			} catch (...) {
 			}
 			for (const auto& w : a_waits)
