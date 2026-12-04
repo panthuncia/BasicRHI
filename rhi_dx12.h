@@ -332,7 +332,7 @@ namespace rhi {
 			std::array<uint32_t, 8> words{};
 			uint8_t wordCount = 0;
 		};
-		static constexpr uint32_t kIndirects = 16;
+		static constexpr uint32_t kIndirects = 64;
 		std::vector<IndirectRecord> indirects;
 		// BASICRHI_LIST_LIFETIME: the first fence its last submission signals, and that value (the queue's progress fence when
 		// the submission signals nothing else).
@@ -490,7 +490,7 @@ namespace rhi {
 			std::vector<Dx12CommandList::IndirectRecord> indirects;  // its lists' indirect commands, the first kIndirects
 		};
 		static constexpr uint32_t kEntries = 64;
-		static constexpr uint32_t kIndirects = 48;
+		static constexpr uint32_t kIndirects = 1024;
 		std::array<Entry, kEntries> entries{};
 		uint64_t count = 0;
 		void Note(const char* a_kind, uint32_t a_lists, std::span<const TimelinePoint> a_waits, std::span<const TimelinePoint> a_signals,

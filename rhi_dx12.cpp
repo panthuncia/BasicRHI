@@ -6415,7 +6415,15 @@ namespace rhi {
 			std::string words = a_record.wordCount ? "" : "not CPU-visible";
 			for (uint32_t w = 0; w < a_record.wordCount; ++w)
 				words += fmt::format("{}{}", w ? " " : "", a_record.words[w]);
-			spdlog::critical("  '{}' offset {} max count {}{}: {}", a_record.label, a_record.offset, a_record.maxCount, a_record.counted ? " (counted)" : "", words);
+			// The same words read again now, from the buffer itself: a difference means the host rewrote them after the submission.
+			Dx12CommandList::IndirectRecord now = a_record;
+			Dx12ReadIndirectWords(now);
+			std::string current = now.wordCount ? "" : "unreadable";
+			for (uint32_t w = 0; w < now.wordCount; ++w)
+				current += fmt::format("{}{}", w ? " " : "", now.words[w]);
+			const bool changed = now.wordCount != a_record.wordCount || now.words != a_record.words;
+			spdlog::critical("  '{}' resource {} offset {} max count {}{}: {}; now {}{}", a_record.label, static_cast<const void*>(a_record.argument.Get()), a_record.offset,
+				a_record.maxCount, a_record.counted ? " (counted)" : "", words, current, changed ? " (CHANGED since the submission)" : "");
 		}
 
 		/**
@@ -6458,9 +6466,16 @@ namespace rhi {
 							bool large = false;
 							for (uint32_t w = 0; w < (std::min)(static_cast<uint32_t>(record.wordCount), 4u); ++w)
 								large = large || record.words[w] >= (1u << 24);
-							if (!large)
+							// Or, in the queue's last four submissions, words the host rewrote since the submission (read again now).
+							bool changed = false;
+							if (seq + 4 >= log.count) {
+								Dx12CommandList::IndirectRecord now = record;
+								Dx12ReadIndirectWords(now);
+								changed = now.wordCount == record.wordCount && now.words != record.words;
+							}
+							if (!large && !changed)
 								continue;
-							spdlog::critical("DX12 queue {} submission #{}: an indirect command with large words:", q, e.seq);
+							spdlog::critical("DX12 queue {} submission #{}: an indirect command with {} words:", q, e.seq, large ? "large" : "changed");
 							Dx12LogIndirectRecord(record);
 						}
 					}
