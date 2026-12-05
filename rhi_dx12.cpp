@@ -46,6 +46,7 @@
 #include <filesystem>
 #include <future>
 #include <deque>
+#include <map>
 #include <queue>
 #include <cstring>
 #include <charconv>
@@ -496,24 +497,42 @@ namespace rhi {
 	static std::atomic_uint32_t g_dredReportState{ 0 }; // 0=ready, 1=writing, 2=written
 
 	// ---- Crash markers ----
-	// DeviceCreateInfo::enableCrashMarkers: each list writes, with WriteBufferImmediate, the id of the marker the GPU began (top of
-	// pipe) and the last it finished (bottom of pipe) into its slot pair of a system-memory buffer, at its begin and end and at
-	// every debug label. The buffer stays readable after a removal, so the report names the label a list stopped in when DRED
-	// gives nothing (AMD's driver reports no breadcrumbs). As the Vulkan backend's crash markers.
+	// DeviceCreateInfo::enableCrashMarkers: each recording of a list gets a slot pair of a system-memory buffer, and writes into it
+	// with WriteBufferImmediate the id of the marker the GPU began (top of pipe) and the last it finished (bottom of pipe), at its
+	// begin and end and at every debug label. A submission stamps the slots of the recordings it carries. The buffer stays
+	// readable after a removal, so the report names, per queue, the first submitted recording that did not finish and the label it
+	// stopped after, when DRED gives nothing (AMD's driver reports no breadcrumbs). A slot is per recording, not per list, because
+	// a list may be reset while its last submission still runs. A slot stays its recording's while the list may still submit it
+	// (kept lists are submitted again for many frames); the list's next reset or its destruction frees it, and freed slots are
+	// taken oldest first. As the Vulkan backend's crash markers.
 	struct Dx12CrashMarkers {
-		static constexpr uint32_t kSlots = 1024;        // lists past this many share slots
-		static constexpr uint32_t kSlotMarkers = 4096;  // the markers a slot remembers since its list's reset
+		static constexpr uint32_t kSlots = 16384;       // recordings remembered at once
+		static constexpr uint32_t kSlotMarkers = 4096;  // the markers a recording remembers
+		struct Slot {
+			const char* name = nullptr;
+			std::vector<std::pair<uint32_t, const char*>> markers;
+			uint32_t endId = 0;       // its "command list end" marker; 0 while it records
+			uint64_t submitSeq = 0;   // the last submission that carried it; 0 if none did
+			std::chrono::steady_clock::time_point submitted{};  // when it was last submitted
+			std::chrono::steady_clock::time_point recorded{};   // when it began recording
+			int queueKind = -1;
+			ID3D12CommandQueue* queue = nullptr;
+			bool live = false;        // its list may still submit it
+			D3D12_COMMAND_LIST_TYPE type{};
+		};
 		std::atomic<bool> enabled{ false };
 		std::once_flag created;
 		Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
 		D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
 		volatile uint32_t* mapped = nullptr;  // kSlots pairs of { begun, finished }
-		std::atomic<uint32_t> nextSlot{ 0 };
 		std::mutex mutex;  // guards everything below
+		std::deque<uint32_t> freeSlots;  // oldest freed first
+		uint64_t recordings = 0;
+		uint64_t forcedReuse = 0;  // slots taken from a live recording because none was free
+		uint64_t nextSubmit = 1;
 		uint32_t nextId = 1;
 		std::unordered_set<std::string> names;  // interned, so the pointers below stay valid
-		std::array<const char*, kSlots> slotNames{};
-		std::array<std::vector<std::pair<uint32_t, const char*>>, kSlots> slotMarkers{};
+		std::vector<Slot> slots;
 	};
 	static Dx12CrashMarkers g_dx12Markers;
 
@@ -545,16 +564,66 @@ namespace rhi {
 			}
 			std::memset(mapped, 0, static_cast<size_t>(desc.Width));
 			buffer->SetName(L"BasicRHI crash markers");
+			try {
+				const std::lock_guard lock(g_dx12Markers.mutex);
+				g_dx12Markers.slots.resize(Dx12CrashMarkers::kSlots);
+				for (uint32_t slot = 0; slot < Dx12CrashMarkers::kSlots; ++slot)
+					g_dx12Markers.freeSlots.push_back(slot);
+			} catch (...) {
+				spdlog::warn("D3D12 crash markers: no memory for the slots; markers are off");
+				return;
+			}
 			g_dx12Markers.buffer = buffer;
 			g_dx12Markers.gpu = buffer->GetGPUVirtualAddress();
 			g_dx12Markers.mapped = static_cast<volatile uint32_t*>(mapped);
-			spdlog::info("D3D12 crash markers on: {} list slots", Dx12CrashMarkers::kSlots);
+			spdlog::info("D3D12 crash markers on: {} recording slots", Dx12CrashMarkers::kSlots);
 		});
 		return g_dx12Markers.mapped != nullptr;
 	}
 
-	/** @brief Writes a marker into the list: its slot pair's begun (top of pipe) and finished (bottom of pipe) ids. */
-	static void Dx12WriteCrashMarker(Dx12CommandList& a_list, std::string_view a_name) noexcept {
+	/** @brief The list's recording no longer submits (caller holds the mutex): its slot goes to the back of the free slots. */
+	static void Dx12FreeCrashMarkerSlot(Dx12CommandList& a_list) {
+		auto& markers = g_dx12Markers;
+		if (a_list.crashMarkerSlot == UINT32_MAX)
+			return;
+		auto& own = markers.slots[a_list.crashMarkerSlot];
+		if (own.live) {
+			own.live = false;
+			markers.freeSlots.push_back(a_list.crashMarkerSlot);
+		}
+		a_list.crashMarkerSlot = UINT32_MAX;
+	}
+
+	/** @brief Gives the list's recording a slot of its own (caller holds the mutex): the oldest free slot, its pair zeroed. */
+	static void Dx12TakeCrashMarkerSlot(Dx12CommandList& a_list) {
+		auto& markers = g_dx12Markers;
+		Dx12FreeCrashMarkerSlot(a_list);
+		uint32_t slot = 0;
+		if (!markers.freeSlots.empty()) {
+			slot = markers.freeSlots.front();
+			markers.freeSlots.pop_front();
+		} else {
+			slot = static_cast<uint32_t>(markers.recordings % Dx12CrashMarkers::kSlots);
+			++markers.forcedReuse;
+		}
+		++markers.recordings;
+		auto& own = markers.slots[slot];
+		own.name = nullptr;
+		own.markers.clear();
+		own.endId = 0;
+		own.submitSeq = 0;
+		own.queueKind = -1;
+		own.queue = nullptr;
+		own.live = true;
+		own.recorded = std::chrono::steady_clock::now();
+		own.type = a_list.type;
+		markers.mapped[slot * 2] = 0;
+		markers.mapped[slot * 2 + 1] = 0;
+		a_list.crashMarkerSlot = slot;
+	}
+
+	/** @brief Writes a marker into the list: its recording's slot pair gets the begun (top of pipe) and finished (bottom of pipe) id. */
+	static void Dx12WriteCrashMarker(Dx12CommandList& a_list, std::string_view a_name, bool a_end = false) noexcept {
 		auto& markers = g_dx12Markers;
 		if (!markers.enabled.load(std::memory_order_relaxed) || !a_list.cl || a_list.bundle || !a_list.dev || !a_list.dev->pNativeDevice)
 			return;
@@ -564,15 +633,17 @@ namespace rhi {
 			uint32_t id = 0;
 			{
 				const std::lock_guard lock(markers.mutex);
-				if (a_list.crashMarkerSlot == UINT32_MAX) {
-					a_list.crashMarkerSlot = markers.nextSlot.fetch_add(1, std::memory_order_relaxed) % Dx12CrashMarkers::kSlots;
-					markers.slotNames[a_list.crashMarkerSlot] = markers.names.emplace(a_list.debugName).first->c_str();
-				}
+				if (a_list.crashMarkerSlot == UINT32_MAX)
+					Dx12TakeCrashMarkerSlot(a_list);
 				id = markers.nextId++;
 				if (id == 0) id = markers.nextId++;
 				const char* stored = markers.names.emplace(a_name.empty() ? std::string_view("(unnamed)") : a_name).first->c_str();
-				auto& own = markers.slotMarkers[a_list.crashMarkerSlot];
-				if (own.size() < Dx12CrashMarkers::kSlotMarkers) own.emplace_back(id, stored);
+				auto& own = markers.slots[a_list.crashMarkerSlot];
+				if (own.markers.size() < Dx12CrashMarkers::kSlotMarkers) own.markers.emplace_back(id, stored);
+				if (a_end) {
+					own.endId = id;
+					own.name = markers.names.emplace(a_list.debugName).first->c_str();
+				}
 			}
 			const D3D12_GPU_VIRTUAL_ADDRESS pair = markers.gpu + uint64_t(a_list.crashMarkerSlot) * 2 * sizeof(uint32_t);
 			const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = { { pair, id }, { pair + sizeof(uint32_t), id } };
@@ -582,52 +653,157 @@ namespace rhi {
 		}
 	}
 
-	/** @brief A list begins again: its slot's remembered markers are its last recording's. */
-	static void Dx12ClearCrashMarkerSlot(Dx12CommandList& a_list) noexcept {
+	/** @brief A list begins a recording: it takes a new slot, so a submission of its last recording that still runs keeps its own. */
+	static void Dx12BeginCrashMarkerRecording(Dx12CommandList& a_list) noexcept {
 		auto& markers = g_dx12Markers;
-		if (!markers.enabled.load(std::memory_order_relaxed) || a_list.crashMarkerSlot == UINT32_MAX)
+		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped || a_list.bundle)
 			return;
 		try {
 			const std::lock_guard lock(markers.mutex);
-			markers.slotMarkers[a_list.crashMarkerSlot].clear();
+			Dx12TakeCrashMarkerSlot(a_list);
 		} catch (...) {
 		}
 	}
 
-	/** @brief At a removal: every list slot's last begun and finished marker, and the markers around an in-flight list's. */
+	/** @brief A list is destroyed: its recording's slot is free again. */
+	static void Dx12ReleaseCrashMarkerSlot(Dx12CommandList& a_list) noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped)
+			return;
+		try {
+			const std::lock_guard lock(markers.mutex);
+			Dx12FreeCrashMarkerSlot(a_list);
+		} catch (...) {
+		}
+	}
+
+	/** @brief A submission to a queue of the given kind carries these recordings: their slots get its sequence number. */
+	static void Dx12StampCrashMarkerSubmit(Span<CommandList> a_lists, int a_queueKind, ID3D12CommandQueue* a_queue) noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped)
+			return;
+		try {
+			const std::lock_guard lock(markers.mutex);
+			const uint64_t seq = markers.nextSubmit++;
+			for (auto& list : a_lists) {
+				auto* state = dx12_detail::CL(&list);
+				if (!state || state->crashMarkerSlot == UINT32_MAX)
+					continue;
+				auto& own = markers.slots[state->crashMarkerSlot];
+				// A recording submitted again: its last execution is done (a list is never pending twice), so its pair starts over.
+				if (own.submitSeq != 0) {
+					markers.mapped[state->crashMarkerSlot * 2] = 0;
+					markers.mapped[state->crashMarkerSlot * 2 + 1] = 0;
+				}
+				own.submitSeq = seq;
+				own.submitted = std::chrono::steady_clock::now();
+				own.queueKind = a_queueKind;
+				own.queue = a_queue;
+			}
+		} catch (...) {
+		}
+	}
+
+	// Guards Dx12Timeline::queueRefs: queues submit on their own threads.
+	static std::mutex g_dx12TimelineRefMutex;
+
+	/** @brief A queue's debug name, for the report. */
+	static std::string Dx12QueueName(ID3D12CommandQueue* a_queue) {
+		if (!a_queue) return "(none)";
+		wchar_t wide[128]{};
+		UINT bytes = sizeof(wide) - sizeof(wchar_t);
+		if (FAILED(a_queue->GetPrivateData(WKPDID_D3DDebugObjectNameW, &bytes, wide)))
+			return std::format("queue {}", static_cast<void*>(a_queue));
+		std::string name;
+		for (const wchar_t* c = wide; *c; ++c) name += static_cast<char>(*c < 128 ? *c : '?');
+		return name;
+	}
+
+	/**
+	 * @brief At a removal: per queue, the newest submission whose recording finished and the submitted recordings that did not, in
+	 * submission order, with their markers. A value in a slot older than its recording's first marker was written by another
+	 * recording that once held the slot (counted, not printed).
+	 */
 	static void Dx12DumpCrashMarkers() noexcept {
 		auto& markers = g_dx12Markers;
 		if (!markers.mapped)
 			return;
 		try {
 			const std::lock_guard lock(markers.mutex);
-			const auto nameOf = [&](uint32_t a_slot, uint32_t a_id) -> const char* {
-				if (a_id == 0) return "(none)";
-				const auto& own = markers.slotMarkers[a_slot];
-				const auto found = std::lower_bound(own.begin(), own.end(), a_id, [](const auto& a, uint32_t b) { return a.first < b; });
-				return found != own.end() && found->first == a_id ? found->second : "(not this recording's)";
+			struct Entry {
+				uint32_t slot;
+				uint32_t begun;
+				uint32_t finished;
 			};
-			const uint32_t used = (std::min)(markers.nextSlot.load(std::memory_order_relaxed), Dx12CrashMarkers::kSlots);
-			uint32_t inFlight = 0;
-			for (uint32_t slot = 0; slot < used; ++slot) {
+			struct QueueState {
+				uint64_t lastDone = 0;
+				std::chrono::steady_clock::time_point lastDoneAt{};
+				std::vector<Entry> unfinished;
+			};
+			std::map<ID3D12CommandQueue*, QueueState> queues;
+			const auto now = std::chrono::steady_clock::now();
+			uint32_t done = 0, foreign = 0;
+			for (uint32_t slot = 0; slot < Dx12CrashMarkers::kSlots; ++slot) {
+				const auto& own = markers.slots[slot];
+				if (own.submitSeq == 0 || own.markers.empty())
+					continue;
 				const uint32_t begun = markers.mapped[slot * 2];
 				const uint32_t finished = markers.mapped[slot * 2 + 1];
-				if (begun == finished)
+				auto& queue = queues[own.queue];
+				if (own.endId != 0 && finished == own.endId) {
+					++done;
+					if (own.submitSeq > queue.lastDone) {
+						queue.lastDone = own.submitSeq;
+						queue.lastDoneAt = own.submitted;
+					}
 					continue;
-				++inFlight;
-				spdlog::error("D3D12 crash markers: list {} '{}' IN FLIGHT: began #{} '{}', finished #{} '{}'", slot,
-					markers.slotNames[slot] ? markers.slotNames[slot] : "", begun, nameOf(slot, begun), finished, nameOf(slot, finished));
-				const auto& own = markers.slotMarkers[slot];
-				const auto at = [&](uint32_t id) {
-					return static_cast<size_t>(std::lower_bound(own.begin(), own.end(), id, [](const auto& a, uint32_t b) { return a.first < b; }) - own.begin());
-				};
-				const size_t from = at((std::min)(begun, finished));
-				const size_t to = (std::min)(own.size(), at((std::max)(begun, finished)) + 4);
-				for (size_t i = from >= 4 ? from - 4 : 0; i < to && i < from + 64; ++i)
-					spdlog::error("D3D12 crash markers:   list {} marker #{} '{}'{}", slot, own[i].first, own[i].second ? own[i].second : "",
-						own[i].first == begun ? " <- began" : own[i].first == finished ? " <- finished" : "");
+				}
+				const uint32_t first = own.markers.front().first;
+				if ((begun != 0 && begun < first) || (finished != 0 && finished < first)) {
+					++foreign;
+					continue;
+				}
+				queue.unfinished.push_back({ slot, begun, finished });
 			}
-			spdlog::error("D3D12 crash markers: {} of {} list slots in flight", inFlight, used);
+			spdlog::error("D3D12 crash markers: {} recordings made ({} took a live slot), {} submitted ones in the slots finished, {} slots hold another "
+						  "recording's marker",
+				markers.recordings, markers.forcedReuse, done, foreign);
+			const auto nameOf = [&](const Dx12CrashMarkers::Slot& a_own, uint32_t a_id) -> const char* {
+				if (a_id == 0) return "(none)";
+				const auto found = std::lower_bound(a_own.markers.begin(), a_own.markers.end(), a_id, [](const auto& a, uint32_t b) { return a.first < b; });
+				return found != a_own.markers.end() && found->first == a_id ? found->second : "(not this recording's)";
+			};
+			for (auto& [queuePtr, queue] : queues) {
+				std::sort(queue.unfinished.begin(), queue.unfinished.end(),
+					[&](const Entry& a, const Entry& b) { return markers.slots[a.slot].submitSeq < markers.slots[b.slot].submitSeq; });
+				spdlog::error("D3D12 crash markers: queue '{}': newest finished submission #{} (submitted {:.1f} ms before this report), {} submitted "
+							  "recordings unfinished",
+					Dx12QueueName(queuePtr), queue.lastDone, std::chrono::duration<double, std::milli>(now - queue.lastDoneAt).count(), queue.unfinished.size());
+				uint32_t unstarted = 0;
+				for (const auto& entry : queue.unfinished) {
+					const auto& own = markers.slots[entry.slot];
+					const bool started = entry.begun != 0 || entry.finished != 0;
+					if (!started && unstarted++ >= 6)
+						continue;
+					const auto ago = [&](std::chrono::steady_clock::time_point a_at) { return std::chrono::duration<double, std::milli>(now - a_at).count(); };
+					spdlog::error("D3D12 crash markers:  submission #{} list '{}': {}; began #{} '{}', finished #{} '{}' ({} markers; submitted {:.1f} ms "
+								  "and recorded {:.1f} ms before this report)",
+						own.submitSeq, own.name ? own.name : "", started ? "STARTED, NOT FINISHED" : "not started", entry.begun, nameOf(own, entry.begun),
+						entry.finished, nameOf(own, entry.finished), own.markers.size(), ago(own.submitted), ago(own.recorded));
+					const auto at = [&](uint32_t id) {
+						return static_cast<size_t>(std::lower_bound(own.markers.begin(), own.markers.end(), id, [](const auto& a, uint32_t b) { return a.first < b; }) - own.markers.begin());
+					};
+					// A started recording: the markers around where it stopped. An unstarted one: its first markers.
+					const size_t from = started ? at((std::min)(entry.begun, entry.finished)) : 0;
+					const size_t to = started ? (std::min)(own.markers.size(), at((std::max)(entry.begun, entry.finished)) + 6) : (std::min)(own.markers.size(), size_t(8));
+					for (size_t i = from >= 6 ? from - 6 : 0; i < to && i < from + 96; ++i)
+						spdlog::error("D3D12 crash markers:    #{} '{}'{}", own.markers[i].first, own.markers[i].second ? own.markers[i].second : "",
+							own.markers[i].first == entry.begun && own.markers[i].first == entry.finished ? " <- began, finished" :
+							own.markers[i].first == entry.begun                                         ? " <- began" :
+							own.markers[i].first == entry.finished                                      ? " <- finished" :
+																										  "");
+				}
+			}
 		} catch (...) {
 		}
 	}
@@ -2538,6 +2714,8 @@ namespace rhi {
 				return;
 			}
 			auto* impl = dx12_detail::Dev(d);
+			if (auto* state = impl->commandLists.get(p->GetHandle()))
+				Dx12ReleaseCrashMarkerSlot(*state);
 			impl->commandLists.free(p->GetHandle());
 			p->Reset();
 		}
@@ -5359,6 +5537,20 @@ namespace rhi {
 
 
 		static void d_destroyTimeline(DeviceDeletionContext* d, TimelineHandle t) noexcept {
+			// A queue that has not yet passed a wait or signal on the fence still references it when it is released.
+			if (auto* TL = dx12_detail::Dev(d)->timelines.get(t)) {
+				try {
+					const std::lock_guard lock(g_dx12TimelineRefMutex);
+					const uint64_t completed = TL->fence ? TL->fence->GetCompletedValue() : 0;
+					for (const auto& ref : TL->queueRefs) {
+						const uint64_t progress = ref.progress ? ref.progress->GetCompletedValue() : UINT64_MAX;
+						if (progress != UINT64_MAX && progress < ref.progressValue)
+							spdlog::error("D3D12 timeline '{}' destroyed while queue '{}' has not passed its {} of value {} (fence at {}; queue progress {} of {})",
+								TL->debugName, Dx12QueueName(ref.queue), ref.wait ? "wait" : "signal", ref.value, completed, progress, ref.progressValue);
+					}
+				} catch (...) {
+				}
+			}
 			dx12_detail::Dev(d)->timelines.free(t);
 		}
 
@@ -6581,6 +6773,28 @@ namespace rhi {
 			timeline.lastSubmittedSignalValue = (std::max)(timeline.lastSubmittedSignalValue, value);
 		}
 
+		/** @brief Hang mode: the queue waits on or signals the timeline in its next submission, noted for the check at its destruction. */
+		static void Dx12NoteTimelineQueueRef(Dx12Device* dev, Dx12QueueState* qs, Dx12Timeline& timeline, uint64_t value, bool wait) noexcept {
+			// Hang mode only (with the crash markers): it takes a lock at every wait and signal.
+			if (!dev || !qs || !qs->hasProgress || !g_dx12Markers.enabled.load(std::memory_order_relaxed))
+				return;
+			auto* progress = dev->timelines.get(qs->progress);
+			if (!progress || !progress->fence)
+				return;
+			try {
+				const std::lock_guard lock(g_dx12TimelineRefMutex);
+				const uint64_t after = qs->progressSubmitted + 1;
+				for (auto& ref : timeline.queueRefs)
+					if (ref.queue == qs->pNativeQueue.Get() && ref.wait == wait) {
+						ref.progressValue = (std::max)(ref.progressValue, after);
+						ref.value = (std::max)(ref.value, value);
+						return;
+					}
+				timeline.queueRefs.push_back({ qs->pNativeQueue.Get(), progress->fence.Get(), after, value, wait });
+			} catch (...) {
+			}
+		}
+
 		static void Dx12RecordTimelineWait(
 			Dx12Timeline& timeline,
 			const Queue& queue,
@@ -7047,6 +7261,7 @@ namespace rhi {
 				}
 				const uint64_t completedBefore = TL->fence ? TL->fence->GetCompletedValue() : 0;
 				Dx12RecordTimelineWait(*TL, *q, w.value, completedBefore, "q_submit");
+				Dx12NoteTimelineQueueRef(dev, qs, *TL, w.value, true);
 				if (completedBefore == UINT64_MAX) {
 					Dx12LogTimelineHistory("q_submit pre-wait saw UINT64_MAX", w.t, *TL, completedBefore);
 					LogDredData();
@@ -7092,6 +7307,7 @@ namespace rhi {
 						static_cast<int>(q->GetKind()),
 						commandList ? commandList->debugName : "<null>");
 				}
+				Dx12StampCrashMarkerSubmit(lists, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
 				qs->pNativeQueue->ExecuteCommandLists(static_cast<uint32_t>(native.size()), native.data());
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 				for (auto& L : lists) {
@@ -7136,6 +7352,7 @@ namespace rhi {
 					qs->lastSignaledValue[sgn.t] = sgn.value;
 				}
 #endif
+				Dx12NoteTimelineQueueRef(dev, qs, *TL, sgn.value, false);
 				if (const auto hr = qs->pNativeQueue->Signal(TL->fence.Get(), sgn.value); FAILED(hr)) {
 					RHI_FAIL(ToRHI(hr));
 				}
@@ -9757,6 +9974,7 @@ namespace rhi {
 			}
 			qs->lastSignaledValue[p.t] = p.value;
 #endif
+			Dx12NoteTimelineQueueRef(qs->dev, qs, *TL, p.value, false);
 			const HRESULT hr = qs->pNativeQueue->Signal(TL->fence.Get(), p.value);
 			if (FAILED(hr)) {
 				return Result::Failed;
@@ -9787,6 +10005,7 @@ namespace rhi {
 			}
 			const uint64_t completedBefore = TL->fence ? TL->fence->GetCompletedValue() : 0;
 			Dx12RecordTimelineWait(*TL, *q, p.value, completedBefore, "q_wait");
+			Dx12NoteTimelineQueueRef(qs->dev, qs, *TL, p.value, true);
 			if (completedBefore == UINT64_MAX) {
 				Dx12LogTimelineHistory("q_wait saw UINT64_MAX before wait", p.t, *TL, completedBefore);
 				LogDredData();
@@ -10149,7 +10368,7 @@ namespace rhi {
 #endif
 				w->tracyGpuZoneStack.pop_back();
 			}
-			Dx12WriteCrashMarker(*w, "command list end");
+			Dx12WriteCrashMarker(*w, "command list end", true);
 			const auto closeResult = w->cl->Close();
 			w->open = false;
 			w->closeFailed = FAILED(closeResult);
@@ -10285,7 +10504,7 @@ namespace rhi {
 				l->open = true;
 				l->closeFailed = false;
 				Dx12NoteReset(*l);
-				Dx12ClearCrashMarkerSlot(*l);
+				Dx12BeginCrashMarkerRecording(*l);
 				Dx12WriteCrashMarker(*l, "command list begin");
 				// Reset onto another allocator: that allocator's Reset closes it too.
 				const auto handle = cl->GetHandle();
