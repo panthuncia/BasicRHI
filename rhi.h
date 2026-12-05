@@ -3851,7 +3851,9 @@ namespace rhi {
 		 * @brief Opens the on-disk pipeline cache at `path` (null closes it), replacing any open one without saving it.
 		 * Every pipeline created afterwards goes through it. A file for another device or driver, or a damaged one, is
 		 * ignored and replaced on the next save. DeviceCreateInfo::pipelineCachePath opens one at creation; an adopted
-		 * device opens it here. Call it before creating pipelines, not while other threads create them.
+		 * device opens it here. Call it before creating pipelines, not while other threads create them. Vulkan keeps one
+		 * set of files per device configuration (its enabled extensions and features): `path` gets `.dev<hash>` before
+		 * its extension, so DXVK's device and BasicRHI's own never load each other's pipelines.
 		 */
 		Result OpenPipelineCache(const char* path) noexcept {
 			return vt->abi_version >= 15 && vt->openPipelineCache ? vt->openPipelineCache(this, path) : Result::Unsupported;

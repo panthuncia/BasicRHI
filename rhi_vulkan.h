@@ -1028,6 +1028,12 @@ namespace rhi {
 		bool maintenance5Enabled = false;
 		// VK_KHR_pipeline_binary's pipelineBinaries: the pipeline binary store (pipelineBinaries below).
 		bool pipelineBinaryEnabled = false;
+		// A hash of what the device was created with that a driver may compile into its pipelines: its enabled extensions and
+		// feature structures (VkDeviceConfigurationHash). The pipeline cache file and the binary and identifier stores are kept
+		// per value (VkDeviceCachePath). DXVK's device and BasicRHI's own enable different features on the same GPU and driver,
+		// and AMD's driver lays out a pipeline's push constants and descriptor buffer addresses differently for each, so a
+		// pipeline built by one misreads its bindings on the other.
+		uint64_t deviceConfigurationHash = 0;
 		// VK_EXT_shader_module_identifier's shaderModuleIdentifier: the module identifier store (loweredModules.identifiers).
 		bool shaderModuleIdentifierEnabled = false;
 		// VK_EXT_pipeline_robustness's pipelineRobustness. When chainPipelineRobustness is set, every graphics and compute
@@ -1278,10 +1284,9 @@ namespace rhi {
 			// Entries unused for this many sessions are left out of the file.
 			static constexpr uint32_t kMaxIdleSessions = 4;
 			// Entries unused this session are kept in the file only while it stays under this size. Each binary counts once.
-			// One file serves every device on the same driver: a game run in guest mode (about 300 MB of binaries on AMD) and in
-			// native Vulkan (about 200 MB) keeps both sets, so switching modes does not rebuild every pipeline (12 minutes for
-			// the guest's on an RX 6600).
-			static constexpr uint64_t kMaxFileBytes = uint64_t(1024) << 20;
+			// Each device configuration has its own file (VulkanDevice::deviceConfigurationHash), so this holds one mode's
+			// pipelines: about 300 MB of binaries for guest mode on AMD and about 200 MB for native Vulkan.
+			static constexpr uint64_t kMaxFileBytes = uint64_t(512) << 20;
 			// Where a static sampler sat in the static-sampler tail last time: its sampler key (VkSamplerCacheKey), its element
 			// count and its offset past samplerCapacity. Lowered shaders bake the element in, so the same placement every run
 			// keeps their store keys the same.

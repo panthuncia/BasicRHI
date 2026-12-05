@@ -11861,6 +11861,59 @@ namespace rhi {
 			return identity;
 		}
 
+		// VulkanDevice::deviceConfigurationHash: the enabled device extensions (sorted, so their order does not count), the core
+		// features, and the feature structures of the create info's chain. The Vulkan 1.1 to 1.4 feature structures are hashed
+		// whole; another structure by its type alone, which still tells devices that enable different extensions apart.
+		static uint64_t VkDeviceConfigurationHash(const char* const* a_extensions, uint32_t a_extensionCount, const void* a_featureChain,
+			const VkPhysicalDeviceFeatures* a_coreFeatures) noexcept {
+			detail::Fnv1a64 hash;
+			try {
+				std::vector<std::string_view> names;
+				for (uint32_t i = 0; a_extensions && i < a_extensionCount; ++i)
+					if (a_extensions[i]) names.emplace_back(a_extensions[i]);
+				std::sort(names.begin(), names.end());
+				names.erase(std::unique(names.begin(), names.end()), names.end());
+				for (const std::string_view name : names) {
+					hash.AddValue(static_cast<uint64_t>(name.size()));
+					hash.Add(name.data(), name.size());
+				}
+			} catch (...) {
+				hash.AddValue(uint32_t{ 0xFFFFFFFFu });
+			}
+			hash.AddValue(a_coreFeatures != nullptr);
+			if (a_coreFeatures) hash.AddValue(*a_coreFeatures);
+			// A structure's members past sType and pNext (all VkBool32), so neither the chain's addresses nor padding count.
+			const auto addWhole = [&hash]<class T>(const void* a_struct, T) {
+				static_assert(sizeof(T) > sizeof(VkBaseInStructure));
+				hash.Add(static_cast<const uint8_t*>(a_struct) + sizeof(VkBaseInStructure), sizeof(T) - sizeof(VkBaseInStructure));
+			};
+			for (auto* s = static_cast<const VkBaseInStructure*>(a_featureChain); s; s = s->pNext) {
+				hash.AddValue(s->sType);
+				switch (s->sType) {
+				case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: addWhole(s, VkPhysicalDeviceFeatures2{}); break;
+				case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: addWhole(s, VkPhysicalDeviceVulkan11Features{}); break;
+				case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: addWhole(s, VkPhysicalDeviceVulkan12Features{}); break;
+				case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: addWhole(s, VkPhysicalDeviceVulkan13Features{}); break;
+#if defined(VK_VERSION_1_4)
+				case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES: addWhole(s, VkPhysicalDeviceVulkan14Features{}); break;
+#endif
+				default: break;
+				}
+			}
+			return hash.Value();
+		}
+
+		// This device's pipeline cache file: `a_path` with `.dev<deviceConfigurationHash>` before its extension
+		// (pipelines-vulkan.bin -> pipelines-vulkan.dev0123456789abcdef.bin). The binary and identifier stores sit beside it.
+		static std::string VkDeviceCachePath(const VulkanDevice* impl, const char* a_path) {
+			const std::filesystem::path path = detail::PipelineCachePath(a_path);
+			std::filesystem::path name = path.stem();
+			name += std::format(".dev{:016x}", impl->deviceConfigurationHash);
+			name += path.extension();
+			const std::u8string text = (path.parent_path() / name).u8string();
+			return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+		}
+
 		// The payload's own header (VkPipelineCacheHeaderVersionOne) must name this device too: a driver may reject or
 		// misread data from another one.
 		static bool VkPipelineCacheDataMatchesDevice(const VulkanDevice* impl, const std::vector<uint8_t>& data) noexcept {
@@ -12942,7 +12995,7 @@ namespace rhi {
 			impl->loweredModules.path.clear();
 		}
 
-		static Result d_openPipelineCache(Device* device, const char* path) noexcept {
+		static Result d_openPipelineCache(Device* device, const char* a_path) noexcept {
 			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
 			if (!impl || impl->device == VK_NULL_HANDLE) {
 				RHI_FAIL(Result::InvalidArgument);
@@ -12950,10 +13003,13 @@ namespace rhi {
 			auto& state = impl->pipelineCache;
 			const std::unique_lock lock(state.mutex);
 			VkClosePipelineCacheLocked(impl);
-			if (!path || !*path) {
+			if (!a_path || !*a_path) {
 				return Result::Ok;
 			}
 			try {
+				// Each device configuration keeps its own files (VulkanDevice::deviceConfigurationHash).
+				const std::string devicePath = VkDeviceCachePath(impl, a_path);
+				const char* const path = devicePath.c_str();
 				state.identity = VkPipelineCacheIdentity(impl);
 				std::vector<uint8_t> payload;
 				// A VkPipelineCache cannot drop entries, so its file keeps every pipeline made on this driver, by every build and
@@ -20840,6 +20896,8 @@ namespace rhi {
 		}
 		impl->physicalDevice = physicalDevice;
 		impl->device = device;
+		impl->deviceConfigurationHash = VkDeviceConfigurationHash(deviceCreateInfo.ppEnabledExtensionNames, deviceCreateInfo.enabledExtensionCount,
+			deviceCreateInfo.pNext, deviceCreateInfo.pEnabledFeatures);
 		impl->physicalDeviceProperties = physicalDeviceProperties;
 		impl->memoryProperties = memoryProperties;
 		impl->supportedFeatures = supportedFeatures;
@@ -21240,6 +21298,8 @@ namespace rhi {
 			impl->instance = info.instance;
 			impl->physicalDevice = info.physicalDevice;
 			impl->device = info.device;
+			impl->deviceConfigurationHash = VkDeviceConfigurationHash(info.enabledDeviceExtensions, info.enabledDeviceExtensionCount, info.enabledFeatureChain,
+				info.enabledCoreFeatures);
 			impl->ownsInstance = false;
 			impl->ownsDevice = false;
 			impl->debugUtilsEnabled = VkNameListContains(info.enabledInstanceExtensions, info.enabledInstanceExtensionCount, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
