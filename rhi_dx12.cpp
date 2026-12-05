@@ -2364,11 +2364,34 @@ namespace rhi {
 			std::unordered_map<SIZE_T, Slot> slots;  // by descriptor CPU address
 			static constexpr size_t kKept = 16384;
 		};
-		// The thread that last submitted to a queue. The check notes only lists recorded on it: ORG records its inline late lists, the
-		// kept ones, on the submitting thread. Noting every list would slow the recording workers enough to change the timing.
-		static std::atomic<DWORD> g_dx12KeptSubmitThread{ 0 };
+		// The threads that recorded a list later submitted again without a reset. The check notes only lists recorded on them: ORG
+		// records its kept lists on a few threads. Noting every list would slow the recording workers enough to change the timing.
+		// A thread is learned at the first resubmission of a list it recorded, so its later recordings are noted.
+		static constexpr size_t kDx12KeptThreads = 8;
+		static std::atomic<DWORD> g_dx12KeptThreads[kDx12KeptThreads]{};
 		static bool Dx12KeptNotes() noexcept {
-			return Dx12KeptListCheckMode() > 0 && GetCurrentThreadId() == g_dx12KeptSubmitThread.load(std::memory_order_relaxed);
+			if (Dx12KeptListCheckMode() <= 0)
+				return false;
+			const DWORD self = GetCurrentThreadId();
+			for (const auto& thread : g_dx12KeptThreads)
+				if (thread.load(std::memory_order_relaxed) == self)
+					return true;
+			return false;
+		}
+		static void Dx12KeptLearnThread(DWORD a_thread) noexcept {
+			if (!a_thread)
+				return;
+			for (auto& thread : g_dx12KeptThreads) {
+				DWORD expected = thread.load(std::memory_order_relaxed);
+				if (expected == a_thread)
+					return;
+				if (expected == 0 && thread.compare_exchange_strong(expected, a_thread, std::memory_order_relaxed)) {
+					spdlog::info("BasicRHI kept list check: noting the lists recorded on thread {}", a_thread);
+					return;
+				}
+				if (expected == a_thread)
+					return;
+			}
 		}
 
 		static Dx12KeptCheckState& Dx12KeptCheck() noexcept {
@@ -7285,11 +7308,11 @@ namespace rhi {
 			}
 
 			if (Dx12KeptListCheckMode() > 0) {
-				for (uint32_t i = 0; i < lists.size; ++i)
-					++dx12_detail::CL(&lists.data[i])->submitsSinceReset;
-				// The graph host's submissions carry many lists; the present threads' carry one or two.
-				if (q->GetKind() == QueueKind::Graphics && lists.size >= 5)
-					g_dx12KeptSubmitThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+				for (uint32_t i = 0; i < lists.size; ++i) {
+					auto* list = dx12_detail::CL(&lists.data[i]);
+					if (++list->submitsSinceReset == 2)
+						Dx12KeptLearnThread(list->recordThread);
+				}
 			}
 
 			// Execute command lists
@@ -10262,6 +10285,7 @@ namespace rhi {
 			l.keptCheckedSeq = 0;
 			l.keptRootLookups = 0;
 			l.submitsSinceReset = 0;
+			l.recordThread = GetCurrentThreadId();
 			l.csuHeapCpuStart = {};
 			l.csuHeapCapacity = 0;
 		}
@@ -14400,6 +14424,8 @@ namespace rhi {
 			} catch (...) {
 			}
 			Dx12LogQueueIndirects(impl, true);
+			// The GPU still runs the stuck work, so the crash markers name the list and the label it stopped after.
+			Dx12DumpCrashMarkers();
 			return logged;
 		}
 

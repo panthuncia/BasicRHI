@@ -210,6 +210,7 @@ namespace rhi::dx12 {
 	/**
 	 * @brief For a stall report: logs every D3D12 timeline's completed value and its recent signals and waits, with the queue of each.
 	 * A queue stuck on a GPU wait shows as a wait whose value is past its timeline's completed one. Reads the histories racily.
+	 * With the crash markers on, also logs each queue's submitted recordings that did not finish, with the label each stopped after.
 	 * @return The number of timelines logged; 0 on another backend.
 	 */
 	uint32_t DumpTimelineHistories(Device device) noexcept;

@@ -369,6 +369,7 @@ namespace rhi {
 		uint64_t keptCloseSeq = 0;    // the check's event count when the list was closed
 		uint64_t keptCheckedSeq = 0;  // ... when it was last checked
 		uint32_t submitsSinceReset = 0;
+		DWORD recordThread = 0;  // the thread that last reset it, for the check's noting threads
 		uint32_t keptRootLookups = 0;  // root constant values looked up as slots since the reset
 		std::string instrumentationPassName;
 		std::string instrumentationTechniquePath;
