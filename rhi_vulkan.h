@@ -651,6 +651,8 @@ namespace rhi {
 		// Diagnostics (DiagnosticDedupeHeapBinds): the heaps the list's last bind emitted; cleared where the binding may be lost.
 		DescriptorHeapHandle emittedCbvSrvUavHeap{};
 		DescriptorHeapHandle emittedSamplerHeap{};
+		// The last BeginPass's debug name, for the unbound-heaps report (VkNoteUnboundHeaps).
+		char lastPassName[64] = {};
 		VkRect2D passRenderArea{};
 		// The scissors as last set (SetScissors, or the render area by BeginPass and BeginSecondary), and a bit per viewport
 		// last set with no area. Vulkan takes no such viewport: it is set as 1x1 with an empty scissor, and the stored

@@ -6091,6 +6091,7 @@ namespace rhi {
 			uint32_t padLists = 0;
 			bool splitSubmits = false;
 			uint32_t heapBindRepeat = 0;
+			bool unboundHeapsCheck = false;  // BASICRHI_UNBOUND_HEAPS_CHECK=1 (VkNoteUnboundHeaps)
 		};
 		static const VkSubmitDiagnostics& VkReadSubmitDiagnostics() noexcept {
 			static const VkSubmitDiagnostics diagnostics = [] {
@@ -6101,6 +6102,8 @@ namespace rhi {
 				if (GetEnvironmentVariableA("BASICRHI_SPLIT_SUBMITS", value, sizeof(value)) && value[0] == '1') read.splitSubmits = true;
 				value[0] = 0;
 				if (GetEnvironmentVariableA("BASICRHI_HEAP_BIND_REPEAT", value, sizeof(value)) && value[0]) read.heapBindRepeat = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+				value[0] = 0;
+				if (GetEnvironmentVariableA("BASICRHI_UNBOUND_HEAPS_CHECK", value, sizeof(value)) && value[0] == '1') read.unboundHeapsCheck = true;
 				return read;
 			}();
 			return diagnostics;
@@ -8148,6 +8151,7 @@ namespace rhi {
 			commandListState->boundSamplerHeap = {};
 			commandListState->emittedCbvSrvUavHeap = {};
 			commandListState->emittedSamplerHeap = {};
+			commandListState->lastPassName[0] = 0;
 			commandListState->boundUniformSetLayout = VK_NULL_HANDLE;
 			commandListState->boundUniformsDirty = false;
 			commandListState->boundUniformPushedSetLayout = VK_NULL_HANDLE;
@@ -8475,6 +8479,7 @@ namespace rhi {
 			}
 			vkCmdBeginRendering(commandListState->commandBuffer, &renderingInfo);
 			commandListState->passActive = true;
+			std::snprintf(commandListState->lastPassName, sizeof(commandListState->lastPassName), "%s", passInfo.debugName ? passInfo.debugName : "");
 			if (secondaryContents) {
 				return;  // only vkCmdExecuteCommands until the pass ends; each secondary sets its own viewport and scissor
 			}
@@ -9136,12 +9141,30 @@ namespace rhi {
 			}
 		}
 
+		// Descriptor-buffer model: a draw or dispatch with no descriptor buffers set since the list began, or since ExecuteCommands
+		// or generated commands made them undefined. Its shaders then read descriptors from wherever the driver's state points;
+		// on AMD that is the bottom of the descriptor address range, which faults. Logged for the first 16. On with
+		// BASICRHI_UNBOUND_HEAPS_CHECK=1.
+		static void VkNoteUnboundHeaps(const VulkanCommandList& commandListState) noexcept {
+			static std::atomic<uint32_t> s_reports{ 0 };
+			const uint32_t report = s_reports.fetch_add(1, std::memory_order_relaxed);
+			if (report >= 16)
+				return;
+			spdlog::error("Vulkan descriptor-buffer model: a draw or dispatch with no descriptor heaps set since the list began or since "
+				"ExecuteCommands or generated commands ({} pass '{}', command buffer {:#x}, report {})",
+				commandListState.passActive ? "in" : "after", commandListState.lastPassName,
+				reinterpret_cast<uint64_t>(commandListState.commandBuffer), report + 1);
+		}
+
 		// Records what PushConstants left pending, before a command that reads push constants (draws, dispatches, traces, generated
 		// commands and their preprocess). Descriptor-buffer model: the pushed prefix again when secondaries or generated commands
 		// left push constants undefined, and the spilled rest - uploaded to the list's emulated-root-constant scratch, its address
 		// pushed at the layout's spillAddressOffset. Descriptor-heap model: the push data again after generated commands left it
 		// undefined (their push data tokens).
 		static void VkFlushPendingPushData(VulkanDevice* impl, VulkanCommandList& commandListState) noexcept {
+			if (VkReadSubmitDiagnostics().unboundHeapsCheck && VkUniversalLayoutModel(impl) && !commandListState.emittedCbvSrvUavHeap.valid() && !commandListState.emittedSamplerHeap.valid()) {
+				VkNoteUnboundHeaps(commandListState);
+			}
 			if (commandListState.boundUniformsDirty) {
 				VkFlushBoundUniforms(impl, commandListState);
 			}
