@@ -11914,6 +11914,32 @@ namespace rhi {
 			return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 		}
 
+		// Deletes the shared files every Vulkan device used before each device configuration got its own: `a_path` itself and
+		// its .binaries and .identifiers stores. Nothing reads them now, and on AMD they hold about 300 MB. Only these exact
+		// names are touched. A file another process holds open stays, and the next start tries again.
+		static void VkRemoveSharedCacheFiles(const char* a_path) noexcept {
+			try {
+				const std::filesystem::path base = detail::PipelineCachePath(a_path);
+				for (const char* suffix : { "", ".binaries", ".identifiers" }) {
+					std::filesystem::path file = base;
+					file += suffix;
+					std::error_code error;
+					if (!std::filesystem::is_regular_file(file, error)) continue;
+					std::error_code sizeError;
+					const uintmax_t bytes = std::filesystem::file_size(file, sizeError);
+					const std::u8string name = file.u8string();
+					const char* const text = reinterpret_cast<const char*>(name.c_str());
+					if (std::filesystem::remove(file, error)) {
+						spdlog::info("Vulkan pipeline cache: removed the old shared file '{}' ({} bytes); each device configuration has its own", text,
+							sizeError ? 0 : bytes);
+					} else {
+						spdlog::warn("Vulkan pipeline cache: could not remove the old shared file '{}': {}", text, error.message());
+					}
+				}
+			} catch (...) {
+			}
+		}
+
 		// The payload's own header (VkPipelineCacheHeaderVersionOne) must name this device too: a driver may reject or
 		// misread data from another one.
 		static bool VkPipelineCacheDataMatchesDevice(const VulkanDevice* impl, const std::vector<uint8_t>& data) noexcept {
@@ -13010,6 +13036,7 @@ namespace rhi {
 				// Each device configuration keeps its own files (VulkanDevice::deviceConfigurationHash).
 				const std::string devicePath = VkDeviceCachePath(impl, a_path);
 				const char* const path = devicePath.c_str();
+				VkRemoveSharedCacheFiles(a_path);
 				state.identity = VkPipelineCacheIdentity(impl);
 				std::vector<uint8_t> payload;
 				// A VkPipelineCache cannot drop entries, so its file keeps every pipeline made on this driver, by every build and
