@@ -2367,7 +2367,7 @@ namespace rhi {
 		// The threads that recorded a list later submitted again without a reset. The check notes only lists recorded on them: ORG
 		// records its kept lists on a few threads. Noting every list would slow the recording workers enough to change the timing.
 		// A thread is learned at the first resubmission of a list it recorded, so its later recordings are noted.
-		static constexpr size_t kDx12KeptThreads = 8;
+		static constexpr size_t kDx12KeptThreads = 32;
 		static std::atomic<DWORD> g_dx12KeptThreads[kDx12KeptThreads]{};
 		static bool Dx12KeptNotes() noexcept {
 			if (Dx12KeptListCheckMode() <= 0)
