@@ -112,6 +112,16 @@ namespace rhi {
 	namespace {
 		thread_local const char* t_pipelineStatisticsLabel = nullptr;
 
+		// Whether a graphics capture tool is in the process: Nsight Graphics' interception or RenderDoc. They load before any device is made.
+		bool VkCaptureToolLoaded() noexcept {
+#if defined(_WIN32)
+			for (const wchar_t* module : { L"Nvda.Graphics.Interception.dll", L"ngfx-capture-interception.dll", L"renderdoc.dll" }) {
+				if (::GetModuleHandleW(module)) return true;
+			}
+#endif
+			return false;
+		}
+
 		// Capture tools list shaders by entry point and primary source file (Nsight Graphics shows "main - <hash>" for every module, and
 		// every DCLF Lighting permutation's file is Lighting.hlsl), so a labelled pipeline's modules get the label as both: the entry point
 		// (and the entry function's OpName) and the primary OpSource file name. Empty when the module has no single entry point.
@@ -12705,8 +12715,16 @@ namespace rhi {
 				store.savedChanges = changes;
 				store.savedBytes = payloadBytes;
 				store.pruned = pruned;
-				spdlog::info("Vulkan pipeline binaries '{}': saved {} entries, {} binaries of {} bytes, {} static sampler placements ({} entries left out)", path,
-					items.size(), binaryTable.size(), binaryBytes, placements.size(), pruned);
+				const auto missLine = [](const char* kind, const VulkanDevice::PipelineBinaryStore::MissTimes& t) {
+					const uint64_t n = t.count.load();
+					const double each = n ? 1e-6 / static_cast<double>(n) : 0.0;
+					return std::format("{} {} (lower {:.1f} ms, driver {:.1f} ms each; slowest driver {:.0f} ms)", n, kind, static_cast<double>(t.lowerNs.load()) * each,
+						static_cast<double>(t.createNs.load()) * each, static_cast<double>(t.slowestCreateNs.load()) * 1e-6);
+				};
+				spdlog::info("Vulkan pipeline binaries '{}': saved {} entries, {} binaries of {} bytes, {} static sampler placements ({} entries left out); "
+							 "built this session: {}, {}",
+					path, items.size(), binaryTable.size(), binaryBytes, placements.size(), pruned, missLine("graphics", store.missTimes[0]),
+					missLine("compute", store.missTimes[1]));
 				return Result::Ok;
 			} catch (...) {
 				RHI_FAIL(Result::OutOfMemory);
@@ -13480,18 +13498,40 @@ namespace rhi {
 						made ? static_cast<int>(result) : -1);
 				}
 			}
+			using Clock = std::chrono::steady_clock;
+			const auto elapsedNs = [](Clock::time_point from, Clock::time_point to) {
+				return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+			};
+			auto& times = store.missTimes[std::is_same_v<CreateInfo, VkComputePipelineCreateInfo> ? 1 : 0];
+			const auto lowerStart = Clock::now();
 			lowerResult = lower();
 			if (lowerResult != Result::Ok) {
 				return VK_ERROR_INITIALIZATION_FAILED;
 			}
 			const VkPipelineCreateFlags2 flags = createFlags.flags;
 			createFlags.flags |= VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
+			const auto createStart = Clock::now();
 			const VkResult result = create(VkPipelineCache{ VK_NULL_HANDLE });
+			const auto createEnd = Clock::now();
 			createFlags.flags = flags;
 			if (result != VK_SUCCESS) {
 				return result;
 			}
 			++store.misses;
+			const uint64_t createNs = elapsedNs(createStart, createEnd);
+			times.count.fetch_add(1, std::memory_order_relaxed);
+			times.lowerNs.fetch_add(elapsedNs(lowerStart, createStart), std::memory_order_relaxed);
+			times.createNs.fetch_add(createNs, std::memory_order_relaxed);
+			for (uint64_t slowest = times.slowestCreateNs.load(std::memory_order_relaxed);
+				 createNs > slowest && !times.slowestCreateNs.compare_exchange_weak(slowest, createNs, std::memory_order_relaxed);) {
+			}
+			if (!keyDump.empty()) {
+				try {
+					VkWriteBinaryKeyDump(std::format("{} | built lower_ms={:.2f} driver_ms={:.2f}", keyDump, static_cast<double>(elapsedNs(lowerStart, createStart)) * 1e-6,
+						static_cast<double>(createNs) * 1e-6));
+				} catch (...) {
+				}
+			}
 			VulkanDevice::PipelineBinaryStore::Binaries captured;
 			if (VkCapturePipelineBinaries(impl, pipeline, captured)) {
 				VkAddPipelineBinaries(impl, key, std::move(captured));
@@ -13952,7 +13992,7 @@ namespace rhi {
 					moduleInfo.codeSize = shader->bytecode.size;
 					moduleInfo.pCode = static_cast<const uint32_t*>(shader->bytecode.data);
 					std::vector<uint32_t> namedCode;
-					if (t_pipelineStatisticsLabel && impl->debugUtilsEnabled) {
+					if (t_pipelineStatisticsLabel && impl->captureNames) {
 						VkShaderStageFlagBits vkStage = VkShaderStageForRHI(shader->stage);
 						const char* stageName = vkStage == VK_SHADER_STAGE_FRAGMENT_BIT ? "ps" : vkStage == VK_SHADER_STAGE_VERTEX_BIT ? "vs"
 							: vkStage == VK_SHADER_STAGE_MESH_BIT_EXT ? "ms" : "ts";
@@ -14195,8 +14235,10 @@ namespace rhi {
 				if (t_pipelineStatisticsLabel) {
 					static std::atomic<bool> reported{ false };
 					if (!reported.exchange(true))
-						spdlog::info("BasicRHI: labelled pipelines are named for capture tools: {} (debug utils {}, vkSetDebugUtilsObjectNameEXT {})",
-							impl->debugUtilsEnabled && vkSetDebugUtilsObjectNameEXT ? "yes" : "no", impl->debugUtilsEnabled, vkSetDebugUtilsObjectNameEXT != nullptr);
+						spdlog::info("BasicRHI: labelled pipelines are named for capture tools: {} (debug utils {}, vkSetDebugUtilsObjectNameEXT {}); "
+									 "their modules' entry points: {}",
+							impl->debugUtilsEnabled && vkSetDebugUtilsObjectNameEXT ? "yes" : "no", impl->debugUtilsEnabled, vkSetDebugUtilsObjectNameEXT != nullptr,
+							impl->captureNames ? "the label (a capture tool is loaded)" : "kept (no capture tool loaded)");
 				}
 				if (t_pipelineStatisticsLabel)
 					for (VkShaderModule module : modules) VkSetObjectName(impl, reinterpret_cast<uint64_t>(module), VK_OBJECT_TYPE_SHADER_MODULE, t_pipelineStatisticsLabel);
@@ -20899,6 +20941,7 @@ namespace rhi {
 		impl->selfWeak = impl;
 		impl->instance = instance;
 		impl->debugUtilsEnabled = instanceExtensionEnabled(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) && !debugUtilsOnlyForAddresses;
+		impl->captureNames = impl->debugUtilsEnabled && VkCaptureToolLoaded();
 		if (enabledAddressBindingFeatures.reportAddressBinding == VK_TRUE && vkCreateDebugUtilsMessengerEXT) {
 			VkDebugUtilsMessengerCreateInfoEXT addressInfo{ VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT };
 			addressInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT;
@@ -21330,6 +21373,7 @@ namespace rhi {
 			impl->ownsInstance = false;
 			impl->ownsDevice = false;
 			impl->debugUtilsEnabled = VkNameListContains(info.enabledInstanceExtensions, info.enabledInstanceExtensionCount, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+			impl->captureNames = impl->debugUtilsEnabled && VkCaptureToolLoaded();
 			if (VkNameListContains(info.enabledDeviceExtensions, info.enabledDeviceExtensionCount, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)
 				&& info.diagnostics.registerMarker) {
 				auto getDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(info.getInstanceProcAddr(info.instance, "vkGetDeviceProcAddr"));

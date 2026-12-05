@@ -1061,6 +1061,11 @@ namespace rhi {
 		// VK_EXT_debug_utils was enabled on the instance: object names and command buffer labels may
 		// be issued. volk resolves the entry points whether or not it was, so a null check is not enough.
 		bool debugUtilsEnabled = false;
+		// A labelled pipeline's modules get the label as entry point and source file name (SpirvWithCaptureNames). Only with debug
+		// utils and a capture tool in the process (VkCaptureToolLoaded): the names make each pipeline's SPIR-V unique, so pipelines
+		// that would share stages stop sharing binary store entries and the driver's compiled stages. DXVK's crash-diagnostics
+		// mode (DXVK_DEBUG=hang) turns debug utils on for its markers, and must not cost that.
+		bool captureNames = false;
 		// VK_EXT_memory_budget: per-heap budgets and usage for QueryVideoMemoryInfo and QueryMemoryHeapBudgets.
 		bool memoryBudgetEnabled = false;
 		VulkanCrashMarkers crashMarkers;
@@ -1311,6 +1316,12 @@ namespace rhi {
 			std::atomic<uint64_t> hits{ 0 }, misses{ 0 }, stored{ 0 }, pruned{ 0 }, loadedBytes{ 0 }, savedBytes{ 0 };
 			std::atomic<uint64_t> changes{ 0 };     // entries added or first used since open
 			std::atomic<uint64_t> savedChanges{ 0 };  // `changes` at the last write; a save with no change since skips the write
+			// Built pipelines (store misses) this session by kind (0 graphics, 1 compute): count, and nanoseconds spent lowering
+			// the stages and in the driver's vkCreate*Pipelines. The save line logs them.
+			struct MissTimes {
+				std::atomic<uint64_t> count{ 0 }, lowerNs{ 0 }, createNs{ 0 }, slowestCreateNs{ 0 };
+			};
+			MissTimes missTimes[2];
 		} pipelineBinaries;
 		std::weak_ptr<VulkanDevice> selfWeak;
 	};
