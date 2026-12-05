@@ -273,6 +273,8 @@ namespace rhi {
 		D3D12_COMMAND_LIST_TYPE type{};
 		// A secondary, recorded as a bundle (D3D12_COMMAND_LIST_TYPE_BUNDLE) from its allocator's bundleAlloc.
 		bool bundle = false;
+		// Its crash marker slot pair (Dx12CrashMarkers), given at its first marker; UINT32_MAX until then.
+		uint32_t crashMarkerSlot = UINT32_MAX;
 		// Recording: made open, or reset and not yet closed.
 		bool open = false;
 		// Its last Close failed: it cannot be executed until it is reset.

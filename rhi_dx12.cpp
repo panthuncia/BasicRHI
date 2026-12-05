@@ -495,6 +495,143 @@ namespace rhi {
 	// the report single-writer so concurrent threads cannot interleave copies.
 	static std::atomic_uint32_t g_dredReportState{ 0 }; // 0=ready, 1=writing, 2=written
 
+	// ---- Crash markers ----
+	// DeviceCreateInfo::enableCrashMarkers: each list writes, with WriteBufferImmediate, the id of the marker the GPU began (top of
+	// pipe) and the last it finished (bottom of pipe) into its slot pair of a system-memory buffer, at its begin and end and at
+	// every debug label. The buffer stays readable after a removal, so the report names the label a list stopped in when DRED
+	// gives nothing (AMD's driver reports no breadcrumbs). As the Vulkan backend's crash markers.
+	struct Dx12CrashMarkers {
+		static constexpr uint32_t kSlots = 1024;        // lists past this many share slots
+		static constexpr uint32_t kSlotMarkers = 4096;  // the markers a slot remembers since its list's reset
+		std::atomic<bool> enabled{ false };
+		std::once_flag created;
+		Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+		D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
+		volatile uint32_t* mapped = nullptr;  // kSlots pairs of { begun, finished }
+		std::atomic<uint32_t> nextSlot{ 0 };
+		std::mutex mutex;  // guards everything below
+		uint32_t nextId = 1;
+		std::unordered_set<std::string> names;  // interned, so the pointers below stay valid
+		std::array<const char*, kSlots> slotNames{};
+		std::array<std::vector<std::pair<uint32_t, const char*>>, kSlots> slotMarkers{};
+	};
+	static Dx12CrashMarkers g_dx12Markers;
+
+	/** @brief Makes the marker buffer once, in system memory the CPU reads back (a custom heap, write-back, L0). */
+	static bool Dx12EnsureCrashMarkers(ID3D12Device* a_device) noexcept {
+		std::call_once(g_dx12Markers.created, [&] {
+			if (!a_device) return;
+			D3D12_HEAP_PROPERTIES heap{};
+			heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+			heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+			heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+			D3D12_RESOURCE_DESC desc{};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			desc.Width = Dx12CrashMarkers::kSlots * 2 * sizeof(uint32_t);
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.SampleDesc.Count = 1;
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+			if (FAILED(a_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)))) {
+				spdlog::warn("D3D12 crash markers: the marker buffer could not be made; markers are off");
+				return;
+			}
+			void* mapped = nullptr;
+			if (FAILED(buffer->Map(0, nullptr, &mapped)) || !mapped) {
+				spdlog::warn("D3D12 crash markers: the marker buffer could not be mapped; markers are off");
+				return;
+			}
+			std::memset(mapped, 0, static_cast<size_t>(desc.Width));
+			buffer->SetName(L"BasicRHI crash markers");
+			g_dx12Markers.buffer = buffer;
+			g_dx12Markers.gpu = buffer->GetGPUVirtualAddress();
+			g_dx12Markers.mapped = static_cast<volatile uint32_t*>(mapped);
+			spdlog::info("D3D12 crash markers on: {} list slots", Dx12CrashMarkers::kSlots);
+		});
+		return g_dx12Markers.mapped != nullptr;
+	}
+
+	/** @brief Writes a marker into the list: its slot pair's begun (top of pipe) and finished (bottom of pipe) ids. */
+	static void Dx12WriteCrashMarker(Dx12CommandList& a_list, std::string_view a_name) noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.enabled.load(std::memory_order_relaxed) || !a_list.cl || a_list.bundle || !a_list.dev || !a_list.dev->pNativeDevice)
+			return;
+		if (!Dx12EnsureCrashMarkers(a_list.dev->pNativeDevice.Get()))
+			return;
+		try {
+			uint32_t id = 0;
+			{
+				const std::lock_guard lock(markers.mutex);
+				if (a_list.crashMarkerSlot == UINT32_MAX) {
+					a_list.crashMarkerSlot = markers.nextSlot.fetch_add(1, std::memory_order_relaxed) % Dx12CrashMarkers::kSlots;
+					markers.slotNames[a_list.crashMarkerSlot] = markers.names.emplace(a_list.debugName).first->c_str();
+				}
+				id = markers.nextId++;
+				if (id == 0) id = markers.nextId++;
+				const char* stored = markers.names.emplace(a_name.empty() ? std::string_view("(unnamed)") : a_name).first->c_str();
+				auto& own = markers.slotMarkers[a_list.crashMarkerSlot];
+				if (own.size() < Dx12CrashMarkers::kSlotMarkers) own.emplace_back(id, stored);
+			}
+			const D3D12_GPU_VIRTUAL_ADDRESS pair = markers.gpu + uint64_t(a_list.crashMarkerSlot) * 2 * sizeof(uint32_t);
+			const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = { { pair, id }, { pair + sizeof(uint32_t), id } };
+			const D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2] = { D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT };
+			a_list.cl->WriteBufferImmediate(2, params, modes);
+		} catch (...) {
+		}
+	}
+
+	/** @brief A list begins again: its slot's remembered markers are its last recording's. */
+	static void Dx12ClearCrashMarkerSlot(Dx12CommandList& a_list) noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.enabled.load(std::memory_order_relaxed) || a_list.crashMarkerSlot == UINT32_MAX)
+			return;
+		try {
+			const std::lock_guard lock(markers.mutex);
+			markers.slotMarkers[a_list.crashMarkerSlot].clear();
+		} catch (...) {
+		}
+	}
+
+	/** @brief At a removal: every list slot's last begun and finished marker, and the markers around an in-flight list's. */
+	static void Dx12DumpCrashMarkers() noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.mapped)
+			return;
+		try {
+			const std::lock_guard lock(markers.mutex);
+			const auto nameOf = [&](uint32_t a_slot, uint32_t a_id) -> const char* {
+				if (a_id == 0) return "(none)";
+				const auto& own = markers.slotMarkers[a_slot];
+				const auto found = std::lower_bound(own.begin(), own.end(), a_id, [](const auto& a, uint32_t b) { return a.first < b; });
+				return found != own.end() && found->first == a_id ? found->second : "(not this recording's)";
+			};
+			const uint32_t used = (std::min)(markers.nextSlot.load(std::memory_order_relaxed), Dx12CrashMarkers::kSlots);
+			uint32_t inFlight = 0;
+			for (uint32_t slot = 0; slot < used; ++slot) {
+				const uint32_t begun = markers.mapped[slot * 2];
+				const uint32_t finished = markers.mapped[slot * 2 + 1];
+				if (begun == finished)
+					continue;
+				++inFlight;
+				spdlog::error("D3D12 crash markers: list {} '{}' IN FLIGHT: began #{} '{}', finished #{} '{}'", slot,
+					markers.slotNames[slot] ? markers.slotNames[slot] : "", begun, nameOf(slot, begun), finished, nameOf(slot, finished));
+				const auto& own = markers.slotMarkers[slot];
+				const auto at = [&](uint32_t id) {
+					return static_cast<size_t>(std::lower_bound(own.begin(), own.end(), id, [](const auto& a, uint32_t b) { return a.first < b; }) - own.begin());
+				};
+				const size_t from = at((std::min)(begun, finished));
+				const size_t to = (std::min)(own.size(), at((std::max)(begun, finished)) + 4);
+				for (size_t i = from >= 4 ? from - 4 : 0; i < to && i < from + 64; ++i)
+					spdlog::error("D3D12 crash markers:   list {} marker #{} '{}'{}", slot, own[i].first, own[i].second ? own[i].second : "",
+						own[i].first == begun ? " <- began" : own[i].first == finished ? " <- finished" : "");
+			}
+			spdlog::error("D3D12 crash markers: {} of {} list slots in flight", inFlight, used);
+		} catch (...) {
+		}
+	}
+
 	static const char* BreadcrumbOpToString(D3D12_AUTO_BREADCRUMB_OP op) noexcept {
 		switch (op) {
 		case D3D12_AUTO_BREADCRUMB_OP_SETMARKER:                                      return "SetMarker";
@@ -803,6 +940,7 @@ namespace rhi {
 		}
 
 		spdlog::error("======== DEVICE REMOVED (reason 0x{:08X}) – DRED Report ========", static_cast<unsigned>(reason));
+		Dx12DumpCrashMarkers();
 		// The host's loss callback once the report is logged, however it ends.
 		struct NotifyOnExit {
 			HRESULT reason;
@@ -9953,6 +10091,7 @@ namespace rhi {
 			if (!l || !l->cl)
 				return;
 			Dx12LabelEvent(l->cl.Get(), name, false);
+			Dx12WriteCrashMarker(*l, name ? name : "");
 			uint32_t index = UINT32_MAX;
 			if (l->labels.size() < Dx12CommandList::kMaxLabels) {
 				try {
@@ -9972,8 +10111,12 @@ namespace rhi {
 			if (!l || !l->cl)
 				return;
 			l->cl->EndEvent();
-			if (!l->openLabels.empty())
+			if (!l->openLabels.empty()) {
+				const uint32_t open = l->openLabels.back();
+				if (g_dx12Markers.enabled.load(std::memory_order_relaxed))
+					Dx12WriteCrashMarker(*l, std::string("end: ") + (open < l->labels.size() ? l->labels[open] : std::string()));
 				l->openLabels.pop_back();
+			}
 		}
 
 		static void cl_insertDebugLabel(CommandList* cl, const float /*rgba*/[4], const char* name) noexcept {
@@ -10006,6 +10149,7 @@ namespace rhi {
 #endif
 				w->tracyGpuZoneStack.pop_back();
 			}
+			Dx12WriteCrashMarker(*w, "command list end");
 			const auto closeResult = w->cl->Close();
 			w->open = false;
 			w->closeFailed = FAILED(closeResult);
@@ -10141,6 +10285,8 @@ namespace rhi {
 				l->open = true;
 				l->closeFailed = false;
 				Dx12NoteReset(*l);
+				Dx12ClearCrashMarkerSlot(*l);
+				Dx12WriteCrashMarker(*l, "command list begin");
 				// Reset onto another allocator: that allocator's Reset closes it too.
 				const auto handle = cl->GetHandle();
 				auto* mutableAllocator = const_cast<Dx12Allocator*>(a);
@@ -11952,6 +12098,39 @@ namespace rhi {
 		static uint32_t sc_curr(Swapchain* sc) noexcept { return dx12_detail::SC(sc)->pSlProxySC->GetCurrentBackBufferIndex(); }
 		//static ViewHandle sc_rtv(Swapchain* sc, uint32_t i) noexcept { return dx12_detail::SC(sc)->rtvHandles[i]; }
 		static ResourceHandle sc_img(Swapchain* sc, uint32_t i) noexcept { return dx12_detail::SC(sc)->imageHandles[i]; }
+		// Every 300 presents: what BasicRHI holds by site and memory kind (count and bytes), and DXGI's local and non-local usage
+		// against their budgets, so a growth or a budget overrun shows before a device removal.
+		static void Dx12LogLiveMemory(Dx12Device* impl) noexcept {
+			try {
+				static const char* const names[] = { "root-constant pages", "preprocess pages", "descriptor heaps", "buffers", "textures", "heaps", "imports", "other" };
+				static const char* const kinds[] = { "device-local", "ReBAR", "system" };
+				static_assert(std::size(names) == kLiveSites && std::size(kinds) == kLiveKinds);
+				std::string text;
+				for (uint32_t kind = 0; kind < kLiveKinds; ++kind) {
+					std::string part;
+					uint64_t total = 0;
+					for (uint32_t site = 0; site < kLiveSites; ++site) {
+						const uint64_t n = g_dx12LiveCount[site][kind].load(std::memory_order_relaxed);
+						const uint64_t b = g_dx12LiveBytes[site][kind].load(std::memory_order_relaxed);
+						total += b;
+						if (n) part += std::format("{}{} {} ({:.1f} MiB)", part.empty() ? "" : ", ", names[site], n, b / 1048576.0);
+					}
+					if (!part.empty()) text += std::format("; {} {:.1f} MiB: {}", kinds[kind], total / 1048576.0, part);
+				}
+				std::string dxgi;
+				ComPtr<IDXGIAdapter3> a3;
+				if (impl && impl->adapter && SUCCEEDED(impl->adapter.As(&a3)) && a3) {
+					DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonLocal{};
+					if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+						SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocal)))
+						dxgi = std::format("; DXGI local {:.0f} of {:.0f} MiB, non-local {:.0f} of {:.0f} MiB", local.CurrentUsage / 1048576.0,
+							local.Budget / 1048576.0, nonLocal.CurrentUsage / 1048576.0, nonLocal.Budget / 1048576.0);
+				}
+				spdlog::info("BasicRHI D3D12: live memory{}{}", text, dxgi);
+			} catch (...) {
+			}
+		}
+
 		static Result sc_present(Swapchain* sc, bool vsync, const PresentSyncDesc* presentSync) noexcept {
 			auto* s = dx12_detail::SC(sc);
 			// The present goes out on the graphics queue the swapchain was made on. A frame finished on another queue is
@@ -11979,6 +12158,8 @@ namespace rhi {
 			Dx12LogInfoQueueMessagesSince(s->dev->pNativeDevice.Get(), infoQueueStart, 64);
 			if (SUCCEEDED(hr)) {
 				++s->presentCount;
+				if (s->presentCount % 300 == 0)
+					Dx12LogLiveMemory(s->dev);
 			}
 			if (FAILED(hr)) {
 				const uint64_t waitValue = presentSync ? presentSync->wait.value : 0;
@@ -13574,6 +13755,7 @@ namespace rhi {
 		// native driver path without changing the system-wide d3dconfig state.
 		// The debug layer and crash markers both ask for DRED.
 		bool enableDred = ci.enableDebug || ci.enableCrashMarkers;
+		g_dx12Markers.enabled.store(ci.enableCrashMarkers, std::memory_order_relaxed);
 		char* dredEnvironment = nullptr;
 		size_t dredEnvironmentLength = 0;
 		if (_dupenv_s(&dredEnvironment, &dredEnvironmentLength, "SARP_D3D12_DRED") == 0 && dredEnvironment) {
