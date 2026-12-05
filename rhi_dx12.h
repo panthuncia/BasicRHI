@@ -491,6 +491,16 @@ namespace rhi {
 		std::string debugName;
 		std::deque<SignalRecord> recentSignals;
 		std::deque<WaitRecord> recentWaits;
+		// Queues that waited on or signalled it: the queue, its progress fence and the progress value after which that wait or
+		// signal is behind it, the timeline value, and whether it was a wait. Checked when the timeline is destroyed.
+		struct QueueRef {
+			ID3D12CommandQueue* queue = nullptr;
+			ID3D12Fence* progress = nullptr;
+			uint64_t progressValue = 0;
+			uint64_t value = 0;
+			bool wait = false;
+		};
+		std::vector<QueueRef> queueRefs;
 	};
 
 	// A queue's last submissions, waits and signals, for a stall report (rhi::dx12::DumpTimelineHistories). Written under the
