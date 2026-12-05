@@ -52,8 +52,12 @@
 #include <new>
 #include <atomic>
 
-#if BASICRHI_ENABLE_TRACY_GPU_PROFILING
+#if BASICRHI_ENABLE_TRACY_GPU_PROFILING || BASICRHI_ENABLE_TRACY_CPU_PROFILING
 #include <tracy/Tracy.hpp>
+#else
+#define ZoneScopedN(name) ((void)0)
+#endif
+#if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 // Tracy's D3D12 context does not expose the query allocator used by its zone
 // helper. BasicRHI needs that allocator so timestamp recording can remain
 // parallel while zone metadata is deferred until queue submission order is
@@ -9979,6 +9983,7 @@ namespace rhi {
 		}
 
 		static Result cl_endChecked(CommandList* cl) noexcept {
+			ZoneScopedN("RHI.DX12.EndList");
 			auto* w = dx12_detail::CL(cl);
 			if (!w || !w->cl) return Result::InvalidArgument;
 			while (w && !w->tracyGpuZoneStack.empty()) {
@@ -10068,6 +10073,7 @@ namespace rhi {
 		}
 
 		static void cl_reset(CommandList* cl, const CommandAllocator& ca) noexcept {
+			ZoneScopedN("RHI.DX12.ResetList");
 			auto* l = dx12_detail::CL(cl);
 			auto* a = dx12_detail::Alloc(&ca);
 #if BUILD_TYPE == BUILD_DEBUG
@@ -10246,6 +10252,7 @@ namespace rhi {
 		}
 
 		static void cl_beginPass(CommandList* cl, const PassBeginInfo& p) noexcept {
+			ZoneScopedN("RHI.DX12.BeginPass");
 			if (DxRejectInBundle(cl, "BeginPass")) {
 				return;
 			}
@@ -10421,6 +10428,7 @@ namespace rhi {
 			Dx12SetPushIndexTables(impl);
 		}
 		static void cl_bindPipeline(CommandList* cl, PipelineHandle psoH) noexcept {
+			ZoneScopedN("RHI.DX12.BindPipeline");
 			auto* l = dx12_detail::CL(cl);
 			auto* dev = l->dev;
 			if (auto* P = dev->pipelines.get(psoH)) {
@@ -10845,6 +10853,7 @@ namespace rhi {
 			ResourceHandle cntBufH, uint64_t cntOff,
 			uint32_t maxCount) noexcept
 		{
+			ZoneScopedN("RHI.DX12.ExecuteIndirect");
 			if (!cl || !cl->impl) {
 				BreakIfDebugging();
 				return;
@@ -10940,6 +10949,7 @@ namespace rhi {
 			}
 		}
 		static void cl_setDescriptorHeaps(CommandList* cl, DescriptorHeapHandle csu, std::optional<DescriptorHeapHandle> samp) noexcept {
+			ZoneScopedN("RHI.DX12.SetDescriptorHeaps");
 			auto* l = dx12_detail::CL(cl);
 			auto* dev = l->dev;
 
@@ -10968,6 +10978,7 @@ namespace rhi {
 		}
 
 		static void cl_barrier(CommandList* cl, const BarrierBatch& b) noexcept {
+			ZoneScopedN("RHI.DX12.Barriers");
 			if (DxRejectInBundle(cl, "a barrier")) {
 				return;
 			}

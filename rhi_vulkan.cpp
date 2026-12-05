@@ -7842,6 +7842,7 @@ namespace rhi {
 		static void cl_endPass(CommandList* commandList) noexcept;
 
 		static Result cl_endChecked(CommandList* commandList) noexcept {
+			ZoneScopedN("RHI.Vulkan.EndList");
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
 			if (commandListState && commandListState->adopted) {
 				// The owner ends the buffer: only a pass this wrapper began is closed, so the owner never inherits an open rendering.
@@ -7987,6 +7988,7 @@ namespace rhi {
 		static void VkBarrierProbeRelease(VulkanCommandList& list) noexcept;
 
 		static void cl_reset(CommandList* commandList, const CommandAllocator& allocator) noexcept {
+			ZoneScopedN("RHI.Vulkan.ResetList");
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
 			VulkanCommandAllocator* allocatorState = VkAllocatorState(&allocator);
@@ -8619,6 +8621,7 @@ namespace rhi {
 		}
 
 		static void cl_barrier(CommandList* commandList, const BarrierBatch& barriers) noexcept {
+			ZoneScopedN("RHI.Vulkan.Barriers");
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
 			if (!impl || !commandListState || !commandListState->isRecording || commandListState->commandBuffer == VK_NULL_HANDLE) {
@@ -10434,6 +10437,7 @@ namespace rhi {
 		}
 
 		static void cl_setDescriptorHeaps(CommandList* commandList, DescriptorHeapHandle cbvSrvUav, std::optional<DescriptorHeapHandle> sampler) noexcept {
+			ZoneScopedN("RHI.Vulkan.SetDescriptorHeaps");
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
 			if (!impl || !commandListState) {
