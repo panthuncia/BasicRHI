@@ -3818,6 +3818,17 @@ namespace rhi {
 			return markers.historyIds[index] == id && markers.historyNames[index] ? markers.historyNames[index] : "(overwritten)";
 		}
 
+		// The name of a marker id written into a slot's list: from the list's own markers first, then the global history.
+		// markers.mutex is held.
+		static const char* VkCrashMarkerName(const VulkanCrashMarkers& markers, uint32_t slot, uint32_t id) noexcept {
+			if (id != 0 && slot < VulkanCrashMarkers::kSlots) {
+				const auto& own = markers.slotMarkers[slot];
+				const auto found = std::lower_bound(own.begin(), own.end(), id, [](const auto& a, uint32_t b) { return a.first < b; });
+				if (found != own.end() && found->first == id) return found->second;
+			}
+			return VkCrashMarkerName(markers, id);
+		}
+
 		// The list's slot pair, given at its first use.
 		static uint32_t VkCrashMarkerSlot(VulkanCrashMarkers& markers, VulkanCommandList& list) noexcept {
 			if (list.crashMarkerSlot == UINT32_MAX) {
@@ -3831,15 +3842,36 @@ namespace rhi {
 		static void VkWriteCrashMarker(VulkanDevice* impl, VulkanCommandList& list, std::string_view name, const char** interned = nullptr) noexcept {
 			VulkanCrashMarkers& markers = impl->crashMarkers;
 			if (!markers.enabled || list.commandBuffer == VK_NULL_HANDLE) return;
-			const uint32_t id = VkRegisterCrashMarker(markers, name, interned);
+			const char* stored = nullptr;
+			const uint32_t id = VkRegisterCrashMarker(markers, name, &stored);
+			if (interned) *interned = stored;
 			if (id == 0) return;
 			if (markers.bufferMarkers) {
-				const VkDeviceSize offset = static_cast<VkDeviceSize>(VkCrashMarkerSlot(markers, list)) * 2 * sizeof(uint32_t);
+				const uint32_t slot = VkCrashMarkerSlot(markers, list);
+				try {
+					const std::lock_guard lock(markers.mutex);
+					auto& own = markers.slotMarkers[slot];
+					if (own.size() < VulkanCrashMarkers::kSlotMarkers) own.emplace_back(id, stored);
+				} catch (...) {
+				}
+				const VkDeviceSize offset = static_cast<VkDeviceSize>(slot) * 2 * sizeof(uint32_t);
 				vkCmdWriteBufferMarkerAMD(list.commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, markers.buffer, offset, id);
 				vkCmdWriteBufferMarkerAMD(list.commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, markers.buffer, offset + sizeof(uint32_t), id);
 			}
 			if (markers.checkpoints) {
 				vkCmdSetCheckpointNV(list.commandBuffer, reinterpret_cast<const void*>(static_cast<uintptr_t>(id)));
+			}
+		}
+
+		// A list begins again: the markers its slot remembers are its last recording's.
+		static void VkClearCrashMarkerSlot(VulkanDevice* impl, VulkanCommandList& list) noexcept {
+			VulkanCrashMarkers& markers = impl->crashMarkers;
+			if (!markers.enabled || !markers.bufferMarkers) return;
+			const uint32_t slot = VkCrashMarkerSlot(markers, list);
+			try {
+				const std::lock_guard lock(markers.mutex);
+				markers.slotMarkers[slot].clear();
+			} catch (...) {
 			}
 		}
 
@@ -4702,11 +4734,27 @@ namespace rhi {
 						if (begun == 0 && finished == 0) continue;
 						spdlog::log(level, "Vulkan crash markers: list {} '{}' {}: began #{} '{}', finished #{} '{}'", slot,
 							markers.slotNames[slot] ? markers.slotNames[slot] : "", begun != finished ? "IN FLIGHT" : "idle",
-							begun, VkCrashMarkerName(markers, begun), finished, VkCrashMarkerName(markers, finished));
+							begun, VkCrashMarkerName(markers, slot, begun), finished, VkCrashMarkerName(markers, slot, finished));
 						if (summary && begun != finished && summary->inFlight.size() < 1500)
 							summary->inFlight += std::format("{}list {} '{}' in flight at #{} '{}'", summary->inFlight.empty() ? "" : "; ", slot,
-								markers.slotNames[slot] ? markers.slotNames[slot] : "", begun, VkCrashMarkerName(markers, begun));
+								markers.slotNames[slot] ? markers.slotNames[slot] : "", begun, VkCrashMarkerName(markers, slot, begun));
 						++lines;
+						// A list still on the GPU: its markers from the last it finished to a few past the one it began.
+						if (deviceLost && begun != finished) {
+							const auto& own = markers.slotMarkers[slot];
+							const auto at = [&](uint32_t id) {
+								return static_cast<size_t>(std::lower_bound(own.begin(), own.end(), id, [](const auto& a, uint32_t b) { return a.first < b; }) - own.begin());
+							};
+							const size_t from = at((std::min)(begun, finished));
+							const size_t to = (std::min)(own.size(), at((std::max)(begun, finished)) + 4);
+							for (size_t i = from >= 4 ? from - 4 : 0; i < to && i < from + 64; ++i) {
+								spdlog::log(level, "Vulkan crash markers:   list {} marker #{} '{}'{}", slot, own[i].first, own[i].second ? own[i].second : "",
+									own[i].first == begun ? " <- began" : own[i].first == finished ? " <- finished" : "");
+								++lines;
+							}
+							if (own.empty())
+								spdlog::log(level, "Vulkan crash markers:   list {} remembers no markers of its recording", slot);
+						}
 					}
 				}
 				if (markers.checkpoints) {
@@ -8085,6 +8133,7 @@ namespace rhi {
 				return;
 			}
 			commandListState->crashLabelStack.clear();
+			VkClearCrashMarkerSlot(impl, *commandListState);
 			if (!commandListState->secondary) VkWriteCrashMarker(impl, *commandListState, "command list begin");
 
 			commandListState->passActive = false;

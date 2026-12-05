@@ -839,6 +839,10 @@ namespace rhi {
 		std::array<uint32_t, kHistory> historyIds{};
 		std::array<const char*, kHistory> historyNames{};
 		std::array<const char*, kSlots> slotNames{};  // the command list's name (SetName) per slot
+		// The markers written into each slot's list since its last reset, in order: a list kept and submitted again for minutes
+		// keeps its names here after the global history above has moved on. At most kSlotMarkers per list.
+		static constexpr uint32_t kSlotMarkers = 4096;
+		std::array<std::vector<std::pair<uint32_t, const char*>>, kSlots> slotMarkers{};
 		// Interned, so the pointers above stay valid. Looked up by string_view, so a name already seen allocates nothing.
 		struct NameHash {
 			using is_transparent = void;
@@ -1272,7 +1276,10 @@ namespace rhi {
 			// Entries unused for this many sessions are left out of the file.
 			static constexpr uint32_t kMaxIdleSessions = 4;
 			// Entries unused this session are kept in the file only while it stays under this size. Each binary counts once.
-			static constexpr uint64_t kMaxFileBytes = uint64_t(256) << 20;
+			// One file serves every device on the same driver: a game run in guest mode (about 300 MB of binaries on AMD) and in
+			// native Vulkan (about 200 MB) keeps both sets, so switching modes does not rebuild every pipeline (12 minutes for
+			// the guest's on an RX 6600).
+			static constexpr uint64_t kMaxFileBytes = uint64_t(1024) << 20;
 			// Where a static sampler sat in the static-sampler tail last time: its sampler key (VkSamplerCacheKey), its element
 			// count and its offset past samplerCapacity. Lowered shaders bake the element in, so the same placement every run
 			// keeps their store keys the same.
