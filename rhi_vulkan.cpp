@@ -8000,6 +8000,7 @@ namespace rhi {
 				return;
 			}
 			{
+				ZoneScopedN("RHI.Vulkan.ResetList.Checks");
 				const std::lock_guard lock(impl->timelinesMutex);
 				VkCheckListIdleLocked(impl, *commandListState, "reset");
 				VkCheckListLinksLocked(impl, *commandListState, "reset");
@@ -8052,8 +8053,10 @@ namespace rhi {
 					inProgress->progress.store(commandListState->submittedProgress, std::memory_order_relaxed);
 					inProgress->since.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
 				}
-				const VkResult resetResult = vkResetCommandBuffer(commandListState->commandBuffer,
-					ReleaseCommandMemoryOnReset() ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0);
+				const VkResult resetResult = [&] {
+					ZoneScopedN("RHI.Vulkan.ResetList.vkResetCommandBuffer");
+					return vkResetCommandBuffer(commandListState->commandBuffer, ReleaseCommandMemoryOnReset() ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0);
+				}();
 				if (inProgress) inProgress->since.store(0, std::memory_order_release);
 				CountDriverCall(g_driverCalls.commandBufferResets);
 				if (resetResult != VK_SUCCESS) {
@@ -8073,7 +8076,11 @@ namespace rhi {
 			commandListState->censusPreviousAttachments.clear();
 			VkBarrierProbeRelease(*commandListState);
 			// A secondary begins in BeginSecondary, which knows the pass it continues.
-			if (!commandListState->secondary && VkBeginCommandRecording(commandListState->commandBuffer) != Result::Ok) {
+			const bool begun = [&] {
+				ZoneScopedN("RHI.Vulkan.ResetList.Begin");
+				return commandListState->secondary || VkBeginCommandRecording(commandListState->commandBuffer) == Result::Ok;
+			}();
+			if (!begun) {
 				spdlog::error("Vulkan command list reset failed to begin recording");
 				return;
 			}
