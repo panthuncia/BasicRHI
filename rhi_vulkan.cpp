@@ -8334,7 +8334,7 @@ namespace rhi {
 			ZoneScopedN("RHI.Vulkan.BeginPass");
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
-			if (!impl || !impl->dynamicRenderingEnabled || !commandListState || !commandListState->isRecording || commandListState->commandBuffer == VK_NULL_HANDLE) {
+			if (!impl || !commandListState || !commandListState->isRecording || commandListState->commandBuffer == VK_NULL_HANDLE) {
 				return;
 			}
 			if (VkRejectInSecondary(*commandListState, "BeginPass")) {
@@ -11050,7 +11050,7 @@ namespace rhi {
 		static Result cl_beginSecondary(CommandList* commandList, const SecondaryInheritance& inheritance) noexcept {
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
-			if (!impl || !impl->dynamicRenderingEnabled || !commandListState || !commandListState->secondary ||
+			if (!impl || !commandListState || !commandListState->secondary ||
 				commandListState->commandBuffer == VK_NULL_HANDLE) {
 				RHI_FAIL(Result::InvalidCall);
 			}
@@ -13921,9 +13921,6 @@ namespace rhi {
 				}
 				else if (!vertexShader || taskShader) {
 					RHI_FAIL(Result::InvalidArgument);
-				}
-				if (!impl->dynamicRenderingEnabled) {
-					RHI_FAIL(Result::Unsupported);
 				}
 				const bool bufferModel = VkUniversalLayoutModel(impl);
 				if (bufferModel ? !layoutState->usesDescriptorBuffer : (!layoutState->usesDescriptorHeap || !impl->descriptorHeapEnabled)) {
@@ -17079,10 +17076,6 @@ namespace rhi {
 				out.Reset();
 				RHI_FAIL(Result::InvalidArgument);
 			}
-			if (!impl->dynamicRenderingEnabled) {
-				out.Reset();
-				RHI_FAIL(Result::Unsupported);
-			}
 
 			VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
 			if (const Result result = VkAllocateCommandBuffer(impl->device, allocatorState->pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY, commandBuffer); result != Result::Ok) {
@@ -18443,6 +18436,47 @@ namespace rhi {
 		self = {};
 	}
 
+	static const char* VkBindingModelName(VulkanBindingModel model) noexcept;
+
+	// What BasicRHI's Vulkan backend cannot run without:
+	// - Vulkan 1.3: graphics passes call vkCmdBeginRendering, a 1.3 entry point (there is no KHR alias and no VkRenderPass path).
+	// - dynamicRendering: every graphics pipeline, pass and secondary list is dynamic rendering. Those paths do not check it
+	//   again: this check is the gate.
+	// - timelineSemaphore: every timeline and every queue wait and signal.
+	// - a binding model (descriptor heap, descriptor buffer or descriptor sets): pipeline layouts and descriptor heaps need one.
+	// The host's requirements add shaderInt64 and depthClamp.
+	static Result d_missingRequiredFeatures(const Device* device, const DeviceRequirements& requirements, std::vector<std::string>& out) noexcept {
+		const auto* impl = device ? static_cast<const VulkanDevice*>(device->impl) : nullptr;
+		if (!impl) RHI_FAIL(Result::InvalidArgument);
+		try {
+			const uint32_t api = impl->physicalDeviceProperties.apiVersion;
+			std::string checks;
+			const auto check = [&](bool present, std::string name) {
+				checks += std::format("{}{} {}", checks.empty() ? "" : ", ", name, present ? "yes" : "MISSING");
+				if (!present) out.push_back(std::move(name));
+			};
+			check(api >= VK_API_VERSION_1_3, api >= VK_API_VERSION_1_3 ? std::string("Vulkan 1.3") :
+				std::format("Vulkan 1.3 (the driver reports {}.{})", VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api)));
+			check(impl->dynamicRenderingEnabled, "dynamicRendering");
+			check(impl->timelineSemaphoreEnabled, "timelineSemaphore");
+			if (impl->bindingModel != VulkanBindingModel::None) {
+				checks += std::format(", binding model {}", VkBindingModelName(impl->bindingModel));
+			} else {
+				std::string failures;
+				for (const std::string& failure : impl->bindingModelFailures)
+					failures += std::format("{}{}", failures.empty() ? "" : "; ", failure);
+				check(false, std::format("a descriptor binding model ({})", failures.empty()
+					? (impl->ownsDevice ? "the chosen model's features were not enabled" : "the host enabled no model's features") : failures));
+			}
+			if (requirements.int64ShaderOps) check(impl->supportedFeatures.shaderInt64 == VK_TRUE, "shaderInt64");
+			if (requirements.depthClipDisable) check(impl->supportedFeatures.depthClamp == VK_TRUE, "depthClamp");
+			spdlog::info("Vulkan required features on '{}': {}", impl->physicalDeviceProperties.deviceName, checks);
+			return Result::Ok;
+		} catch (...) {
+			RHI_FAIL(Result::OutOfMemory);
+		}
+	}
+
 	const DeviceVTable g_vkdevvt = {
 		&d_createPipelineFromStream,
 		&d_createWorkGraph,
@@ -18533,7 +18567,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		18u,
+		19u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -18543,7 +18577,8 @@ namespace rhi {
 		&d_queryFormatSupport,
 		&d_createSwapchainFromDesc,
 		&d_retargetBufferViewRef,
-		&d_hasBufferViewRef
+		&d_hasBufferViewRef,
+		&d_missingRequiredFeatures
 	};
 
 	const QueueVTable g_vkqvt = {
@@ -19344,6 +19379,23 @@ namespace rhi {
 			evaluation.report.setsModelResources, evaluation.report.setsModelSamplers, VkBindingModelName(chosen));
 		for (const std::string& check : evaluation.report.checks) {
 			spdlog::info("{}:   {}", caller, check);
+		}
+	}
+
+	// Keeps the failed checks of the models in `models` (BindingModelBits), for MissingRequiredFeatures.
+	static void VkRecordBindingModelFailures(VulkanDevice* impl, const VkBindingModelEvaluation& evaluation, uint32_t models) noexcept {
+		try {
+			impl->bindingModelFailures.clear();
+			const std::pair<uint32_t, std::string_view> prefixes[] = { { vulkan::BindingModel_DescriptorHeap, "descriptor heap: " },
+				{ vulkan::BindingModel_DescriptorBuffer, "descriptor buffer: " }, { vulkan::BindingModel_DescriptorSets, "descriptor sets: " } };
+			for (const std::string& check : evaluation.report.checks) {
+				if (!check.ends_with(": MISSING") && !check.ends_with(": FAIL")) continue;
+				for (const auto& [bit, prefix] : prefixes) {
+					if ((models & bit) != 0 && check.starts_with(prefix)) impl->bindingModelFailures.push_back(check);
+				}
+			}
+		} catch (...) {
+			impl->bindingModelFailures.clear();
 		}
 	}
 
@@ -21108,6 +21160,8 @@ namespace rhi {
 			: (useDescriptorBufferModel && impl->descriptorBufferEnabled && impl->mutableDescriptorTypeEnabled ? VulkanBindingModel::DescriptorBuffer
 			: (useDescriptorSetsModel && impl->descriptorSetsFeaturesEnabled ? VulkanBindingModel::DescriptorSets : VulkanBindingModel::None));
 		VkLogBindingModels("CreateVulkanDevice", impl->physicalDeviceProperties.deviceName, bindingEvaluation, impl->bindingModel);
+		VkRecordBindingModelFailures(impl.get(), bindingEvaluation, ci.vulkanBindingModels ? ci.vulkanBindingModels
+			: vulkan::BindingModel_DescriptorHeap | vulkan::BindingModel_DescriptorBuffer | vulkan::BindingModel_DescriptorSets);
 		if (impl->bindingModel == VulkanBindingModel::DescriptorHeap) {
 			impl->shaderVisibleResourceCapacity = bindingEvaluation.report.heapModelResources;
 			impl->shaderVisibleSamplerCapacity = bindingEvaluation.report.heapModelSamplers;
@@ -21494,6 +21548,8 @@ namespace rhi {
 				impl->bindingModel = VulkanBindingModel::DescriptorSets;
 			}
 			VkLogBindingModels("AdoptVulkanDevice", impl->physicalDeviceProperties.deviceName, bindingEvaluation, impl->bindingModel);
+			// A host that enables descriptor heaps gets them or fails adoption above, so only the other two can be missing here.
+			VkRecordBindingModelFailures(impl.get(), bindingEvaluation, BindingModel_DescriptorBuffer | BindingModel_DescriptorSets);
 			if (impl->bindingModel == VulkanBindingModel::DescriptorBuffer) {
 				if (const Result modelResult = VkInitDescriptorBufferModel(impl.get(), bindingEvaluation, bindingRequirements, "AdoptVulkanDevice"); modelResult != Result::Ok) {
 					spdlog::error("AdoptVulkanDevice: the descriptor-buffer model could not be set up on '{}'; adoption fails", impl->physicalDeviceProperties.deviceName);

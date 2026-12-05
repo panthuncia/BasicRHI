@@ -3521,6 +3521,15 @@ namespace rhi {
 		virtual Result Wait(Span<TimelinePoint> points, uint64_t observedWake) noexcept = 0;
 	};
 
+	/**
+	 * @brief What a host's own shaders and passes need of a device on top of what BasicRHI needs (Device::MissingRequiredFeatures).
+	 * Each is a feature the host has no fallback for.
+	 */
+	struct DeviceRequirements {
+		bool int64ShaderOps = false;    // 64-bit integers in shaders: Vulkan shaderInt64, D3D12 Int64ShaderOps
+		bool depthClipDisable = false;  // rasterizer states with depth clipping off: Vulkan depthClamp (always there on D3D12)
+	};
+
 	struct DeviceVTable {
 		Result(*createPipelineFromStream)(Device*, const PipelineStreamItem*, uint32_t, PipelinePtr&) noexcept;
 		Result(*createWorkGraph)(Device*, const WorkGraphDesc&, WorkGraphPtr&) noexcept;
@@ -3637,6 +3646,8 @@ namespace rhi {
 		// abi_version 18: a buffer view ref pair handed from one buffer to another (a moved buffer keeps its slot).
 		Result(*retargetBufferViewRef)(Device*, ResourceHandle from, ResourceHandle to) noexcept = nullptr;
 		bool(*hasBufferViewRef)(Device*, ResourceHandle) noexcept = nullptr;
+		// abi_version 19: the features the device lacks that nothing can stand in for.
+		Result(*missingRequiredFeatures)(const Device*, const DeviceRequirements&, std::vector<std::string>&) noexcept = nullptr;
 	};
 
 
@@ -3877,6 +3888,15 @@ namespace rhi {
 		Result QueryFormatSupport(Format format, FormatSupport& out) const noexcept {
 			out = {};
 			return vt->abi_version >= 16 && vt->queryFormatSupport ? vt->queryFormatSupport(this, format, out) : Result::Unsupported;
+		}
+		/**
+		 * @brief Every feature the device lacks that BasicRHI, or the host's a_requirements, has no other path for, one readable entry
+		 * each (such as "Vulkan 1.3 (the driver reports 1.2)"). Each check is logged. Call once, after the device is created or
+		 * adopted and before any work. Unsupported (out empty) on an older backend.
+		 */
+		Result MissingRequiredFeatures(const DeviceRequirements& a_requirements, std::vector<std::string>& out) const noexcept {
+			out.clear();
+			return vt->abi_version >= 19 && vt->missingRequiredFeatures ? vt->missingRequiredFeatures(this, a_requirements, out) : Result::Unsupported;
 		}
 		void CheckDebugMessages() noexcept { if (vt->checkDebugMessages) vt->checkDebugMessages(this); }
 		void Destroy() noexcept { vt->destroyDevice(this); impl = nullptr; vt = nullptr; }

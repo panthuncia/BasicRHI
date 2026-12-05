@@ -924,6 +924,9 @@ namespace rhi {
 		bool mutableDescriptorTypeEnabled = false;     // VK_EXT_mutable_descriptor_type (or the VALVE alias)
 		bool variableDescriptorCountEnabled = false;   // descriptorBindingVariableDescriptorCount
 		VulkanBindingModel bindingModel = VulkanBindingModel::None;
+		// The failed checks of the binding models the device could have used (VkRecordBindingModelFailures), for
+		// MissingRequiredFeatures when it has none.
+		std::vector<std::string> bindingModelFailures;
 		// The shader-visible heap capacities the device was set up with (min(DescriptorHeapCapacities preferred, the device's
 		// limit) for its binding model; ShaderFeatureInfo reports them). Larger shader-visible heaps fail creation.
 		uint32_t shaderVisibleResourceCapacity = 0;

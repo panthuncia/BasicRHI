@@ -975,7 +975,10 @@ namespace rhi {
 		return result;
 	}
 
-	static bool Dx12IsUsableHardwareAdapter(IDXGIAdapter1* adapter) noexcept {
+	// A hardware adapter with a feature level 12_0 device. With a_enhancedBarriers, also enhanced barriers: this backend records
+	// ID3D12GraphicsCommandList7::Barrier only, with no ResourceBarrier path, so an adapter without them is no candidate when
+	// BasicRHI picks one. The adapter a host names is taken without that check, and MissingRequiredFeatures names what it lacks.
+	static bool Dx12IsUsableHardwareAdapter(IDXGIAdapter1* adapter, bool a_enhancedBarriers = true) noexcept {
 		if (!adapter) {
 			return false;
 		}
@@ -989,11 +992,10 @@ namespace rhi {
 		if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
 			return false;
 		}
+		if (!a_enhancedBarriers) {
+			return true;
+		}
 
-		// This backend records ID3D12GraphicsCommandList7::Barrier exclusively; there is
-		// no legacy ResourceBarrier fallback.  Accepting a feature-level-12 adapter that
-		// lacks enhanced barriers creates command lists which compile but are rejected at
-		// execution, leaving uploads and render targets inaccessible.
 		D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12{};
 		return SUCCEEDED(device->CheckFeatureSupport(
 			D3D12_FEATURE_D3D12_OPTIONS12,
@@ -1062,7 +1064,7 @@ namespace rhi {
 		luid.HighPart = static_cast<LONG>((encodedLuid >> 32u) & 0xffffffffull);
 		ComPtr<IDXGIAdapter4> adapter4;
 		if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter4))) && adapter4 &&
-			Dx12IsUsableHardwareAdapter(adapter4.Get())) {
+			Dx12IsUsableHardwareAdapter(adapter4.Get(), false)) {
 			adapter4.As(&selected);
 		}
 		return selected;
@@ -3538,6 +3540,44 @@ namespace rhi {
 			}
 			BreakIfDebugging(); // Nothing under 6_0 is supported
 			return D3D_SHADER_MODEL_6_0;
+		}
+
+		// What BasicRHI's D3D12 backend cannot run without, past device creation (feature level 12_0 and ID3D12Device10):
+		// - enhanced barriers: every barrier is recorded with ID3D12GraphicsCommandList7::Barrier, with no ResourceBarrier path.
+		// - Shader Model 6.6 and resource binding tier 3: every root signature indexes the descriptor heaps directly
+		//   (CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), and the shaders read ResourceDescriptorHeap and SamplerDescriptorHeap.
+		// The host's requirements add Int64ShaderOps. Depth clip off is core D3D12.
+		static Result d_missingRequiredFeatures(const Device* d, const DeviceRequirements& requirements, std::vector<std::string>& out) noexcept
+		{
+			auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr;
+			if (!impl || !impl->pNativeDevice) RHI_FAIL(Result::InvalidArgument);
+			try {
+				ID3D12Device* dev = impl->pNativeDevice.Get();
+				D3D12_FEATURE_DATA_D3D12_OPTIONS opt0{};
+				D3D12_FEATURE_DATA_D3D12_OPTIONS1 opt1{};
+				D3D12_FEATURE_DATA_D3D12_OPTIONS12 opt12{};
+				(void)dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opt0, sizeof(opt0));
+				(void)dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opt1, sizeof(opt1));
+				(void)dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &opt12, sizeof(opt12));
+				const D3D_SHADER_MODEL model = getHighestShaderModel(dev);
+				std::string checks;
+				const auto check = [&](bool present, std::string name) {
+					checks += std::format("{}{} {}", checks.empty() ? "" : ", ", name, present ? "yes" : "MISSING");
+					if (!present) out.push_back(std::move(name));
+				};
+				check(opt12.EnhancedBarriersSupported != FALSE, "enhanced barriers");
+				check(model >= D3D_SHADER_MODEL_6_6, model >= D3D_SHADER_MODEL_6_6 ? std::string("Shader Model 6.6") :
+					std::format("Shader Model 6.6 (the driver reports {}.{})", static_cast<uint32_t>(model) >> 4, static_cast<uint32_t>(model) & 0xF));
+				check(opt0.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3, opt0.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3
+					? std::string("resource binding tier 3") : std::format("resource binding tier 3 (the device has tier {})", static_cast<int>(opt0.ResourceBindingTier)));
+				if (requirements.int64ShaderOps) check(opt1.Int64ShaderOps != FALSE, "64-bit integer shader operations (Int64ShaderOps)");
+				DXGI_ADAPTER_DESC1 adapterDesc{};
+				if (impl->adapter) impl->adapter->GetDesc1(&adapterDesc);
+				spdlog::info("D3D12 required features on '{}': {}", Dx12WideToUtf8(adapterDesc.Description), checks);
+				return Result::Ok;
+			} catch (...) {
+				RHI_FAIL(Result::OutOfMemory);
+			}
 		}
 
 		template<class T>
@@ -13756,7 +13796,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		18u,
+		19u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -13766,7 +13806,8 @@ namespace rhi {
 		&d_queryFormatSupport,
 		&d_createSwapchainFromDesc,
 		&d_retargetBufferViewRef,
-		&d_hasBufferViewRef
+		&d_hasBufferViewRef,
+		&d_missingRequiredFeatures
 	};
 
 	const QueueVTable g_qvt = {
@@ -14043,7 +14084,8 @@ namespace rhi {
 			adapter = Dx12ChooseAdapter(impl->pNativeFactory.Get());
 		}
 		if (!adapter) {
-			spdlog::error("DX12 device setup: failed to find a hardware adapter supporting D3D feature level 12_0");
+			spdlog::error(ci.requireAdapterLuid ? "DX12 device setup: the requested adapter is missing, a software adapter, or below D3D feature level 12_0"
+				: "DX12 device setup: failed to find a hardware adapter supporting D3D feature level 12_0 and enhanced barriers");
 			RHI_FAIL(Result::Unsupported);
 		}
 		adapter.As(&impl->adapter);
