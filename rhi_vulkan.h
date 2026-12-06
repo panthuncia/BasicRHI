@@ -235,7 +235,7 @@ namespace rhi {
 		void* tracyGpuContext = nullptr;
 		// Owned by the host of an adopted device: never idled or reused by BasicRHI.
 		bool external = false;
-		// One of the host's spare queues (AdoptedVulkanDeviceInfo::spareQueues): offered again when destroyed.
+		// A spare queue (the host's, or an owned device's kept transfer queue): offered again when destroyed.
 		bool spare = false;
 		// Queue::Progress: a timeline every submission signals, made at the first; the last value submitted. Under timelinesMutex.
 		TimelineHandle progress{};
@@ -1104,8 +1104,9 @@ namespace rhi {
 		std::mutex submissionHooksMutex;
 		std::vector<std::unique_ptr<const SubmissionHooks>> publishedSubmissionHooks;
 		std::vector<VkQueueFamilyProperties> queueFamilyProperties;
-		// AdoptVulkanDevice's spare queues (AdoptedVulkanDeviceInfo::spareQueues) not handed out, and the families of all of
-		// them, which Concurrent resources share with besides the primary queues'.
+		// Spare queues not handed out: AdoptVulkanDevice's (AdoptedVulkanDeviceInfo::spareQueues), or an owned device's kept
+		// transfer queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue). And the families of all of them, which Concurrent
+		// resources share with besides the primary queues'.
 		std::mutex spareQueuesMutex;
 		std::vector<VulkanQueueState> spareQueues;
 		std::vector<uint32_t> spareQueueFamilies;

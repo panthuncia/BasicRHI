@@ -4176,6 +4176,11 @@ namespace rhi {
 		const void* (*vulkanRegisterCheckpoint)(void* user, const char* name) noexcept = nullptr;
 		void* vulkanCheckpointUser = nullptr;
 		bool vulkanDetailedCheckpoints = false;
+		// Vulkan: when the transfer-only family has a single queue, keep it for Device::CreateQueue(QueueKind::Copy) (a dedicated
+		// uploader) and let the primary copy kind alias the graphics queue, as an adopted device does without a spare queue. The
+		// transfer family stays in Concurrent resources' sharing. False: the primary copy kind takes that queue, and CreateQueue
+		// finds no other.
+		bool vulkanSpareSingleCopyQueue = false;
 	};
 
 	// Accepts any blob exposing GetBufferPointer/GetBufferSize (ID3DBlob, IDxcBlob) without
