@@ -6997,6 +6997,111 @@ namespace rhi {
 		 */
 		static void Dx12KeptReportList(Dx12Device* a_dev, Dx12CommandList& a_list, int a_queue) noexcept;
 
+		/**
+		 * @brief For a stall report: the indirect commands of a stuck submission whose buffers the CPU cannot read, copied on a copy
+		 * queue (idle while the graphics queue is stuck) into a readback buffer. Logs each command's count and the largest of each
+		 * argument word over its commands, so a count or instance number past any real work shows. Waits at most a second.
+		 */
+		static void Dx12ReadBackIndirects(Dx12Device* impl, const std::vector<Dx12CommandList::IndirectRecord>& a_records) noexcept {
+			try {
+				constexpr uint64_t kMaxArgumentBytes = 64 * 1024;
+				struct Item { const Dx12CommandList::IndirectRecord* record; uint64_t argumentAt, argumentBytes, countAt; };
+				std::vector<Item> items;
+				uint64_t total = 0;
+				for (const auto& record : a_records) {
+					if (record.wordCount || !record.argument || !record.maxCount) continue;
+					const uint64_t bytes = (std::min)(uint64_t(record.stride) * (record.maxCount - 1) + record.commandBytes, kMaxArgumentBytes);
+					Item item{ &record, total, bytes, UINT64_MAX };
+					total += (bytes + 255) & ~uint64_t(255);
+					if (record.count) {
+						item.countAt = total;
+						total += 256;
+					}
+					items.push_back(item);
+				}
+				if (items.empty()) return;
+				ID3D12CommandQueue* copyQueue = nullptr;
+				for (const auto& slot : impl->queues.slots)
+					if (slot.alive && slot.obj.pNativeQueue && slot.obj.pNativeQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COPY) {
+						copyQueue = slot.obj.pNativeQueue.Get();
+						break;
+					}
+				if (!copyQueue) {
+					spdlog::critical("DX12 stall readback: no copy queue");
+					return;
+				}
+				auto* device = impl->pNativeDevice.Get();
+				D3D12_HEAP_PROPERTIES heap{};
+				heap.Type = D3D12_HEAP_TYPE_READBACK;
+				D3D12_RESOURCE_DESC desc{};
+				desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				desc.Width = total;
+				desc.Height = 1;
+				desc.DepthOrArraySize = 1;
+				desc.MipLevels = 1;
+				desc.SampleDesc.Count = 1;
+				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+				Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+				Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+				Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+				if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+					FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&allocator))) ||
+					FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+					FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+					spdlog::critical("DX12 stall readback: the copy could not be set up");
+					return;
+				}
+				for (const auto& item : items) {
+					list->CopyBufferRegion(readback.Get(), item.argumentAt, item.record->argument.Get(), item.record->offset, item.argumentBytes);
+					if (item.countAt != UINT64_MAX) list->CopyBufferRegion(readback.Get(), item.countAt, item.record->count.Get(), item.record->countOffset, 4);
+				}
+				if (FAILED(list->Close())) {
+					spdlog::critical("DX12 stall readback: the copy list did not close");
+					return;
+				}
+				ID3D12CommandList* lists[] = { list.Get() };
+				copyQueue->ExecuteCommandLists(1, lists);
+				copyQueue->Signal(fence.Get(), 1);
+				const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+				while (fence->GetCompletedValue() < 1 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				if (fence->GetCompletedValue() < 1) {
+					spdlog::critical("DX12 stall readback: the copy queue did not finish in a second");
+					return;
+				}
+				void* mapped = nullptr;
+				const D3D12_RANGE all{ 0, static_cast<SIZE_T>(total) };
+				if (FAILED(readback->Map(0, &all, &mapped)) || !mapped) return;
+				const auto* bytes = static_cast<const uint8_t*>(mapped);
+				for (const auto& item : items) {
+					const auto& record = *item.record;
+					uint32_t count = record.maxCount;
+					if (item.countAt != UINT64_MAX) std::memcpy(&count, bytes + item.countAt, 4);
+					const uint32_t read = (std::min)(count, record.maxCount);
+					const uint32_t words = (std::min)(record.commandBytes / 4u, 8u);
+					std::array<uint32_t, 8> largest{};
+					uint32_t at = 0;  // the command with the largest second word (instances or groups y)
+					for (uint32_t c = 0; c < read; ++c) {
+						const uint64_t offset = uint64_t(c) * record.stride;
+						if (offset + words * 4u > item.argumentBytes) break;
+						for (uint32_t w = 0; w < words; ++w) {
+							uint32_t v;
+							std::memcpy(&v, bytes + item.argumentAt + offset + w * 4u, 4);
+							if (w == 1 && v > largest[1]) at = c;
+							largest[w] = (std::max)(largest[w], v);
+						}
+					}
+					std::string text;
+					for (uint32_t w = 0; w < words; ++w) text += fmt::format("{}{}", w ? " " : "", largest[w]);
+					spdlog::critical("  GPU readback '{}': count {}{} of max {}; largest words {} (second word largest at command {})", record.label, count,
+						item.countAt != UINT64_MAX ? "" : " (no count buffer)", record.maxCount, text, at);
+				}
+				const D3D12_RANGE none{ 0, 0 };
+				readback->Unmap(0, &none);
+			} catch (...) {
+			}
+		}
+
 		static void Dx12LogQueueIndirects(Dx12Device* impl, bool a_unfinishedOnly) noexcept {
 			if (!impl || !Dx12SubmitLogEnabled())
 				return;
@@ -7026,6 +7131,7 @@ namespace rhi {
 								e.seq, done, e.progress, e.indirects.size());
 							for (const auto& record : e.indirects)
 								Dx12LogIndirectRecord(record);
+							Dx12ReadBackIndirects(impl, e.indirects);
 							if (Dx12KeptListCheckMode() > 0)
 								for (auto* list : e.commandLists)
 									if (list && list->submitsSinceReset > 1)
@@ -11351,7 +11457,13 @@ namespace rhi {
 				Dx12KeptBake(l, cntBufH, dev->resources.get(cntBufH), "indirect count");
 			if (Dx12SubmitLogEnabled() && l->indirects.size() < Dx12CommandList::kIndirects) {
 				try {
-					l->indirects.push_back({ argB->res, argB->BufferOffset() + argOff, S->commandBytes, maxCount, cntRes != nullptr, Dx12OpenLabel(*l) });
+					auto& record = l->indirects.emplace_back(Dx12CommandList::IndirectRecord{ argB->res, argB->BufferOffset() + argOff, S->commandBytes, maxCount,
+						cntRes != nullptr, Dx12OpenLabel(*l) });
+					record.stride = S->stride;
+					if (cntRes) {
+						record.count = cntRes;
+						if (const auto* c = dev->resources.get(cntBufH)) record.countOffset = c->BufferOffset() + cntOff;
+					}
 				} catch (...) {
 				}
 			}

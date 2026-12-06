@@ -334,6 +334,10 @@ namespace rhi {
 			uint32_t maxCount = 0;
 			bool counted = false;       // with a count buffer
 			std::string label;          // the innermost open debug label
+			// For the stall report's GPU readback of buffers the CPU cannot read: the stride between commands and the count buffer.
+			uint32_t stride = 0;
+			Microsoft::WRL::ComPtr<ID3D12Resource> count;
+			uint64_t countOffset = 0;
 			// The first words of its arguments as the submission found them, when the buffer is CPU-visible (wordCount 0 otherwise).
 			std::array<uint32_t, 8> words{};
 			uint8_t wordCount = 0;
