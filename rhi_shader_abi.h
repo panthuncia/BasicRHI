@@ -27,7 +27,9 @@ inline constexpr uint32_t VULKAN_COUNTER_DESCRIPTOR_HEAP_BINDING = 1000002;
 //   (VK_EXT_descriptor_heap's heap or the descriptor-buffer model's universal set), so the device reports
 //   BUFFER_VIEW_REF_SLOTS fewer descriptors than it holds.
 // Common/DeviceRef.hlsli is the shader side.
-inline constexpr uint32_t BUFFER_VIEW_REF_PAIRS = 16384;
+// A pair lives as long as its buffer, and a game keeps its meshes' buffers after their cells unload, so a large load order in a city
+// had more than 16384 live buffers with refs. 131072 slots of a 1,000,000-descriptor heap.
+inline constexpr uint32_t BUFFER_VIEW_REF_PAIRS = 65536;
 inline constexpr uint32_t BUFFER_VIEW_REF_SLOTS = 2 * BUFFER_VIEW_REF_PAIRS;
 
 // The DXC arguments every SPIR-V shader consumed by the Vulkan backend must be compiled with:
