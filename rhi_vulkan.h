@@ -348,8 +348,6 @@ namespace rhi {
 		uint32_t setElements = 0;
 		std::vector<uint8_t> setKinds;
 		std::vector<VulkanImageViewSlot> imageViewSlots;
-		// A full-capacity shader-visible resource heap's buffer view ref slots, past `capacity` (VulkanDevice::ViewRefRegion).
-		uint32_t viewRefSlots = 0;
 	};
 
 	struct VulkanSwapchain {
@@ -933,23 +931,21 @@ namespace rhi {
 		uint32_t shaderVisibleSamplerCapacity = 0;
 		VulkanDescriptorBufferModel descriptorBuffer;
 		VulkanDescriptorSetsModel descriptorSets;
-		// Buffer view refs (rhi_shader_abi.h, BUFFER_VIEW_REF_*): BUFFER_VIEW_REF_SLOTS slots past shaderVisibleResourceCapacity in
-		// every shader-visible resource heap of that capacity. A pair is two storage buffer descriptors over the buffer's address
-		// range, written once into `staging` and copied into each heap. Heaps and staging under descriptorViewsMutex; the map
-		// also under `lock`, so a ref already made is found without the views mutex.
-		struct ViewRefRegion {
+		// Buffer view refs (rhi_shader_abi.h): a pair is two storage buffer descriptors over the buffer's address range, written into
+		// two adjacent slots of the client's heap (Device::SetBufferViewRefSlots) that its allocator hands out. The heap writes and
+		// `scratch` are under descriptorViewsMutex; the maps also under `lock`, so a ref already made is found without the views mutex.
+		struct ViewRefPairs {
 			std::shared_mutex lock;
-			bool ready = false;
+			bool ready = false;  // the backend can write pairs
 			uint64_t stride = 0;      // the heaps' descriptor stride
 			uint64_t descriptorSize = 0;  // a storage buffer descriptor's bytes
-			std::vector<std::byte> staging;  // BUFFER_VIEW_REF_SLOTS descriptors, `stride` bytes each
-			std::vector<DescriptorHeapHandle> heaps;
-			std::unordered_map<uint64_t, uint32_t> pairByResource;  // ResourceHandle index and generation -> pair
-			std::vector<uint32_t> freePairs;
-			uint32_t nextPair = 0;
+			std::vector<std::byte> scratch;  // one descriptor, `stride` bytes
+			DescriptorHeapHandle heap{};  // the client's heap, invalid until set
+			BufferViewRefSlotSource source{};
+			std::unordered_map<uint64_t, uint32_t> pairByResource;  // ResourceHandle index and generation -> the pair's first slot
 			bool loggedFull = false;
-			// Per pair: the range its descriptors were last written with and the buffer's handle. Kept after a release (live false)
-			// so a fault report can name a freed buffer a stale ref still reads.
+			// Per pair, by first slot: the range its descriptors were last written with and the buffer's handle. Kept after a release
+			// (live false) so a fault report can name a freed buffer a stale ref still reads.
 			struct PairRecord {
 				uint64_t address = 0;
 				uint64_t range = 0;
@@ -957,14 +953,15 @@ namespace rhi {
 				bool live = false;
 				uint64_t releasedNs = 0;  // steady clock at the release, 0 while live
 			};
-			std::vector<PairRecord> pairs;
-			// BASICRHI_VK_VIEW_REF_POISON=1 (diagnostic): a released pair's descriptors cover kPoisonBase + pair * kPoisonSpan, an
-			// address range nothing is bound at, so a load through a stale ref faults there and the fault report names the pair.
-			// Freed pairs are reused oldest first, and only once kPoisonQuarantine of them are free.
+			std::unordered_map<uint32_t, PairRecord> pairs;
+			// BASICRHI_VK_VIEW_REF_POISON=1 (diagnostic): a released pair's descriptors cover kPoisonBase + first slot * kPoisonSpan,
+			// an address range nothing is bound at, so a load through a stale ref faults there and the fault report names the pair.
+			// A released pair goes back to the client only once kPoisonQuarantine others were released after it.
 			static constexpr uint64_t kPoisonBase = 0x100000000000ull;
-			static constexpr uint64_t kPoisonSpan = 1ull << 28;
+			static constexpr uint64_t kPoisonSpan = 1ull << 24;
 			static constexpr size_t kPoisonQuarantine = 4096;
 			bool poison = false;
+			std::deque<uint32_t> quarantine;  // released first slots, oldest first
 		} viewRefs;
 		// The last buffers destroyed with a device address, for the fault report: a read in one is a use after free.
 		struct RetiredBuffer {

@@ -2563,8 +2563,7 @@ namespace rhi {
 
 		// Descriptor-sets model: writes one descriptor into element `element` of a heap's set, in its kind's binding. A resource
 		// heap element whose kind changes gets the null descriptor in its old kind's binding first, so a stale read there finds
-		// null rather than a destroyed view. Elements past the capacity are the view ref region (resource heaps) and the
-		// static-sampler tail (sampler heaps). A CPU-only heap has no set: its slot records serve the CPU alone, so nothing is
+		// null rather than a destroyed view. Elements past the capacity are the sampler heaps' static-sampler tail. A CPU-only heap has no set: its slot records serve the CPU alone, so nothing is
 		// written. The caller holds descriptorViewsMutex, which serializes every update of a set.
 		static Result VkWriteSetsDescriptor(VulkanDevice* impl, VulkanDescriptorHeap& heap, uint32_t element, const VkSetsWrite& data) noexcept {
 			if (!heap.shaderVisible) {
@@ -2681,11 +2680,11 @@ namespace rhi {
 			return Result::Ok;
 		}
 
-		// ---- Buffer view refs (rhi_shader_abi.h, BUFFER_VIEW_REF_*) ----
+		// ---- Buffer view refs (rhi_shader_abi.h) ----
 
 		// One storage buffer descriptor over [address, address + size) at dst (the heaps' stride, zeroed first). Address 0 writes
 		// the null descriptor where the device has one, else leaves zeros, which no ref names. Descriptor-sets model: dst holds a
-		// VkDescriptorBufferInfo over `buffer` (the null one for address 0), which VkCopyViewRefSlots writes into each heap's set.
+		// VkDescriptorBufferInfo over `buffer` (the null one for address 0), which VkStoreViewRefSlot writes into the heap's set.
 		static void VkWriteViewRefDescriptor(VulkanDevice* impl, std::byte* dst, VkBuffer buffer, VkDeviceAddress address, VkDeviceSize size) noexcept {
 			auto& r = impl->viewRefs;
 			std::memset(dst, 0, static_cast<size_t>(r.stride));
@@ -2720,54 +2719,67 @@ namespace rhi {
 			vkWriteResourceDescriptorsEXT(impl->device, 1, &descriptorInfo, &descriptorRange);
 		}
 
-		// Copies staging slots [a_first, a_first + a_count) into a heap's region. Under descriptorViewsMutex.
-		static void VkCopyViewRefSlots(VulkanDevice* impl, VulkanDescriptorHeap& heap, uint32_t a_first, uint32_t a_count) noexcept {
+		// Writes the descriptor VkWriteViewRefDescriptor made at `bytes` into element `slot` of a heap, after dropping whatever the
+		// slot held before (an image view, a sampler). Descriptor-sets model: through VkWriteSetsDescriptor, which nulls the slot's old
+		// kind. Under descriptorViewsMutex.
+		static void VkStoreViewRefSlot(VulkanDevice* impl, VulkanDescriptorHeap& heap, uint32_t slot, const std::byte* bytes) noexcept {
 			auto& r = impl->viewRefs;
-			// Descriptor-sets model: staging holds VkDescriptorBufferInfos, written into the storage buffer binding. Nothing else
-			// writes these elements, so their kind stays storage buffer.
+			if (slot >= heap.capacity || slot >= heap.imageViewSlots.size())
+				return;
+			VkResetDescriptorSlot(impl, heap.imageViewSlots[slot]);
 			if (VkDescriptorSetsModel(impl)) {
-				const uint32_t element = heap.capacity + a_first;
-				if (heap.descriptorSet == VK_NULL_HANDLE || heap.viewRefSlots == 0 || a_count == 0 || element + a_count > heap.setElements ||
-					element + a_count > heap.setKinds.size())
-					return;
-				VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-				write.dstSet = heap.descriptorSet;
-				write.dstBinding = VulkanDescriptorSetsModel::kBinding[VulkanDescriptorSetsModel::StorageBuffer];
-				write.dstArrayElement = element;
-				write.descriptorCount = a_count;
-				write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-				write.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo*>(r.staging.data() + static_cast<size_t>(a_first * r.stride));
-				vkUpdateDescriptorSets(impl->device, 1, &write, 0, nullptr);
-				std::fill_n(heap.setKinds.begin() + element, a_count, static_cast<uint8_t>(VulkanDescriptorSetsModel::StorageBuffer));
+				VkSetsWrite write{};
+				write.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+				std::memcpy(&write.buffer, bytes, sizeof(write.buffer));
+				(void)VkWriteSetsDescriptor(impl, heap, slot, write);
 				return;
 			}
-			if (!heap.mappedData || heap.viewRefSlots == 0)
+			const uint64_t offset = heap.descriptorBaseOffset + static_cast<uint64_t>(slot) * r.stride;
+			if (!heap.mappedData || heap.descriptorStride != r.stride || offset + r.stride > heap.descriptorBytes)
 				return;
-			const uint64_t offset = heap.descriptorBaseOffset + (static_cast<uint64_t>(heap.capacity) + a_first) * r.stride;
-			std::memcpy(static_cast<std::byte*>(heap.mappedData) + offset, r.staging.data() + static_cast<size_t>(a_first * r.stride),
-				static_cast<size_t>(a_count * r.stride));
+			std::memcpy(static_cast<std::byte*>(heap.mappedData) + offset, bytes, static_cast<size_t>(r.stride));
 		}
 
-		// Copies a pair from staging into every full-capacity heap. Under descriptorViewsMutex and the region's write lock.
-		static void VkPublishViewRefPair(VulkanDevice* impl, uint32_t a_pair) noexcept {
-			for (const DescriptorHeapHandle handle : impl->viewRefs.heaps) {
-				if (VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, handle))
-					VkCopyViewRefSlots(impl, *heap, 2 * a_pair, 2);
-			}
+		// Writes both slots of the pair at `slot` in the client's heap: the same descriptor over [address, address + size), or null for
+		// address 0. Under descriptorViewsMutex.
+		static void VkWriteViewRefPair(VulkanDevice* impl, uint32_t slot, VkBuffer buffer, VkDeviceAddress address, VkDeviceSize size) noexcept {
+			auto& r = impl->viewRefs;
+			VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, r.heap);
+			if (!heap)
+				return;
+			VkWriteViewRefDescriptor(impl, r.scratch.data(), buffer, address, size);
+			VkStoreViewRefSlot(impl, *heap, slot, r.scratch.data());
+			VkStoreViewRefSlot(impl, *heap, slot + 1, r.scratch.data());
 		}
 
-		// Sets the region up once the binding model and its capacity are known: the client's capacity shrinks by the region.
+		static bool VkSameHeap(DescriptorHeapHandle a, DescriptorHeapHandle b) noexcept {
+			return a.index == b.index && a.generation == b.generation;
+		}
+
+		// Forgets every pair and the heap, without giving slots back. Under descriptorViewsMutex and the write lock.
+		static void VkDropViewRefs(VulkanDevice* impl, const char* why) noexcept {
+			auto& r = impl->viewRefs;
+			if (!r.pairByResource.empty())
+				spdlog::warn("Vulkan buffer view refs: {} pairs dropped ({}); refs already handed out no longer name their buffers", r.pairByResource.size(), why);
+			r.pairByResource.clear();
+			r.pairs.clear();
+			r.quarantine.clear();
+			r.heap = {};
+			r.source = {};
+			r.loggedFull = false;
+		}
+
+		// Readies pair writing once the binding model is known. The pairs take no slots until a client heap is set.
 		static void VkInitViewRefs(VulkanDevice* impl, const char* caller) noexcept {
 			auto& r = impl->viewRefs;
-			if (!impl->bufferDeviceAddressEnabled || !VkBindlessModel(impl) || impl->shaderVisibleResourceCapacity <= 2 * BUFFER_VIEW_REF_SLOTS) {
-				spdlog::warn("{}: no buffer view refs (binding model or capacity {}); shaders cannot reach buffers by ref", caller,
-					impl->shaderVisibleResourceCapacity);
+			if (!impl->bufferDeviceAddressEnabled || !VkBindlessModel(impl)) {
+				spdlog::warn("{}: no buffer view refs (binding model); shaders cannot reach buffers by ref", caller);
 				return;
 			}
 			r.stride = VkDescriptorHeapStride(impl, DescriptorHeapType::CbvSrvUav);
 			r.descriptorSize = VkUniversalLayoutModel(impl) ? impl->descriptorBuffer.storageBufferSize
 				: static_cast<uint64_t>(impl->descriptorHeapProperties.bufferDescriptorSize);
-			// Descriptor-sets model: a slot's staging is the VkDescriptorBufferInfo it is written from.
+			// Descriptor-sets model: a slot's scratch is the VkDescriptorBufferInfo it is written from.
 			if (VkDescriptorSetsModel(impl)) {
 				r.stride = r.descriptorSize = sizeof(VkDescriptorBufferInfo);
 			}
@@ -2776,122 +2788,154 @@ namespace rhi {
 				return;
 			}
 			try {
-				r.staging.assign(static_cast<size_t>(BUFFER_VIEW_REF_SLOTS * r.stride), std::byte{ 0 });
+				r.scratch.assign(static_cast<size_t>(r.stride), std::byte{ 0 });
 			} catch (...) {
 				return;
 			}
-			// Descriptor-sets model: every slot starts as the null storage buffer, which a set can hold (zeros are no valid info).
-			if (VkDescriptorSetsModel(impl)) {
-				for (uint32_t i = 0; i < BUFFER_VIEW_REF_SLOTS; ++i) {
-					VkWriteViewRefDescriptor(impl, r.staging.data() + static_cast<size_t>(i * r.stride), VK_NULL_HANDLE, 0, 0);
-				}
-			}
-			try {
-				r.pairs.assign(BUFFER_VIEW_REF_PAIRS, {});
-			} catch (...) {
-				return;
-			}
-			impl->shaderVisibleResourceCapacity -= BUFFER_VIEW_REF_SLOTS;
 			r.ready = true;
 			// The poison needs descriptors written from an address (the heap and universal models).
 			if (const char* value = std::getenv("BASICRHI_VK_VIEW_REF_POISON"); value && std::strcmp(value, "1") == 0) {
 				r.poison = !VkDescriptorSetsModel(impl);
-				spdlog::warn("{}: buffer view ref poison {}: released pairs cover 0x{:x} + pair * 0x{:x}", caller, r.poison ? "on" : "unsupported in the descriptor-sets model",
-					VulkanDevice::ViewRefRegion::kPoisonBase, VulkanDevice::ViewRefRegion::kPoisonSpan);
+				spdlog::warn("{}: buffer view ref poison {}: released pairs cover 0x{:x} + first slot * 0x{:x}", caller, r.poison ? "on" : "unsupported in the descriptor-sets model",
+					VulkanDevice::ViewRefPairs::kPoisonBase, VulkanDevice::ViewRefPairs::kPoisonSpan);
 			}
-			spdlog::info("{}: buffer view refs: {} pairs at heap slot {} (the client's capacity)", caller, BUFFER_VIEW_REF_PAIRS,
-				impl->shaderVisibleResourceCapacity);
+			spdlog::info("{}: buffer view refs: pairs go in the client's heap (Device::SetBufferViewRefSlots)", caller);
 		}
 
-		// A buffer's pair, made the first time it is asked for. A buffer without a device address has none.
+		static Result VkSetViewRefSlots(VulkanDevice* impl, DescriptorHeapHandle heapHandle, const BufferViewRefSlotSource& source) noexcept {
+			if (!impl || !impl->viewRefs.ready)
+				return Result::Unsupported;
+			auto& r = impl->viewRefs;
+			const std::scoped_lock viewLock(impl->descriptorViewsMutex);
+			std::unique_lock write(r.lock);
+			if (heapHandle.valid()) {
+				const VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, heapHandle);
+				if (!heap || !heap->shaderVisible || heap->type != DescriptorHeapType::CbvSrvUav || !source.allocatePair || !source.releasePair) {
+					spdlog::error("Vulkan SetBufferViewRefSlots: not a shader-visible resource heap, or a source without both functions");
+					RHI_FAIL(Result::InvalidArgument);
+				}
+				if (!VkDescriptorSetsModel(impl) && heap->descriptorStride != r.stride) {
+					spdlog::error("Vulkan SetBufferViewRefSlots: the heap's descriptor stride {} is not the {} pairs are written with", heap->descriptorStride, r.stride);
+					RHI_FAIL(Result::InvalidArgument);
+				}
+			}
+			VkDropViewRefs(impl, heapHandle.valid() ? "the pair heap changed" : "the pair heap was cleared");
+			if (heapHandle.valid()) {
+				r.heap = heapHandle;
+				r.source = source;
+				const VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, heapHandle);
+				spdlog::info("Vulkan buffer view refs: pairs go in heap {}:{} ({} descriptors)", heapHandle.index, heapHandle.generation, heap ? heap->capacity : 0);
+			}
+			return Result::Ok;
+		}
+
+		// A buffer's pair, made the first time it is asked for. A buffer without a device address has none. The slots come from the
+		// client's allocator, called outside the device's locks.
 		static BufferViewRef VkViewRef(VulkanDevice* impl, GpuBufferAddress address) noexcept {
 			if (!impl || !impl->viewRefs.ready || !address.buffer.valid() || address.offset > UINT32_MAX)
 				return {};
 			auto& r = impl->viewRefs;
 			const uint64_t key = (uint64_t(address.buffer.generation) << 32) | address.buffer.index;
-			const uint32_t firstSlot = impl->shaderVisibleResourceCapacity;
-			const auto refAt = [&](uint32_t pair) { return BufferViewRef{ firstSlot + 2 * pair, static_cast<uint32_t>(address.offset) }; };
+			const auto refAt = [&](uint32_t slot) { return BufferViewRef{ slot, static_cast<uint32_t>(address.offset) }; };
+			DescriptorHeapHandle heap{};
+			BufferViewRefSlotSource source{};
 			{
 				std::shared_lock read(r.lock);
 				if (const auto found = r.pairByResource.find(key); found != r.pairByResource.end())
 					return refAt(found->second);
+				if (!r.heap.valid())
+					return {};
+				heap = r.heap;
+				source = r.source;
 			}
-			const std::scoped_lock viewLock(impl->descriptorViewsMutex);
-			VulkanResource* resource = VkResourceState(impl, address.buffer);
-			if (!resource || resource->type != ResourceType::Buffer || resource->deviceAddress == 0 || resource->bufferSize == 0)
-				return {};
-			std::unique_lock write(r.lock);
-			if (const auto found = r.pairByResource.find(key); found != r.pairByResource.end())
-				return refAt(found->second);
-			uint32_t pair = 0;
-			if (r.poison && r.freePairs.size() >= VulkanDevice::ViewRefRegion::kPoisonQuarantine) {
-				pair = r.freePairs.front();
-				r.freePairs.erase(r.freePairs.begin());
-			} else if (!r.poison && !r.freePairs.empty()) {
-				pair = r.freePairs.back();
-				r.freePairs.pop_back();
-			} else if (r.nextPair < BUFFER_VIEW_REF_PAIRS) {
-				pair = r.nextPair++;
-			} else if (!r.freePairs.empty()) {
-				pair = r.freePairs.front();
-				r.freePairs.erase(r.freePairs.begin());
-			} else {
+			const uint32_t slot = source.allocatePair(source.user);
+			if (slot == 0) {
+				std::unique_lock write(r.lock);
 				if (!r.loggedFull) {
 					r.loggedFull = true;
-					spdlog::error("Vulkan buffer view refs: all {} pairs are in use; further buffers have no view ref", BUFFER_VIEW_REF_PAIRS);
+					spdlog::error("Vulkan buffer view refs: the heap has no two adjacent free slots; further buffers have no view ref until slots are freed");
 				}
 				return {};
 			}
-			// Every buffer BasicRHI makes has storage usage, so the UAV is the same descriptor as the SRV. A storage buffer descriptor covers
-			// at most maxStorageBufferRange bytes: past it a load reads nothing.
-			const VkDeviceSize maxRange = impl->physicalDeviceProperties.limits.maxStorageBufferRange;
-			if (resource->bufferSize > maxRange) {
-				spdlog::warn("Vulkan buffer view refs: a {}-byte buffer's views cover its first {} bytes (maxStorageBufferRange)", resource->bufferSize, maxRange);
+			BufferViewRef ref{};
+			bool kept = false;
+			{
+				const std::scoped_lock viewLock(impl->descriptorViewsMutex);
+				std::unique_lock write(r.lock);
+				const VulkanResource* resource = VkResourceState(impl, address.buffer);
+				if (!VkSameHeap(r.heap, heap)) {
+					// The heap changed while the slots were allocated: they belong to the old source.
+				} else if (const auto found = r.pairByResource.find(key); found != r.pairByResource.end()) {
+					ref = refAt(found->second);  // another thread made it meanwhile
+				} else if (resource && resource->type == ResourceType::Buffer && resource->deviceAddress != 0 && resource->bufferSize != 0) {
+					// Every buffer BasicRHI makes has storage usage, so the UAV is the same descriptor as the SRV. A storage buffer
+					// descriptor covers at most maxStorageBufferRange bytes: past it a load reads nothing.
+					const VkDeviceSize maxRange = impl->physicalDeviceProperties.limits.maxStorageBufferRange;
+					if (resource->bufferSize > maxRange) {
+						spdlog::warn("Vulkan buffer view refs: a {}-byte buffer's views cover its first {} bytes (maxStorageBufferRange)", resource->bufferSize, maxRange);
+					}
+					const VkDeviceSize range = (std::min)(resource->bufferSize, maxRange);
+					VkWriteViewRefPair(impl, slot, resource->buffer, resource->deviceAddress, range);
+					r.pairByResource.emplace(key, slot);
+					r.pairs[slot] = { resource->deviceAddress, range, key, true };
+					kept = true;
+					ref = refAt(slot);
+				}
 			}
-			std::byte* srv = r.staging.data() + static_cast<size_t>(2 * pair * r.stride);
-			const VkDeviceSize range = (std::min)(resource->bufferSize, maxRange);
-			VkWriteViewRefDescriptor(impl, srv, resource->buffer, resource->deviceAddress, range);
-			std::memcpy(srv + r.stride, srv, static_cast<size_t>(r.stride));
-			VkPublishViewRefPair(impl, pair);
-			r.pairByResource.emplace(key, pair);
-			r.pairs[pair] = { resource->deviceAddress, range, key, true };
-			return refAt(pair);
+			if (!kept)
+				source.releasePair(source.user, slot);
+			return ref;
 		}
 
-		// A destroyed buffer's pair goes back, null again. The deferred destruction has waited for the frames that read it.
+		// A destroyed buffer's pair goes back to the client, null again. The deferred destruction has waited for the frames that read it.
 		static void VkReleaseViewRef(VulkanDevice* impl, ResourceHandle handle) noexcept {
 			if (!impl || !impl->viewRefs.ready || !handle.valid())
 				return;
 			auto& r = impl->viewRefs;
 			const uint64_t key = (uint64_t(handle.generation) << 32) | handle.index;
-			const std::scoped_lock viewLock(impl->descriptorViewsMutex);
-			std::unique_lock write(r.lock);
-			const auto found = r.pairByResource.find(key);
-			if (found == r.pairByResource.end())
-				return;
-			const uint32_t pair = found->second;
-			r.pairByResource.erase(found);
-			std::byte* srv = r.staging.data() + static_cast<size_t>(2 * pair * r.stride);
-			if (r.poison) {
-				const uint64_t poison = VulkanDevice::ViewRefRegion::kPoisonBase + pair * VulkanDevice::ViewRefRegion::kPoisonSpan;
-				const VkDeviceSize span = (std::min<VkDeviceSize>)(VulkanDevice::ViewRefRegion::kPoisonSpan, impl->physicalDeviceProperties.limits.maxStorageBufferRange);
-				VkWriteViewRefDescriptor(impl, srv, VK_NULL_HANDLE, poison, span);
-				const VulkanResource* resource = VkResourceState(impl, handle);
-				spdlog::info("Vulkan buffer view ref poison: pair {} (slot {}) released by buffer {}:{} '{}' ({} bytes at 0x{:x}); now covers 0x{:x}", pair,
-					impl->shaderVisibleResourceCapacity + 2 * pair, handle.index, handle.generation, resource ? resource->name.data() : "?", r.pairs[pair].range,
-					r.pairs[pair].address, poison);
-			} else {
-				VkWriteViewRefDescriptor(impl, srv, VK_NULL_HANDLE, 0, 0);
+			{
+				std::shared_lock read(r.lock);
+				if (!r.pairByResource.contains(key))
+					return;
 			}
-			std::memcpy(srv + r.stride, srv, static_cast<size_t>(r.stride));
-			VkPublishViewRefPair(impl, pair);
-			r.pairs[pair].live = false;  // the address stays: the fault report names the freed buffer
-			r.pairs[pair].releasedNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-			r.freePairs.push_back(pair);
+			uint32_t giveBack = 0;
+			BufferViewRefSlotSource source{};
+			{
+				const std::scoped_lock viewLock(impl->descriptorViewsMutex);
+				std::unique_lock write(r.lock);
+				const auto found = r.pairByResource.find(key);
+				if (found == r.pairByResource.end())
+					return;
+				const uint32_t slot = found->second;
+				r.pairByResource.erase(found);
+				auto& record = r.pairs[slot];
+				if (r.poison) {
+					const uint64_t poison = VulkanDevice::ViewRefPairs::kPoisonBase + slot * VulkanDevice::ViewRefPairs::kPoisonSpan;
+					const VkDeviceSize span = (std::min<VkDeviceSize>)(VulkanDevice::ViewRefPairs::kPoisonSpan, impl->physicalDeviceProperties.limits.maxStorageBufferRange);
+					VkWriteViewRefPair(impl, slot, VK_NULL_HANDLE, poison, span);
+					const VulkanResource* resource = VkResourceState(impl, handle);
+					spdlog::info("Vulkan buffer view ref poison: pair at slot {} released by buffer {}:{} '{}' ({} bytes at 0x{:x}); now covers 0x{:x}", slot,
+						handle.index, handle.generation, resource ? resource->name.data() : "?", record.range, record.address, poison);
+					r.quarantine.push_back(slot);
+					if (r.quarantine.size() > VulkanDevice::ViewRefPairs::kPoisonQuarantine) {
+						giveBack = r.quarantine.front();
+						r.quarantine.pop_front();
+					}
+				} else {
+					VkWriteViewRefPair(impl, slot, VK_NULL_HANDLE, 0, 0);
+					giveBack = slot;
+				}
+				record.live = false;  // the address stays: the fault report names the freed buffer
+				record.releasedNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+				r.loggedFull = false;
+				source = r.source;
+			}
+			if (giveBack != 0)
+				source.releasePair(source.user, giveBack);
 		}
 
-		// Gives `from`'s pair to `to`: both descriptors are written over `to`'s address range in staging and copied into every
-		// full-capacity heap, and the key moves. The caller guarantees no GPU work reads the pair meanwhile.
+		// Gives `from`'s pair to `to`: both descriptors are written over `to`'s address range, and the key moves. The caller
+		// guarantees no GPU work reads the pair meanwhile.
 		static Result VkRetargetViewRef(VulkanDevice* impl, ResourceHandle from, ResourceHandle to) noexcept {
 			if (!impl || !impl->viewRefs.ready)
 				return Result::Unsupported;
@@ -2909,23 +2953,20 @@ namespace rhi {
 				return Result::Ok;
 			const VulkanResource* resource = VkResourceState(impl, to);
 			if (!resource || resource->type != ResourceType::Buffer || resource->deviceAddress == 0 || resource->bufferSize == 0) {
-				spdlog::error("Vulkan buffer view refs: retarget to a buffer without a device address; pair {} stays with the old buffer", found->second);
+				spdlog::error("Vulkan buffer view refs: retarget to a buffer without a device address; the pair at slot {} stays with the old buffer", found->second);
 				return Result::InvalidArgument;
 			}
 			if (r.pairByResource.find(toKey) != r.pairByResource.end()) {
-				spdlog::error("Vulkan buffer view refs: retarget to a buffer that already has a pair; pair {} stays with the old buffer", found->second);
+				spdlog::error("Vulkan buffer view refs: retarget to a buffer that already has a pair; the pair at slot {} stays with the old buffer", found->second);
 				return Result::InvalidArgument;
 			}
-			const uint32_t pair = found->second;
+			const uint32_t slot = found->second;
 			r.pairByResource.erase(found);
 			const VkDeviceSize maxRange = impl->physicalDeviceProperties.limits.maxStorageBufferRange;
 			const VkDeviceSize range = (std::min)(static_cast<VkDeviceSize>(resource->bufferSize), maxRange);
-			std::byte* srv = r.staging.data() + static_cast<size_t>(2 * pair * r.stride);
-			VkWriteViewRefDescriptor(impl, srv, resource->buffer, resource->deviceAddress, range);
-			std::memcpy(srv + r.stride, srv, static_cast<size_t>(r.stride));
-			VkPublishViewRefPair(impl, pair);
-			r.pairByResource.emplace(toKey, pair);
-			r.pairs[pair] = { resource->deviceAddress, range, toKey, true };
+			VkWriteViewRefPair(impl, slot, resource->buffer, resource->deviceAddress, range);
+			r.pairByResource.emplace(toKey, slot);
+			r.pairs[slot] = { resource->deviceAddress, range, toKey, true };
 			return Result::Ok;
 		}
 
@@ -4129,9 +4170,9 @@ namespace rhi {
 							const auto& heap = slot.obj;
 							if (!slot.alive || !heap.shaderVisible || heap.deviceAddress == 0)
 								continue;
-							spdlog::error("Vulkan fault attribution: {} heap {}: {} descriptors + {} view ref slots, stride {}, base offset {}, "
+							spdlog::error("Vulkan fault attribution: {} heap {}: {} descriptors, stride {}, base offset {}, "
 								"bytes [0x{:x}, 0x{:x}): {}", heap.type == DescriptorHeapType::Sampler ? "sampler" : "resource", i, heap.capacity,
-								heap.viewRefSlots, heap.descriptorStride, heap.descriptorBaseOffset, static_cast<uint64_t>(heap.deviceAddress),
+								heap.descriptorStride, heap.descriptorBaseOffset, static_cast<uint64_t>(heap.deviceAddress),
 								static_cast<uint64_t>(heap.deviceAddress) + heap.descriptorBytes, where(heap.deviceAddress, heap.descriptorBytes));
 							// Past a resource heap's end: the slots a shader indexed, over the fault's 4 KiB page.
 							const uint64_t base = heap.deviceAddress + heap.descriptorBaseOffset;
@@ -4227,34 +4268,34 @@ namespace rhi {
 						}
 					}
 				}
-				if (impl->viewRefs.ready && impl->viewRefs.poison && a >= VulkanDevice::ViewRefRegion::kPoisonBase &&
-					a < VulkanDevice::ViewRefRegion::kPoisonBase + BUFFER_VIEW_REF_PAIRS * VulkanDevice::ViewRefRegion::kPoisonSpan) {
-					// A load through a released pair: the address names the pair and the ref's byte offset.
-					const auto& r = impl->viewRefs;
-					const uint64_t pair = (a - VulkanDevice::ViewRefRegion::kPoisonBase) / VulkanDevice::ViewRefRegion::kPoisonSpan;
-					const uint64_t offset = (a - VulkanDevice::ViewRefRegion::kPoisonBase) % VulkanDevice::ViewRefRegion::kPoisonSpan;
-					const auto& p = r.pairs[pair];
-					const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-					spdlog::error("Vulkan fault attribution: POISON: a load through released view ref pair {} (slot {}) at byte offset 0x{:x}; the pair is {} now, "
-						"last buffer {}:{} ({} bytes at 0x{:x}), released {:.1f} ms ago", pair, impl->shaderVisibleResourceCapacity + 2 * pair, offset,
-						p.live ? "live again (reused)" : "free", p.key & 0xFFFFFFFFu, p.key >> 32, p.range, p.address,
-						p.releasedNs ? double(now - p.releasedNs) / 1e6 : -1.0);
-				}
 				if (impl->viewRefs.ready) {
 					auto& r = impl->viewRefs;
 					std::shared_lock lock(r.lock, std::try_to_lock);
 					if (!lock.owns_lock()) {
-						spdlog::error("Vulkan fault attribution: the view ref region is locked; pairs not checked");
+						spdlog::error("Vulkan fault attribution: the view ref pairs are locked; pairs not checked");
 					} else {
+						using Pairs = VulkanDevice::ViewRefPairs;
+						if (r.poison && a >= Pairs::kPoisonBase && a < Pairs::kPoisonBase + uint64_t(impl->shaderVisibleResourceCapacity) * Pairs::kPoisonSpan) {
+							// A load through a released pair: the address names the pair's first slot and the ref's byte offset.
+							const uint32_t slot = static_cast<uint32_t>((a - Pairs::kPoisonBase) / Pairs::kPoisonSpan);
+							const uint64_t offset = (a - Pairs::kPoisonBase) % Pairs::kPoisonSpan;
+							const auto found = r.pairs.find(slot);
+							const Pairs::PairRecord p = found != r.pairs.end() ? found->second : Pairs::PairRecord{};
+							const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+							spdlog::error("Vulkan fault attribution: POISON: a load through the released view ref pair at slot {} at byte offset 0x{:x}; the pair is {} now, "
+								"last buffer {}:{} ({} bytes at 0x{:x}), released {:.1f} ms ago", slot, offset,
+								found == r.pairs.end() ? "unknown" : p.live ? "live again (reused)" : "free", p.key & 0xFFFFFFFFu, p.key >> 32, p.range, p.address,
+								p.releasedNs ? double(now - p.releasedNs) / 1e6 : -1.0);
+						}
 						uint32_t logged = 0;
-						for (uint32_t pair = 0; pair < r.pairs.size() && logged < 16; ++pair) {
-							const auto& p = r.pairs[pair];
+						for (const auto& [slot, p] : r.pairs) {
+							if (logged >= 16)
+								break;
 							if (p.address == 0 || !nextTo(p.address, p.range))
 								continue;
 							++logged;
-							spdlog::error("Vulkan fault attribution: view ref pair {} (slot {}, {}, buffer {}:{}) covers {} bytes at 0x{:x}: {}", pair,
-								impl->shaderVisibleResourceCapacity + 2 * pair, p.live ? "live" : "FREED", p.key & 0xFFFFFFFFu, p.key >> 32, p.range,
-								p.address, where(p.address, p.range));
+							spdlog::error("Vulkan fault attribution: the view ref pair at slot {} ({}, buffer {}:{}) covers {} bytes at 0x{:x}: {}", slot,
+								p.live ? "live" : "FREED", p.key & 0xFFFFFFFFu, p.key >> 32, p.range, p.address, where(p.address, p.range));
 						}
 						if (!logged)
 							spdlog::error("Vulkan fault attribution: no view ref pair (live or freed) covers or neighbours the address");
@@ -16057,7 +16098,7 @@ namespace rhi {
 			const bool samplerHeap = heap.type == DescriptorHeapType::Sampler;
 			heap.descriptorStride = samplerHeap ? model.samplerStride : model.resourceStride;
 			heap.descriptorBaseOffset = samplerHeap ? model.samplerBindingOffset : model.resourceBindingOffset;
-			uint64_t elements = static_cast<uint64_t>(heap.capacity) + heap.viewRefSlots;
+			uint64_t elements = heap.capacity;
 			// d_createDescriptorHeap has checked the capacity against the device's (the universal sets' sizes).
 			if (heap.shaderVisible && samplerHeap) {
 				elements = static_cast<uint64_t>(model.samplerCapacity) + model.staticSamplerCapacity;
@@ -16170,10 +16211,6 @@ namespace rhi {
 				}
 			}
 			heap.imageViewSlots.resize(desc.capacity);
-			// A shader-visible resource heap of the device's full capacity also holds the buffer view refs' region past it.
-			if (desc.shaderVisible && desc.type == DescriptorHeapType::CbvSrvUav && impl->viewRefs.ready && desc.capacity == impl->shaderVisibleResourceCapacity) {
-				heap.viewRefSlots = BUFFER_VIEW_REF_SLOTS;
-			}
 
 			if (VkUniversalLayoutModel(impl) && (desc.type == DescriptorHeapType::CbvSrvUav || desc.type == DescriptorHeapType::Sampler)) {
 				if (const Result result = VkCreateBufferModelHeapBacking(impl, heap); result != Result::Ok) {
@@ -16183,7 +16220,7 @@ namespace rhi {
 			}
 			else if (impl->descriptorHeapEnabled && (desc.type == DescriptorHeapType::CbvSrvUav || desc.type == DescriptorHeapType::Sampler)) {
 				heap.descriptorStride = VkDescriptorHeapStride(impl, desc.type);
-				heap.descriptorBytes = (static_cast<uint64_t>(desc.capacity) + heap.viewRefSlots) * heap.descriptorStride;
+				heap.descriptorBytes = static_cast<uint64_t>(desc.capacity) * heap.descriptorStride;
 				if (desc.type == DescriptorHeapType::Sampler) {
 					heap.reservedRangeSize = (std::max)(
 						static_cast<uint64_t>(impl->descriptorHeapProperties.minSamplerHeapReservedRange),
@@ -16270,16 +16307,9 @@ namespace rhi {
 			}
 			if (desc.shaderVisible && desc.type == DescriptorHeapType::CbvSrvUav) {
 				const VulkanDescriptorHeap* stored = VkDescriptorHeapState(impl, handle);
-				spdlog::info("Vulkan CreateDescriptorHeap: shader-visible resource heap '{}': {} descriptors + {} view ref slots, bytes [0x{:x}, 0x{:x})",
-					desc.debugName ? desc.debugName : "", desc.capacity, heap.viewRefSlots, stored ? static_cast<uint64_t>(stored->deviceAddress) : 0,
+				spdlog::info("Vulkan CreateDescriptorHeap: shader-visible resource heap '{}': {} descriptors, bytes [0x{:x}, 0x{:x})",
+					desc.debugName ? desc.debugName : "", desc.capacity, stored ? static_cast<uint64_t>(stored->deviceAddress) : 0,
 					stored ? static_cast<uint64_t>(stored->deviceAddress) + stored->descriptorBytes : 0);
-			}
-			if (heap.viewRefSlots != 0) {
-				auto& r = impl->viewRefs;
-				std::unique_lock write(r.lock);
-				r.heaps.push_back(handle);
-				if (VulkanDescriptorHeap* stored = VkDescriptorHeapState(impl, handle))
-					VkCopyViewRefSlots(impl, *stored, 0, BUFFER_VIEW_REF_SLOTS);
 			}
 			DescriptorHeap descriptorHeap{ handle };
 			descriptorHeap.impl = impl;
@@ -16302,10 +16332,10 @@ namespace rhi {
 			for (VulkanImageViewSlot& slot : heap->imageViewSlots) {
 				VkResetDescriptorSlot(impl, slot);
 			}
-			if (heap->viewRefSlots != 0) {
-				auto& r = impl->viewRefs;
-				std::unique_lock write(r.lock);
-				std::erase_if(r.heaps, [&](DescriptorHeapHandle h) { return h.index == handle.index && h.generation == handle.generation; });
+			if (impl->viewRefs.ready) {
+				std::unique_lock write(impl->viewRefs.lock);
+				if (VkSameHeap(impl->viewRefs.heap, handle))
+					VkDropViewRefs(impl, "the pair heap was destroyed");
 			}
 			VkDestroyDescriptorHeapBacking(impl, *heap);
 
@@ -17871,6 +17901,10 @@ namespace rhi {
 			return VkHasViewRef(device ? static_cast<VulkanDevice*>(device->impl) : nullptr, handle);
 		}
 
+		static Result d_setBufferViewRefSlots(Device* device, DescriptorHeapHandle heap, const BufferViewRefSlotSource& source) noexcept {
+			return VkSetViewRefSlots(device ? static_cast<VulkanDevice*>(device->impl) : nullptr, heap, source);
+		}
+
 		static Result d_getRayTracingAccelerationStructureOperationPrebuildInfo(Device* device, const RayTracingRtasOperationInputs& inputs, RayTracingRtasPrebuildInfo* out) noexcept {
 			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
 			if (!impl || !out) {
@@ -18578,7 +18612,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		19u,
+		20u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -18589,7 +18623,8 @@ namespace rhi {
 		&d_createSwapchainFromDesc,
 		&d_retargetBufferViewRef,
 		&d_hasBufferViewRef,
-		&d_missingRequiredFeatures
+		&d_missingRequiredFeatures,
+		&d_setBufferViewRefSlots
 	};
 
 	const QueueVTable g_vkqvt = {
@@ -21822,9 +21857,7 @@ namespace rhi {
 				return true;
 			const std::scoped_lock viewLock(impl->descriptorViewsMutex);
 			std::shared_lock read(r.lock);
-			out.firstSlot = impl->shaderVisibleResourceCapacity;
-			out.slotCount = BUFFER_VIEW_REF_SLOTS;
-			out.inRegion = viewSlot >= out.firstSlot && viewSlot - out.firstSlot < BUFFER_VIEW_REF_SLOTS && (viewSlot - out.firstSlot) % 2 == 0;
+			out.heapSet = r.heap.valid();
 			if (resource.valid()) {
 				out.resourceGiven = true;
 				if (const VulkanResource* state = VkResourceState(impl, resource); state && state->type == ResourceType::Buffer) {
@@ -21833,32 +21866,40 @@ namespace rhi {
 					out.resourceSize = state->bufferSize;
 				}
 			}
-			if (!out.inRegion)
+			const auto found = r.pairs.find(viewSlot);
+			out.isPair = found != r.pairs.end();
+			if (!out.isPair)
 				return true;
-			out.pair = (viewSlot - out.firstSlot) / 2;
-			const auto& record = r.pairs[out.pair];
+			const auto& record = found->second;
 			out.pairLive = record.live;
 			out.pairKey = record.key;
 			out.descriptorAddress = record.address;
 			out.descriptorRange = record.range;
 			out.pairIsResource = out.resourceGiven && record.live && record.key == ((uint64_t(resource.generation) << 32) | resource.index);
-			// What shaders read: each heap's bytes for the pair against what was written.
-			const size_t pairBytes = static_cast<size_t>(2 * r.stride);
-			const std::byte* staged = r.staging.data() + static_cast<size_t>(out.pair) * pairBytes;
-			for (const DescriptorHeapHandle handle : r.heaps) {
-				const VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, handle);
-				if (!heap || !heap->mappedData)
-					continue;
-				++out.heaps;
-				const uint64_t offset = heap->descriptorBaseOffset + (static_cast<uint64_t>(heap->capacity) + 2ull * out.pair) * r.stride;
-				const bool sized = heap->capacity == out.firstSlot && heap->viewRefSlots == BUFFER_VIEW_REF_SLOTS && heap->descriptorStride == r.stride &&
-					offset + pairBytes <= heap->descriptorBytes;
-				if (!sized || std::memcmp(static_cast<const std::byte*>(heap->mappedData) + offset, staged, pairBytes) != 0)
-					++out.heapsMismatched;
-				const std::byte* slotZero = static_cast<const std::byte*>(heap->mappedData) + heap->descriptorBaseOffset;
-				if (std::any_of(slotZero, slotZero + r.stride, [](std::byte b) { return b != std::byte{ 0 }; }))
-					++out.slotZeroNonzero;
+			// What shaders read: the heap's bytes for the pair against what was written. A released pair holds the null descriptor, or
+			// the poison range.
+			const VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, r.heap);
+			if (!heap || !heap->mappedData || VkDescriptorSetsModel(impl))
+				return true;
+			out.heapChecked = true;
+			VkDeviceAddress address = 0;
+			VkDeviceSize range = 0;
+			if (record.live) {
+				address = record.address;
+				range = record.range;
+			} else if (r.poison) {
+				address = VulkanDevice::ViewRefPairs::kPoisonBase + viewSlot * VulkanDevice::ViewRefPairs::kPoisonSpan;
+				range = (std::min<VkDeviceSize>)(VulkanDevice::ViewRefPairs::kPoisonSpan, impl->physicalDeviceProperties.limits.maxStorageBufferRange);
 			}
+			VkWriteViewRefDescriptor(impl, r.scratch.data(), VK_NULL_HANDLE, address, range);
+			for (uint32_t i = 0; i < 2; ++i) {
+				const uint64_t offset = heap->descriptorBaseOffset + (static_cast<uint64_t>(viewSlot) + i) * r.stride;
+				if (heap->descriptorStride != r.stride || offset + r.stride > heap->descriptorBytes ||
+					std::memcmp(static_cast<const std::byte*>(heap->mappedData) + offset, r.scratch.data(), static_cast<size_t>(r.stride)) != 0)
+					out.heapMismatched = true;
+			}
+			const std::byte* slotZero = static_cast<const std::byte*>(heap->mappedData) + heap->descriptorBaseOffset;
+			out.slotZeroNonzero = std::any_of(slotZero, slotZero + r.stride, [](std::byte b) { return b != std::byte{ 0 }; });
 			return true;
 		}
 

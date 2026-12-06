@@ -3766,9 +3766,7 @@ namespace rhi {
 					if (h->structVersion >= 2) {
 						// D3D12's shader-visible heap limits: 1,000,000 CBV/SRV/UAV descriptors on every resource binding tier (tier 3 allows more, the
 						// preferred capacity is this) and D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE samplers.
-						// The buffer view refs' region sits past this capacity in the same heap (rhi_shader_abi.h), so the device reports its
-						// slots fewer: a heap of the full capacity plus the region stays within the limit (NVIDIA refuses one above it).
-						out->maxShaderVisibleResourceDescriptors = 1000000u - BUFFER_VIEW_REF_SLOTS;
+						out->maxShaderVisibleResourceDescriptors = 1000000u;
 						out->maxShaderVisibleSamplerDescriptors = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
 					}
 				} break;
@@ -4305,7 +4303,7 @@ namespace rhi {
 			Dx12NoteSlot(impl, a_dst, rhi::dx12::DescriptorSlotKind::Uav, a_resource, a_desc, sizeof(*a_desc));
 		}
 
-		// ---- Buffer view refs (rhi_shader_abi.h, BUFFER_VIEW_REF_*) ----
+		// ---- Buffer view refs (rhi_shader_abi.h) ----
 
 		static void Dx12RawBufferViews(Dx12Device* impl, ID3D12Resource* resource, uint64_t bytes, bool unordered,
 			D3D12_CPU_DESCRIPTOR_HANDLE srv, D3D12_CPU_DESCRIPTOR_HANDLE uav, uint64_t start = 0) noexcept {
@@ -4323,46 +4321,67 @@ namespace rhi {
 			u.Buffer.FirstElement = s.Buffer.FirstElement;
 			u.Buffer.NumElements = s.Buffer.NumElements;
 			u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-			// Without UAV access the slot holds a null view, so every slot of the region is a valid descriptor to copy.
+			// Without UAV access the slot holds a null view: a store through it is dropped.
 			Dx12CreateUav(impl, unordered ? resource : nullptr, nullptr, &u, uav);
 		}
 
-		static D3D12_CPU_DESCRIPTOR_HANDLE Dx12ViewRefStaging(const Dx12ViewRefRegion& r, uint32_t a_slot) noexcept {
-			D3D12_CPU_DESCRIPTOR_HANDLE handle = r.stagingStart;
-			handle.ptr += SIZE_T(a_slot) * r.increment;
-			return handle;
-		}
-
-		/** @brief The staging heap, at device creation, with a null pair in every slot. Without it no buffer has a ref. */
+		/** @brief Device creation: pairs can be written once the client sets its heap (Device::SetBufferViewRefSlots). */
 		static void Dx12InitViewRefs(Dx12Device* impl) noexcept {
 			auto& r = impl->viewRefs;
-			D3D12_DESCRIPTOR_HEAP_DESC staging{};
-			staging.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-			staging.NumDescriptors = BUFFER_VIEW_REF_SLOTS;
-			if (FAILED(impl->pNativeDevice->CreateDescriptorHeap(&staging, IID_PPV_ARGS(&r.staging)))) {
-				spdlog::warn("DX12 buffer view refs: the staging heap could not be made; no buffer has a view ref");
-				return;
-			}
-			r.stagingStart = r.staging->GetCPUDescriptorHandleForHeapStart();
 			r.increment = impl->pNativeDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-			r.firstSlot = 1000000u - BUFFER_VIEW_REF_SLOTS;  // ShaderFeatureInfo::maxShaderVisibleResourceDescriptors
-			for (uint32_t pair = 0; pair < BUFFER_VIEW_REF_PAIRS; ++pair)
-				Dx12RawBufferViews(impl, nullptr, 4, false, Dx12ViewRefStaging(r, 2 * pair), Dx12ViewRefStaging(r, 2 * pair + 1));
 			r.ready = true;
-			spdlog::info("DX12 buffer view refs: {} pairs at heap slot {}", BUFFER_VIEW_REF_PAIRS, r.firstSlot);
+			spdlog::info("DX12 buffer view refs: pairs go in the client's heap (Device::SetBufferViewRefSlots)");
 		}
 
-		/** @brief Copies a pair from the staging heap into every full-size heap. Under the write lock. */
-		static void Dx12PublishViewRefPair(Dx12Device* impl, uint32_t a_pair) noexcept {
+		/**
+		 * @brief Writes the pair at `slot` in the client's heap: raw views of `resource`, or null views for a null resource.
+		 * Under the write lock.
+		 */
+		static void Dx12WriteViewRefPair(Dx12Device* impl, uint32_t slot, ID3D12Resource* resource, uint64_t bytes, bool unordered, uint64_t start = 0) noexcept {
 			auto& r = impl->viewRefs;
-			const D3D12_CPU_DESCRIPTOR_HANDLE from = Dx12ViewRefStaging(r, 2 * a_pair);
-			for (const auto& [heap, start] : r.heaps) {
-				D3D12_CPU_DESCRIPTOR_HANDLE to = start;
-				to.ptr += SIZE_T(r.firstSlot + 2 * a_pair) * r.increment;
-				impl->pNativeDevice->CopyDescriptorsSimple(2, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-				Dx12KeptNoteSlot(to.ptr, nullptr, "buffer view ref");
-				Dx12KeptNoteSlot(to.ptr + r.increment, nullptr, "buffer view ref");
+			D3D12_CPU_DESCRIPTOR_HANDLE srv = r.heapStart;
+			srv.ptr += SIZE_T(slot) * r.increment;
+			D3D12_CPU_DESCRIPTOR_HANDLE uav = srv;
+			uav.ptr += r.increment;
+			Dx12RawBufferViews(impl, resource, bytes, unordered, srv, uav, start);
+		}
+
+		/** @brief Forgets every pair and the heap, without giving slots back. Under the write lock. */
+		static void Dx12DropViewRefs(Dx12Device* impl, const char* why) noexcept {
+			auto& r = impl->viewRefs;
+			if (!r.pairByResource.empty())
+				spdlog::warn("DX12 buffer view refs: {} pairs dropped ({}); refs already handed out no longer name their buffers", r.pairByResource.size(), why);
+			r.pairByResource.clear();
+			r.heap = {};
+			r.heapStart = {};
+			r.heapCapacity = 0;
+			r.source = {};
+			r.loggedFull = false;
+		}
+
+		static bool Dx12SameHeap(DescriptorHeapHandle a, DescriptorHeapHandle b) noexcept {
+			return a.index == b.index && a.generation == b.generation;
+		}
+
+		static Result Dx12SetViewRefSlots(Dx12Device* impl, DescriptorHeapHandle heap, const BufferViewRefSlotSource& source) noexcept {
+			if (!impl || !impl->viewRefs.ready)
+				return Result::Unsupported;
+			auto& r = impl->viewRefs;
+			const Dx12DescriptorHeap* H = heap.valid() ? impl->descHeaps.get(heap) : nullptr;
+			if (heap.valid() && (!H || H->type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !H->shaderVisible || !source.allocatePair || !source.releasePair)) {
+				spdlog::error("DX12 SetBufferViewRefSlots: not a shader-visible resource heap, or a source without both functions");
+				RHI_FAIL(Result::InvalidArgument);
 			}
+			std::unique_lock write(r.lock);
+			Dx12DropViewRefs(impl, heap.valid() ? "the pair heap changed" : "the pair heap was cleared");
+			if (H) {
+				r.heap = heap;
+				r.heapStart = H->cpuStart;
+				r.heapCapacity = H->heap->GetDesc().NumDescriptors;
+				r.source = source;
+				spdlog::info("DX12 buffer view refs: pairs go in heap {}:{} ({} descriptors)", heap.index, heap.generation, r.heapCapacity);
+			}
+			return Result::Ok;
 		}
 
 		static uint64_t Dx12ViewRefKey(ResourceHandle handle) noexcept {
@@ -4394,48 +4413,62 @@ namespace rhi {
 			return out.width != 0;
 		}
 
-		/** @brief A buffer's pair, made the first time it is asked for. Readback buffers have no shader views and get none. */
+		/**
+		 * @brief A buffer's pair, made the first time it is asked for. Readback buffers have no shader views and get none. The slots
+		 * come from the client's allocator, called outside the lock.
+		 */
 		static BufferViewRef Dx12ViewRef(Dx12Device* impl, GpuBufferAddress address) noexcept {
 			if (!impl || !impl->viewRefs.ready || !address.buffer.valid() || address.offset > UINT32_MAX)
 				return {};
 			auto& r = impl->viewRefs;
 			const uint64_t key = Dx12ViewRefKey(address.buffer);
-			const auto refAt = [&](uint32_t pair) { return BufferViewRef{ r.firstSlot + 2 * pair, static_cast<uint32_t>(address.offset) }; };
+			const auto refAt = [&](uint32_t slot) { return BufferViewRef{ slot, static_cast<uint32_t>(address.offset) }; };
+			DescriptorHeapHandle heap{};
+			BufferViewRefSlotSource source{};
 			{
 				std::shared_lock read(r.lock);
 				if (const auto found = r.pairByResource.find(key); found != r.pairByResource.end())
 					return refAt(found->second);
+				if (!r.heap.valid())
+					return {};
+				heap = r.heap;
+				source = r.source;
 			}
-			Dx12ViewRefSource source{};
-			if (!Dx12ViewRefSourceOf(impl, address.buffer, source))
+			Dx12ViewRefSource view{};
+			if (!Dx12ViewRefSourceOf(impl, address.buffer, view))
 				return {};
-
-			std::unique_lock write(r.lock);
-			if (const auto found = r.pairByResource.find(key); found != r.pairByResource.end())
-				return refAt(found->second);
-			uint32_t pair = 0;
-			if (!r.freePairs.empty()) {
-				pair = r.freePairs.back();
-				r.freePairs.pop_back();
-			} else if (r.nextPair < BUFFER_VIEW_REF_PAIRS) {
-				pair = r.nextPair++;
-			} else {
+			const uint32_t slot = source.allocatePair(source.user);
+			if (slot == 0) {
+				std::unique_lock write(r.lock);
 				if (!r.loggedFull) {
 					r.loggedFull = true;
-					spdlog::error("DX12 buffer view refs: all {} pairs are in use; further buffers have no view ref", BUFFER_VIEW_REF_PAIRS);
+					spdlog::error("DX12 buffer view refs: the heap has no two adjacent free slots; further buffers have no view ref until slots are freed");
 				}
 				return {};
 			}
-			Dx12RawBufferViews(impl, source.resource, source.width, source.unordered, Dx12ViewRefStaging(r, 2 * pair),
-				Dx12ViewRefStaging(r, 2 * pair + 1), source.start);
-			Dx12PublishViewRefPair(impl, pair);
-			r.pairByResource.emplace(key, pair);
-			return refAt(pair);
+			BufferViewRef ref{};
+			bool kept = false;
+			{
+				std::unique_lock write(r.lock);
+				if (!Dx12SameHeap(r.heap, heap) || slot + 1 >= r.heapCapacity) {
+					// The heap changed while the slots were allocated (they belong to the old source), or the allocator overran it.
+				} else if (const auto found = r.pairByResource.find(key); found != r.pairByResource.end()) {
+					ref = refAt(found->second);  // another thread made it meanwhile
+				} else {
+					Dx12WriteViewRefPair(impl, slot, view.resource, view.width, view.unordered, view.start);
+					r.pairByResource.emplace(key, slot);
+					kept = true;
+					ref = refAt(slot);
+				}
+			}
+			if (!kept)
+				source.releasePair(source.user, slot);
+			return ref;
 		}
 
 		/**
-		 * @brief Gives `from`'s pair to `to`. The views are written for `to` in staging and copied into every full-size heap, and the
-		 * key moves. The caller guarantees no GPU work reads the pair meanwhile.
+		 * @brief Gives `from`'s pair to `to`. The views are written for `to` in place, and the key moves. The caller guarantees no
+		 * GPU work reads the pair meanwhile.
 		 */
 		static Result Dx12RetargetViewRef(Dx12Device* impl, ResourceHandle from, ResourceHandle to) noexcept {
 			if (!impl || !impl->viewRefs.ready)
@@ -4454,19 +4487,17 @@ namespace rhi {
 			if (found == r.pairByResource.end())
 				return Result::Ok;
 			if (!sourced) {
-				spdlog::error("DX12 buffer view refs: retarget to a buffer that cannot have views; pair {} stays with the old buffer", found->second);
+				spdlog::error("DX12 buffer view refs: retarget to a buffer that cannot have views; the pair at slot {} stays with the old buffer", found->second);
 				return Result::InvalidArgument;
 			}
 			if (r.pairByResource.contains(toKey)) {
-				spdlog::error("DX12 buffer view refs: retarget to a buffer that already has a pair; pair {} stays with the old buffer", found->second);
+				spdlog::error("DX12 buffer view refs: retarget to a buffer that already has a pair; the pair at slot {} stays with the old buffer", found->second);
 				return Result::InvalidArgument;
 			}
-			const uint32_t pair = found->second;
+			const uint32_t slot = found->second;
 			r.pairByResource.erase(found);
-			Dx12RawBufferViews(impl, source.resource, source.width, source.unordered, Dx12ViewRefStaging(r, 2 * pair),
-				Dx12ViewRefStaging(r, 2 * pair + 1), source.start);
-			Dx12PublishViewRefPair(impl, pair);
-			r.pairByResource.emplace(toKey, pair);
+			Dx12WriteViewRefPair(impl, slot, source.resource, source.width, source.unordered, source.start);
+			r.pairByResource.emplace(toKey, slot);
 			return Result::Ok;
 		}
 
@@ -4478,21 +4509,34 @@ namespace rhi {
 			return r.pairByResource.contains(Dx12ViewRefKey(handle));
 		}
 
-		/** @brief A destroyed buffer's pair goes back, null again. The deferred destruction has waited for the frames that read it. */
+		/**
+		 * @brief A destroyed buffer's pair goes back to the client, null again. The deferred destruction has waited for the frames that
+		 * read it.
+		 */
 		static void Dx12ReleaseViewRef(Dx12Device* impl, ResourceHandle handle) noexcept {
-			if (!impl || !impl->viewRefs.ready)
+			if (!impl || !impl->viewRefs.ready || !handle.valid())
 				return;
 			auto& r = impl->viewRefs;
-			const uint64_t key = (uint64_t(handle.generation) << 32) | handle.index;
-			std::unique_lock write(r.lock);
-			const auto found = r.pairByResource.find(key);
-			if (found == r.pairByResource.end())
-				return;
-			const uint32_t pair = found->second;
-			r.pairByResource.erase(found);
-			Dx12RawBufferViews(impl, nullptr, 4, false, Dx12ViewRefStaging(r, 2 * pair), Dx12ViewRefStaging(r, 2 * pair + 1));
-			Dx12PublishViewRefPair(impl, pair);
-			r.freePairs.push_back(pair);
+			const uint64_t key = Dx12ViewRefKey(handle);
+			{
+				std::shared_lock read(r.lock);
+				if (!r.pairByResource.contains(key))
+					return;
+			}
+			uint32_t slot = 0;
+			BufferViewRefSlotSource source{};
+			{
+				std::unique_lock write(r.lock);
+				const auto found = r.pairByResource.find(key);
+				if (found == r.pairByResource.end())
+					return;
+				slot = found->second;
+				r.pairByResource.erase(found);
+				Dx12WriteViewRefPair(impl, slot, nullptr, 4, false);
+				r.loggedFull = false;
+				source = r.source;
+			}
+			source.releasePair(source.user, slot);
 		}
 
 		static Result d_createDescriptorHeap(Device* d, const DescriptorHeapDesc& hd, DescriptorHeapPtr& out) noexcept {
@@ -4502,32 +4546,11 @@ namespace rhi {
 			desc.Type = ToDX(hd.type);
 			desc.NumDescriptors = hd.capacity;
 			desc.Flags = hd.shaderVisible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-			// A shader-visible resource heap of the device's full capacity also holds the buffer view refs' reserved region, past
-			// the capacity the client indexes (rhi_shader_abi.h).
-			const bool addressRegion = hd.shaderVisible && hd.type == DescriptorHeapType::CbvSrvUav && impl->viewRefs.ready &&
-				hd.capacity == impl->viewRefs.firstSlot;
-			if (addressRegion)
-				desc.NumDescriptors += BUFFER_VIEW_REF_SLOTS;
 
 			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-			HRESULT created = impl->pNativeDevice->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
-			bool withRegion = addressRegion && SUCCEEDED(created);
-			if (FAILED(created) && addressRegion) {
-				spdlog::warn("DX12 buffer view refs: a heap of {} descriptors was refused (hr=0x{:08X}); this heap has no view refs",
-					desc.NumDescriptors, static_cast<uint32_t>(created));
-				desc.NumDescriptors = hd.capacity;
-				created = impl->pNativeDevice->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
-			}
+			const HRESULT created = impl->pNativeDevice->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
 			if (FAILED(created)) {
 				RHI_FAIL(ToRHI(created));
-			}
-			if (withRegion) {
-				auto& r = impl->viewRefs;
-				std::unique_lock write(r.lock);
-				r.heaps.emplace_back(heap.Get(), heap->GetCPUDescriptorHandleForHeapStart());
-				D3D12_CPU_DESCRIPTOR_HANDLE to = heap->GetCPUDescriptorHandleForHeapStart();
-				to.ptr += SIZE_T(r.firstSlot) * r.increment;
-				impl->pNativeDevice->CopyDescriptorsSimple(BUFFER_VIEW_REF_SLOTS, to, r.stagingStart, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 			}
 
 			const auto descriptorSize = impl->pNativeDevice->GetDescriptorHandleIncrementSize(desc.Type);
@@ -4545,10 +4568,10 @@ namespace rhi {
 		}
 		static void d_destroyDescriptorHeap(DeviceDeletionContext* d, DescriptorHeapHandle h) noexcept {
 			auto* impl = dx12_detail::Dev(d);
-			if (auto* H = impl->descHeaps.get(h)) {
-				auto& r = impl->viewRefs;
-				std::unique_lock write(r.lock);
-				std::erase_if(r.heaps, [&](const auto& entry) { return entry.first == H->heap.Get(); });
+			if (impl->viewRefs.ready) {
+				std::unique_lock write(impl->viewRefs.lock);
+				if (Dx12SameHeap(impl->viewRefs.heap, h))
+					Dx12DropViewRefs(impl, "the pair heap was destroyed");
 			}
 			impl->descHeaps.free(h);
 		}
@@ -6420,6 +6443,10 @@ namespace rhi {
 
 		static bool d_hasBufferViewRef(Device* d, ResourceHandle handle) noexcept {
 			return Dx12HasViewRef(static_cast<Dx12Device*>(d ? d->impl : nullptr), handle);
+		}
+
+		static Result d_setBufferViewRefSlots(Device* d, DescriptorHeapHandle heap, const BufferViewRefSlotSource& source) noexcept {
+			return Dx12SetViewRefSlots(static_cast<Dx12Device*>(d ? d->impl : nullptr), heap, source);
 		}
 
 		static Result d_getRayTracingAccelerationStructureOperationPrebuildInfo(Device* d, const RayTracingRtasOperationInputs& inputs, RayTracingRtasPrebuildInfo* out) noexcept {
@@ -13908,7 +13935,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		19u,
+		20u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -13919,7 +13946,8 @@ namespace rhi {
 		&d_createSwapchainFromDesc,
 		&d_retargetBufferViewRef,
 		&d_hasBufferViewRef,
-		&d_missingRequiredFeatures
+		&d_missingRequiredFeatures,
+		&d_setBufferViewRefSlots
 	};
 
 	const QueueVTable g_qvt = {
@@ -14607,10 +14635,6 @@ namespace rhi {
 				return false;
 			D3D12_CPU_DESCRIPTOR_HANDLE handle = H->cpuStart;
 			handle.ptr += SIZE_T(slot) * H->inc;
-			// The buffer view refs' region is written in staging and copied into each full-size heap.
-			const auto& refs = impl->viewRefs;
-			if (H->type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && refs.ready && slot >= refs.firstSlot && slot < refs.firstSlot + BUFFER_VIEW_REF_SLOTS)
-				handle = Dx12ViewRefStaging(refs, slot - refs.firstSlot);
 			std::lock_guard lock(impl->capture.mutex);
 			const auto found = impl->capture.slots.find(handle.ptr);
 			if (found == impl->capture.slots.end())

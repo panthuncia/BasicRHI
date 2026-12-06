@@ -892,13 +892,25 @@ namespace rhi {
 		uint64_t offset{ 0 };
 	};
 
-	// A shader's way to a buffer (rhi_shader_abi.h, BUFFER_VIEW_REF_*): the heap slot of the buffer's raw SRV (its raw UAV is the
+	// A shader's way to a buffer (rhi_shader_abi.h): the heap slot of the buffer's raw SRV (its raw UAV is the
 	// slot after it) and a byte offset into the buffer. View slot 0 names no buffer.
 	struct BufferViewRef {
 		uint32_t viewSlot{ 0 };
 		uint32_t byteOffset{ 0 };
 		explicit operator bool() const noexcept { return viewSlot != 0; }
 		bool operator==(const BufferViewRef&) const noexcept = default;
+	};
+
+	// Where buffer view ref pairs go (Device::SetBufferViewRefSlots): two adjacent slots of the client's shader-visible resource heap
+	// per buffer, from the client's own slot allocator. The device writes the pair's descriptors into those slots and never touches
+	// any other slot.
+	struct BufferViewRefSlotSource {
+		void* user = nullptr;
+		// Two adjacent free slots: the first, or 0 when the heap has none left. Slot 0 is never a pair. Any thread, under no device lock.
+		uint32_t(*allocatePair)(void* user) noexcept = nullptr;
+		// Gives back a pair allocatePair handed out. The GPU work that may read it is done, so the slots may be reused at once.
+		// Any thread, under no device lock.
+		void(*releasePair)(void* user, uint32_t firstSlot) noexcept = nullptr;
 	};
 
 	struct SrvDesc {
@@ -3648,6 +3660,8 @@ namespace rhi {
 		bool(*hasBufferViewRef)(Device*, ResourceHandle) noexcept = nullptr;
 		// abi_version 19: the features the device lacks that nothing can stand in for.
 		Result(*missingRequiredFeatures)(const Device*, const DeviceRequirements&, std::vector<std::string>&) noexcept = nullptr;
+		// abi_version 20: buffer view ref pairs in slots of the client's heap.
+		Result(*setBufferViewRefSlots)(Device*, DescriptorHeapHandle, const BufferViewRefSlotSource&) noexcept = nullptr;
 	};
 
 
@@ -3805,8 +3819,8 @@ namespace rhi {
 		void DestroyAccelerationStructure(AccelerationStructureHandle h) noexcept { deletionContext.DestroyAccelerationStructure(h); }
 		uint64_t GetAccelerationStructureDeviceAddress(AccelerationStructureHandle h) noexcept { return vt->getAccelerationStructureDeviceAddress(this, h); }
 		uint64_t GetBufferDeviceAddress(GpuBufferAddress address) noexcept { return vt->getBufferDeviceAddress ? vt->getBufferDeviceAddress(this, address) : 0; }
-		// The buffer's view ref at address.offset (rhi_shader_abi.h, BUFFER_VIEW_REF_*): its raw view pair, made on the first ask and
-		// freed with the buffer. {0, 0} when the buffer has none (no reserved region, the region full, a readback buffer, an offset
+		// The buffer's view ref at address.offset (rhi_shader_abi.h): its raw view pair, made on the first ask and freed with the
+		// buffer. {0, 0} when the buffer has none (no heap set with SetBufferViewRefSlots, the heap full, a readback buffer, an offset
 		// past 4 GiB).
 		BufferViewRef GetBufferViewRef(GpuBufferAddress address) noexcept { return vt->getBufferViewRef ? vt->getBufferViewRef(this, address) : BufferViewRef{}; }
 		/**
@@ -3822,6 +3836,20 @@ namespace rhi {
 		 */
 		Result RetargetBufferViewRef(ResourceHandle from, ResourceHandle to) noexcept {
 			return vt->abi_version >= 18 && vt->retargetBufferViewRef ? vt->retargetBufferViewRef(this, from, to) : Result::Unsupported;
+		}
+		/**
+		 * @brief Sets the heap buffer view ref pairs go in, and the allocator their slots come from.
+		 *
+		 * The heap is the client's shader-visible CBV/SRV/UAV heap, the one shaders index refs in. Until it is set, GetBufferViewRef
+		 * returns {0, 0}. Setting it again, or clearing it with an invalid handle, drops every pair without giving its slots back:
+		 * refs already handed out then read whatever the old slots hold. Destroying the heap clears it the same way.
+		 * `source` must stay valid until the heap is cleared or destroyed.
+		 *
+		 * @return Ok. InvalidArgument for a heap that is not a shader-visible resource heap or a source without both functions.
+		 * Unsupported when the backend has no view refs.
+		 */
+		Result SetBufferViewRefSlots(DescriptorHeapHandle heap, const BufferViewRefSlotSource& source) noexcept {
+			return vt->abi_version >= 20 && vt->setBufferViewRefSlots ? vt->setBufferViewRefSlots(this, heap, source) : Result::Unsupported;
 		}
 		/** @brief True when the buffer has a view ref pair (GetBufferViewRef made one and it was not retargeted away). */
 		bool HasBufferViewRef(ResourceHandle buffer) noexcept {

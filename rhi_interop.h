@@ -217,8 +217,7 @@ namespace rhi::dx12 {
 	/** @brief Whether the capture tables are on. */
 	bool CaptureTablesEnabled(Device device) noexcept;
 	/**
-	 * @brief The view or sampler at a_slot of a_heap. A slot of the buffer view refs' region (past a full-size heap's capacity)
-	 * reads the region's staging copy. False when nothing was recorded there.
+	 * @brief The view or sampler at a_slot of a_heap, buffer view ref pairs included. False when nothing was recorded there.
 	 */
 	bool DescribeDescriptorSlot(Device device, DescriptorHeapHandle heap, uint32_t slot, DescriptorSlotInfo& out) noexcept;
 	/** @brief A graphics pipeline's bytecode and state. False when it was not recorded. */

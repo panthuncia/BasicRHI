@@ -189,6 +189,33 @@ namespace {
 		}
 		if (!Expect(live.size() == 4 && BlockCount(pool) == kBlockCount, "four buffers left over three blocks")) return false;
 
+		// The pairs go in a small shader-visible heap, from a bump allocator that takes released pairs back.
+		struct Pairs {
+			uint32_t next = 2;  // slot 0 is never a pair
+			std::vector<uint32_t> released;
+		};
+		static Pairs pairs;
+		rhi::DescriptorHeapPtr refHeap;
+		if (Check(device.CreateDescriptorHeap({ rhi::DescriptorHeapType::CbvSrvUav, 64, true, "Smoke::Defragment view refs" }, refHeap), "CreateDescriptorHeap")) {
+			rhi::BufferViewRefSlotSource source{};
+			source.user = &pairs;
+			source.allocatePair = [](void* user) noexcept {
+				auto& p = *static_cast<Pairs*>(user);
+				if (!p.released.empty()) {
+					const uint32_t first = p.released.back();
+					p.released.pop_back();
+					return first;
+				}
+				if (p.next + 2 > 64) return 0u;
+				const uint32_t first = p.next;
+				p.next += 2;
+				return first;
+			};
+			source.releasePair = [](void* user, uint32_t first) noexcept { static_cast<Pairs*>(user)->released.push_back(first); };
+			const rhi::Result set = device.SetBufferViewRefSlots(refHeap->GetHandle(), source);
+			if (set != rhi::Result::Unsupported && !Check(set, "SetBufferViewRefSlots")) return false;
+		}
+
 		// A view ref per live buffer, by seed. A device without view refs gives {0, 0} and skips those checks.
 		std::vector<rhi::BufferViewRef> refs(kBufferCount);
 		bool withRefs = true;

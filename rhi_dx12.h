@@ -449,22 +449,19 @@ namespace rhi {
 	};
 
 	/**
-	 * @brief Buffer view refs (rhi_shader_abi.h, BUFFER_VIEW_REF_*). A buffer gets a raw SRV/UAV pair in the reserved region the first
-	 * time its ref is asked for (Device::GetBufferViewRef) and gives it back when it is destroyed. The pairs are written in a CPU-only
-	 * staging heap and copied into every full-size shader-visible heap.
+	 * @brief Buffer view refs (rhi_shader_abi.h). A buffer gets a raw SRV/UAV pair in two adjacent slots of the client's heap
+	 * (Device::SetBufferViewRefSlots) the first time its ref is asked for, and gives the slots back to the client's allocator when it
+	 * is destroyed.
 	 */
-	struct Dx12ViewRefRegion {
+	struct Dx12ViewRefPairs {
 		std::shared_mutex lock;
 		bool ready = false;
-		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> staging;
-		D3D12_CPU_DESCRIPTOR_HANDLE stagingStart{};
+		DescriptorHeapHandle heap{};       // the client's heap, invalid until set
+		D3D12_CPU_DESCRIPTOR_HANDLE heapStart{};
+		uint32_t heapCapacity = 0;
 		UINT increment = 0;
-		uint32_t firstSlot = 0;  // the region's first heap slot: the full capacity
-		// The full-size shader-visible heaps the region is copied into (their start handles).
-		std::vector<std::pair<ID3D12DescriptorHeap*, D3D12_CPU_DESCRIPTOR_HANDLE>> heaps;
-		std::unordered_map<uint64_t, uint32_t> pairByResource;  // ResourceHandle index and generation -> pair
-		std::vector<uint32_t> freePairs;
-		uint32_t nextPair = 0;
+		BufferViewRefSlotSource source{};
+		std::unordered_map<uint64_t, uint32_t> pairByResource;  // ResourceHandle index and generation -> the pair's first slot
 		bool loggedFull = false;
 	};
 
@@ -879,7 +876,7 @@ namespace rhi {
 		ComPtr<IDXGIAdapter4>  adapter;
 
 		Registry<Dx12Resource> resources;
-		Dx12ViewRefRegion viewRefs;
+		Dx12ViewRefPairs viewRefs;
 		Dx12CaptureTables capture;
 		Registry<Dx12Sampler> samplers;
 		Registry<Dx12PipelineLayout> pipelineLayouts;
