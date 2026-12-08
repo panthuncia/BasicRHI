@@ -10885,9 +10885,10 @@ namespace rhi {
 			if (!VkLeavePass(commandList, *commandListState)) {
 				return;
 			}
-			// Occlusion queries are begun on graphics lists only, so their reset is a command: it runs again each time a kept
-			// recording is submitted, before the queries it begins. A host reset runs once, at record time.
-			if (queryPoolState->type == QueryType::Occlusion) {
+			// Occlusion and pipeline statistics queries are begun on graphics or compute lists only, so their reset is a command:
+			// it runs again each time a kept recording is submitted, before the queries it begins. A host reset runs once, at
+			// record time, so a replayed begin would find its query still in use and the driver returns garbage.
+			if (queryPoolState->type == QueryType::Occlusion || queryPoolState->type == QueryType::PipelineStatistics) {
 				vkCmdResetQueryPool(commandListState->commandBuffer, queryPoolState->pool, firstQuery, queryCount);
 				return;
 			}
