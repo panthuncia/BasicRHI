@@ -2774,6 +2774,8 @@ namespace rhi {
 		Result(*hostWait)(Timeline*, const uint64_t, uint32_t timeout_ms) noexcept; // blocks until reached or timeout
 		void (*setName)(Timeline*, const char*) noexcept;
 		uint32_t abi_version = 1;
+		// abi_version 2. Sets the timeline to the value from the CPU. GPU waits for it may be submitted before it.
+		Result (*hostSignal)(Timeline*, uint64_t value) noexcept = nullptr;
 	};
 	class Timeline {
 	public:
@@ -2790,6 +2792,8 @@ namespace rhi {
 		uint64_t GetCompletedValue() noexcept { return vt->getCompletedValue(this); }
 		Result HostWait(const uint64_t p, uint32_t timeout_ms = UINT32_MAX) noexcept { return vt->hostWait(this, p, timeout_ms); }
 		void SetName(const char* n) noexcept { vt->setName(this, n); }
+		/** @brief Signals the value from the CPU. Values must rise. Unsupported (older backend) when hostSignal is null. */
+		Result HostSignal(uint64_t value) noexcept { return vt->hostSignal ? vt->hostSignal(this, value) : Result::Unsupported; }
 	private:
 		TimelineHandle handle;
 	};

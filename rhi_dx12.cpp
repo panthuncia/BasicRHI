@@ -13477,6 +13477,24 @@ namespace rhi {
 			return value;
 		}
 
+		/**
+		 * @brief Signals the fence from the CPU. It does not add to recentSignals, so the submitted-signal guard skips a timeline
+		 * only the host signals: a GPU wait for a host value may be submitted before it.
+		 */
+		static Result tl_timelineHostSignal(Timeline* tl, uint64_t value) noexcept {
+			auto* TL = dx12_detail::TL(tl);
+			if (!TL || !TL->fence) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			if (FAILED(TL->fence->Signal(value))) {
+				RHI_FAIL(Result::Failed);
+			}
+			std::atomic_ref<uint64_t> submitted(TL->lastSubmittedSignalValue);
+			uint64_t seen = submitted.load(std::memory_order_relaxed);
+			while (seen < value && !submitted.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {}
+			return Result::Ok;
+		}
+
 		static Result tl_timelineHostWait(Timeline* tl, const uint64_t p, uint32_t timeout_ms) noexcept {
 			auto* TL = dx12_detail::TL(tl);
 			HANDLE e = CreateEvent(nullptr, FALSE, FALSE, nullptr);
@@ -14177,7 +14195,8 @@ namespace rhi {
 		&tl_timelineCompletedValue,
 		&tl_timelineHostWait,
 		&tl_setName,
-		1u
+		2u,
+		&tl_timelineHostSignal
 	};
 	const HeapVTable g_hevt = {
 		&h_setName,
