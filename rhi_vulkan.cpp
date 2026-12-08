@@ -4579,7 +4579,11 @@ namespace rhi {
 						firstAddress = address.reportedAddress;
 						firstKind = VkDeviceFaultAddressTypeName(address.addressType);
 					}
-					if (address.reportedAddress && i < 4)
+					// Only a data address names a buffer or heap. An instruction pointer is a shader's code address, which the
+					// resource ledger would match to whatever lies nearby.
+					const bool dataAddress = address.addressType == VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT ||
+					                         address.addressType == VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT;
+					if (address.reportedAddress && dataAddress && i < 4)
 						VkAttributeFaultAddress(impl, address.reportedAddress);
 				}
 				for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendors.size(); ++i) {
@@ -14402,6 +14406,9 @@ namespace rhi {
 					VkSetObjectName(impl, reinterpret_cast<uint64_t>(nativePipeline), VK_OBJECT_TYPE_PIPELINE, t_pipelineStatisticsLabel);
 				for (VkShaderModule module : modules) vkDestroyShaderModule(impl->device, module, nullptr);
 				if (vkResult != VK_SUCCESS) {
+					// The driver's refusal is otherwise only a Result, and the caller's error cannot say why.
+					spdlog::error("BasicRHI Vulkan: vkCreateGraphicsPipelines failed with VkResult {} for '{}'{}", static_cast<int>(vkResult),
+						t_pipelineStatisticsLabel ? t_pipelineStatisticsLabel : "an unlabelled pipeline", storeKey ? " (through the pipeline binary store)" : "");
 					vkDestroyPipelineLayout(impl->device, nativeLayout, nullptr);
 					return ToRHI(vkResult);
 				}
