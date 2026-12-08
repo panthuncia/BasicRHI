@@ -896,8 +896,9 @@ namespace {
 		}
 
 		// 2b. Push spill: a 96 B per-draw range, written per command by the Constant argument, then a 128 B per-pass range set
-		// once with PushConstants (DCLF's split). 224 B is over the descriptor-buffer model's 128 B push budget, so there the
-		// per-draw range is pushed and the per-pass one spilled to memory. Texel = draw value + two per-pass words. A Constant
+		// once with PushConstants (DCLF's split). The universal layout pushes the device's whole push range (128..256 B, the pushed
+		// prefix 8 B less), so the per-pass range is sized past the prefix the device reports: there the per-draw range is pushed
+		// and the per-pass one spilled to memory. The shader reads PassData's 128 B; a larger range's further words go unread. Texel = draw value + two per-pass words. A Constant
 		// argument aimed into the per-pass range must be refused there (past constantArgumentBytes) and accepted on heaps.
 		{
 			// dxc -T ps_6_6 -E main -HV 2021 + the shader ABI's flags (rhi_shader_abi.h):
@@ -956,13 +957,24 @@ namespace {
 				0x0003003e,0x00000002,0x00000024,0x000100fd,0x00010038,
 			};
 			constexpr uint32_t kDrawWords = 24;  // 96 B
-			constexpr uint32_t kPassWords = 32;  // 128 B
+			constexpr uint32_t kShaderPassWords = 32; // PassData: 128 B
+			constexpr uint32_t kMaxPassWords = 64;
 			const uint32_t model = g_bindingModel;
 			std::printf("BasicRHIVulkanSmoke [%s]: constantArgumentBytes = %u\n", BindingModelName(model), indirect.constantArgumentBytes);
+			// The pushed prefix is the device's push range (128..256 B) less the 8 B spill address.
 			if (UniversalLayoutModel(model) &&
-				(indirect.constantArgumentBytes < kDrawWords * 4u || indirect.constantArgumentBytes > 128u)) {
-				std::fprintf(stderr, "[%s] DGC push spill: constantArgumentBytes = %u, expected %u..128 (the pushed prefix of the 128 B budget)\n",
+				(indirect.constantArgumentBytes < kDrawWords * 4u || indirect.constantArgumentBytes > 248u || indirect.constantArgumentBytes % 8u != 0u)) {
+				std::fprintf(stderr, "[%s] DGC push spill: constantArgumentBytes = %u, expected %u..248 in steps of 8 (the device's push range less the spill address)\n",
 					BindingModelName(model), indirect.constantArgumentBytes, kDrawWords * 4u);
+				return rhi::Result::InvalidArgument;
+			}
+			// The per-pass range reaches past the pushed prefix by at least one uint4, and covers at least the shader's 128 B.
+			const uint32_t prefixWords = indirect.constantArgumentBytes / 4u;
+			// The layout spills only past the whole push range: the prefix plus the 8 B spill address.
+			const uint32_t pushWords = prefixWords + 2u;
+			const uint32_t kPassWords = (std::max)(kShaderPassWords, pushWords >= kDrawWords ? ((pushWords - kDrawWords) / 4u + 1u) * 4u : 0u);
+			if (kPassWords > kMaxPassWords) {
+				std::fprintf(stderr, "[%s] DGC push spill: a %u-word per-pass range is over the test's %u\n", BindingModelName(model), kPassWords, kMaxPassWords);
 				return rhi::Result::InvalidArgument;
 			}
 
@@ -976,7 +988,7 @@ namespace {
 			rhi::PipelineLayoutPtr spillLayout;
 			if (Check(device.CreatePipelineLayout(rhi::PipelineLayoutDesc{ .ranges = {}, .pushConstants = { spillRanges, 2 }, .staticSamplers = {}, .flags = rhi::PF_None },
 					spillLayout), "CreatePipelineLayout DGC push spill") != rhi::Result::Ok) {
-				std::fprintf(stderr, "[%s] DGC push spill: a 224 B root-constant layout was refused\n", BindingModelName(model));
+				std::fprintf(stderr, "[%s] DGC push spill: a %u B root-constant layout was refused\n", BindingModelName(model), (kDrawWords + kPassWords) * 4u);
 				return rhi::Result::InvalidArgument;
 			}
 			rhi::PipelinePtr spillPipeline;
@@ -1038,8 +1050,8 @@ namespace {
 			const rhi::Result intoPassResult = device.CreateCommandSignature(intoPassDesc, spillLayout->GetHandle(), intoPassSignature);
 			const bool expectRefusal = UniversalLayoutModel(model);
 			if ((intoPassResult == rhi::Result::Ok) == expectRefusal) {
-				std::fprintf(stderr, "[%s] DGC push spill: a Constant argument at byte %u of a 224 B layout (constantArgumentBytes %u) returned result %u, expected %s\n",
-					BindingModelName(model), (kDrawWords + kPassWords - 1) * 4u, indirect.constantArgumentBytes, static_cast<unsigned>(intoPassResult),
+				std::fprintf(stderr, "[%s] DGC push spill: a Constant argument at byte %u of a %u B layout (constantArgumentBytes %u) returned result %u, expected %s\n",
+					BindingModelName(model), (kDrawWords + kPassWords - 1) * 4u, (kDrawWords + kPassWords) * 4u, indirect.constantArgumentBytes, static_cast<unsigned>(intoPassResult),
 					expectRefusal ? "a refusal" : "Ok");
 				return rhi::Result::InvalidArgument;
 			}
@@ -1056,14 +1068,14 @@ namespace {
 				spillSequences[i] = SpillSequence{ i, 100u * (i + 1u), indexAddress, 12, 57, 6, 1, 0, 0, 0, 0 };
 			}
 			spillArguments->Unmap(0, sizeof(SpillSequence) * kCommands);
-			uint32_t passWords[kPassWords];
+			uint32_t passWords[kMaxPassWords]{};
 			for (uint32_t i = 0; i < kPassWords; ++i) {
 				passWords[i] = 1000u + 10u * i;
 			}
 			if (runAndCheck("indirect draws with spilled per-pass constants", spillSignature->GetHandle(), spillArguments->GetHandle(), 0, rhi::ResourceHandle{},
 					spillPipeline->GetHandle(), spillLayout->GetHandle(), shaderVisibleHeap.GetHandle(),
 					[&] { commandList.PushConstants(rhi::ShaderStage::AllGraphics, 0, 1, 0, kPassWords, passWords); },
-					[&](uint32_t column) { return 100u * (column + 1u) + passWords[column] + passWords[kPassWords - 1]; }) != rhi::Result::Ok) {
+					[&](uint32_t column) { return 100u * (column + 1u) + passWords[column] + passWords[kShaderPassWords - 1]; }) != rhi::Result::Ok) {
 				std::fprintf(stderr, "[%s] DGC push spill: per-draw words come from the Constant argument, per-pass words from PushConstants\n", BindingModelName(model));
 				return rhi::Result::InvalidArgument;
 			}

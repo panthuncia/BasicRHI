@@ -6142,6 +6142,7 @@ namespace rhi {
 			}
 
 			swapchain.swapchain = newSwapchain;
+			swapchain.swapchainFirstPresentId = swapchain.presentCount + 1;
 			swapchain.format = surfaceFormat.format;
 			swapchain.rhiFormat = FromVkFormat(surfaceFormat.format);
 			swapchain.sdrFormat = requestedFormat;
@@ -10859,7 +10860,10 @@ namespace rhi {
 			const uint32_t outstanding = swapchainState->maxFrameLatency - 1;
 			if (impl->presentIdEnabled && impl->presentWaitEnabled) {
 				if (swapchainState->presentCount <= outstanding) return Result::Ok;
-				const VkResult result = vkWaitForPresentKHR(impl->device, swapchainState->swapchain, swapchainState->presentCount - outstanding, timeoutNs);
+				// Presented on a swapchain this one replaced (a color space switch, a resize): never seen by this one.
+				const uint64_t target = swapchainState->presentCount - outstanding;
+				if (target < swapchainState->swapchainFirstPresentId) return Result::Ok;
+				const VkResult result = vkWaitForPresentKHR(impl->device, swapchainState->swapchain, target, timeoutNs);
 				return result == VK_SUBOPTIMAL_KHR ? Result::Ok : ToRHI(result);
 			}
 			return VkWaitPresentedFrames(impl, *swapchainState, outstanding, timeoutNs);
@@ -10893,6 +10897,7 @@ namespace rhi {
 			if (presentId > swapchainState->presentCount) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
+			if (presentId < swapchainState->swapchainFirstPresentId) return Result::Ok; // An earlier swapchain's.
 			const VkResult result = vkWaitForPresentKHR(impl->device, swapchainState->swapchain, presentId, timeoutNs);
 			return result == VK_SUBOPTIMAL_KHR ? Result::Ok : ToRHI(result);
 		}

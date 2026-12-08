@@ -748,6 +748,10 @@ namespace rhi {
 		// Set when the preview features were accepted and the native device exposes them.
 		ComPtr<ID3D12DeviceRaytracing2> pNativeDeviceRaytracing2;
 		bool previewRayTracingEnabled = false;
+		// Small placed buffers share their heap's buffer (Dx12Packs) unless the debug layer is on: it tracks writes per resource,
+		// so packed buffers written on two queues read as one resource in flight on both, and a real hazard on one buffer
+		// could not be told from its neighbours' (BF-14). With it on, each buffer keeps a resource of its own.
+		bool packSmallBuffers = true;
 		ComPtr<IDXGIAdapter4>  adapter;
 
 		Registry<Dx12Resource> resources;

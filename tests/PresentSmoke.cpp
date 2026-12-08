@@ -1,5 +1,5 @@
 // Windowed present smoke test: a swapchain on a small window, cleared and presented for a few frames per phase. Phases:
-// vsync off, vsync on, HDR10 and scRGB where the output has HDR on, and back to SDR. Each frame waits on the frame
+// vsync off, vsync on, HDR10 and scRGB where the output has HDR on, back to SDR, and after a rebuild (ResizeBuffers). Each frame waits on the frame
 // latency, and presents with a PresentSyncDesc on the timeline its clear signalled (the GPU-side relay). It closes on
 // its own. Arguments: "vulkan", "d3d12", or nothing for both. Exit 77 means no backend could be created.
 
@@ -155,6 +155,19 @@ namespace {
 		return RunPhase(c, name, true, 20, 0.5f, 0.5f, 0.5f);
 	}
 
+	// A rebuilt swapchain (as a color space switch rebuilds it on Vulkan) continues the present count: the first frames after it wait
+	// on the frame latency with ids the old swapchain took. The images are recreated, so the size is taken again.
+	bool RunResizedPhase(Context& c) {
+		// ResizeBuffers waits for the device first.
+		if (!Ok(c.swapchain.ResizeBuffers(3, c.width, c.height, rhi::Format::R8G8B8A8_UNorm, 0), "ResizeBuffers")) return false;
+		uint32_t width = 0, height = 0;
+		if (c.swapchain.Extent(width, height)) {
+			c.width = width;
+			c.height = height;
+		}
+		return RunPhase(c, "resized", false, 20, 0.2f, 0.1f, 0.35f);
+	}
+
 	int RunBackend(rhi::Backend backend) {
 		const char* label = backend == rhi::Backend::Vulkan ? "vulkan" : "d3d12";
 		std::printf("BasicRHIPresentSmoke [%s]\n", label);
@@ -221,7 +234,8 @@ namespace {
 				RunHdrPhase(c, rhi::SwapchainColorSpace::Hdr10St2084, "hdr10") &&
 				RunHdrPhase(c, rhi::SwapchainColorSpace::ScRgbLinear, "scrgb") &&
 				Ok(c.swapchain.SetColorSpace(rhi::SwapchainColorSpace::SrgbNonlinear), "SetColorSpace(SDR)") &&
-				RunPhase(c, "sdr-again", false, 20, 0.1f, 0.35f, 0.2f);
+				RunPhase(c, "sdr-again", false, 20, 0.1f, 0.35f, 0.2f) &&
+				RunResizedPhase(c);
 			if (ready && c.swapchain.Caps().presentWait) {
 				ready = Ok(c.swapchain.WaitForPresent(c.swapchain.PresentCount(), 1'000'000'000ull), "WaitForPresent");
 			}

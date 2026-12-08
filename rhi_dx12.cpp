@@ -3359,10 +3359,15 @@ namespace rhi {
 					// one would take 64 KiB.
 					out->committedSmallBuffersPacked = false;
 					static std::atomic_flag logged;
-					if (!logged.test_and_set())
-						spdlog::info("DX12 resource allocation: tight alignment {}, GPU upload heaps {}; buffers up to {} KiB are packed at {}-byte starts",
-							tightAlignmentSupported ? "supported" : "not supported", gpuUploadHeapSupported ? "supported" : "not supported",
-							kPackedBufferMaxBytes / 1024, kPackedBufferAlignment);
+					if (!logged.test_and_set()) {
+						if (impl->packSmallBuffers)
+							spdlog::info("DX12 resource allocation: tight alignment {}, GPU upload heaps {}; buffers up to {} KiB are packed at {}-byte starts",
+								tightAlignmentSupported ? "supported" : "not supported", gpuUploadHeapSupported ? "supported" : "not supported",
+								kPackedBufferMaxBytes / 1024, kPackedBufferAlignment);
+						else
+							spdlog::info("DX12 resource allocation: tight alignment {}, GPU upload heaps {}; small buffers are not packed (debug layer)",
+								tightAlignmentSupported ? "supported" : "not supported", gpuUploadHeapSupported ? "supported" : "not supported");
+					}
 				} break;
 				case FeatureInfoStructType::WorkGraphs: {
 					if (h->structSize < sizeof(WorkGraphFeatureInfo)) return Result::InvalidArgument;
@@ -5303,7 +5308,7 @@ namespace rhi {
 				return Result::InvalidArgument;
 			}
 			const D3D12_RESOURCE_FLAGS flags = ToDX(bd.resourceFlags);
-			if (Dx12Packs(bd))
+			if (impl->packSmallBuffers && Dx12Packs(bd))
 				return Dx12CreatePackedBuffer(d, hh, offset, bd, flags, out);
 			const D3D12_RESOURCE_DESC1  desc = MakeBufferDesc1(bd.buffer.sizeBytes, flags);
 			// Buffers must use UNDEFINED layout per spec
@@ -6130,7 +6135,7 @@ namespace rhi {
 				outInfos[i].alignment = dxInfos[i].Alignment;
 				outInfos[i].sizeInBytes = dxInfos[i].SizeInBytes;
 				// A packed buffer takes its own bytes at a 512-byte start, not 64 KiB (Dx12Packs).
-				if (Dx12Packs(resources[i])) {
+				if (impl->packSmallBuffers && Dx12Packs(resources[i])) {
 					packs = true;
 					outInfos[i].alignment = kPackedBufferAlignment;
 					outInfos[i].sizeInBytes = (resources[i].buffer.sizeBytes + kPackedBufferAlignment - 1) & ~(kPackedBufferAlignment - 1);
@@ -10354,8 +10359,9 @@ namespace rhi {
 			const uint64_t argumentBytes = maxCount == 0 ? 0 : static_cast<uint64_t>(S->stride) * (maxCount - 1) + S->commandBytes;
 			if (argOff > argB->buf.size || argumentBytes > argB->buf.size - argOff) {
 				spdlog::warn(
-					"DX12 ExecuteIndirect skipped undersized argument buffer: handle={} generation={} size={} offset={} stride={} count={}",
-					argBufH.index, argBufH.generation, argB->buf.size, argOff, S->stride, maxCount);
+					"DX12 ExecuteIndirect skipped undersized argument buffer '{}': handle={} generation={} size={} offset={} stride={} count={}; list '{}', label '{}'",
+					Dx12BufferName(*argB), argBufH.index, argBufH.generation, argB->buf.size, argOff, S->stride, maxCount, l->debugName,
+					Dx12OpenLabel(*l));
 				return;
 			}
 
@@ -10845,9 +10851,14 @@ namespace rhi {
 
 			// The texture's region at (x, y, z) of the footprint's extent, into the footprint's start: the Vulkan backend's meaning of
 			// the offset (vkCmdCopyImageToBuffer's imageOffset). A full-subresource copy has offset 0 and the subresource's extent.
-			// Clamped to the mip: a block-compressed footprint rounds its extent up to whole blocks, past a small mip's edge.
-			const uint32_t mipWidth = (std::max)(T->tex.w >> r.mip, 1u);
-			const uint32_t mipHeight = (std::max)(T->tex.h >> r.mip, 1u);
+			// Clamped to the mip: a block-compressed footprint rounds its extent up to whole blocks, past a small mip's edge. For a
+			// block-compressed format the mip's own extent is rounded up to whole blocks too: D3D12 requires the source box on 4-texel
+			// edges, and a 2x2 or 1x1 mip is stored as one block (an unaligned box fails the list at Close with E_INVALIDARG).
+			const bool blockCompressed = (T->fmt >= DXGI_FORMAT_BC1_TYPELESS && T->fmt <= DXGI_FORMAT_BC5_SNORM)
+				|| (T->fmt >= DXGI_FORMAT_BC6H_TYPELESS && T->fmt <= DXGI_FORMAT_BC7_UNORM_SRGB);
+			const auto blockAligned = [blockCompressed](uint32_t extent) { return blockCompressed ? (extent + 3u) & ~3u : extent; };
+			const uint32_t mipWidth = blockAligned((std::max)(T->tex.w >> r.mip, 1u));
+			const uint32_t mipHeight = blockAligned((std::max)(T->tex.h >> r.mip, 1u));
 			const uint32_t mipDepth = T->dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? (std::max)(uint32_t(T->tex.depth) >> r.mip, 1u) : 1u;
 			const D3D12_BOX box{ r.x, r.y, r.z, (std::min)(r.x + r.footprint.width, mipWidth), (std::min)(r.y + r.footprint.height, mipHeight),
 				(std::min)(r.z + (std::max)(r.footprint.depth, 1u), mipDepth) };
@@ -13219,6 +13230,8 @@ namespace rhi {
 		if (ci.enableDebug) {
 			EnableDebug(impl->pNativeDevice.Get());
 		}
+		impl->packSmallBuffers = ci.smallBufferPacking == DeviceCreateInfo::SmallBufferPacking::Forced ||
+			(ci.smallBufferPacking == DeviceCreateInfo::SmallBufferPacking::Default && !ci.enableDebug);
 
 		// Register for process-wide abnormal-exit diagnostics in every build.
 		g_dredDevice = impl->pNativeDevice.Get();

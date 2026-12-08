@@ -742,7 +742,7 @@ namespace {
 
 		// The descriptor-sets model with bound uniform buffers (VkPlanBoundUniforms): push_index's space 9 blocks are uniform buffers of
 		// the push descriptor set 2. FrameC is the layout's first range (binding 0), FrameA and FrameB the next (bindings 1 and 2).
-		const auto boundUniformPlan = [](Case& a_case) {
+		const auto boundUniformPlan = [perTypeTarget](Case& a_case) {
 			AddAbiHeaps(a_case.plan);
 			a_case.plan.mappings.push_back(PushData(0, 0, 0, 16));
 			a_case.plan.mappings.push_back(BoundUniform(9, 0, 2, 1));

@@ -8250,8 +8250,12 @@ Synchronized internally with a mutex.
 
         // A small allocation where committed resources are not packed (Vulkan) may open a block over budget: committed, it would
         // be a device allocation of its own, many times its size, and over budget every small resource would become one.
+        // AllocationFlagWithinBudget forbids that: the caller (a spillable allocation trying video memory first) wants the failure,
+        // so it can place the resource elsewhere.
         constexpr UINT64 kSmallOverBudget = 1ull << 20;
-        const bool canExceedFreeMemory = !committedAllowed || (!m_hAllocator->CommittedSmallResourcesPacked() && size <= kSmallOverBudget);
+        const bool withinBudget = (allocDesc.flags & AllocationFlagWithinBudget) != 0;
+        const bool canExceedFreeMemory = !withinBudget &&
+            (!committedAllowed || (!m_hAllocator->CommittedSmallResourcesPacked() && size <= kSmallOverBudget));
 
         bool canCreateNewBlock =
             ((allocDesc.flags & AllocationFlagNeverAllocate) == 0) &&

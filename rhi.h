@@ -4077,6 +4077,11 @@ namespace rhi {
 		DescriptorHeapCapacities descriptorHeapCapacities{};
 		bool enableDebug = true;
 		bool validateBarrierTransitions = false;
+		// D3D12: small placed buffers share their heap's buffer (packing). Default: packed unless enableDebug is on, since the
+		// debug layer tracks writes per resource and reads packed buffers written on two queues as one resource in flight on
+		// both (BF-14). Forced: packed with the debug layer too, for tests that validate the packed path itself on one queue.
+		enum class SmallBufferPacking : uint8_t { Default, Forced, Off };
+		SmallBufferPacking smallBufferPacking = SmallBufferPacking::Default;
 		// Enables the platform external-memory and external-timeline capabilities used
 		// by multi-RHI applications. Backends fail creation when the requested
 		// capabilities are unavailable instead of silently selecting a non-interoperable

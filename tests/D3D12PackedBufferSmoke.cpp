@@ -95,6 +95,8 @@ int main() {
 	rhi::DeviceCreateInfo createInfo{};
 	createInfo.backend = rhi::Backend::D3D12;
 	createInfo.enableDebug = true;
+	// The debug layer would turn packing off (BF-14); this test validates the packed path itself, on one queue.
+	createInfo.smallBufferPacking = rhi::DeviceCreateInfo::SmallBufferPacking::Forced;
 	rhi::DevicePtr device;
 	if (!Check(rhi::CreateD3D12Device(createInfo, device), "CreateD3D12Device"))
 		return 1;

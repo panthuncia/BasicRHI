@@ -336,6 +336,9 @@ namespace rhi {
 		std::deque<PendingFrame> pendingFrames;
 		uint32_t maxFrameLatency = 2;
 		uint64_t presentCount = 0;
+		// The first present id the current VkSwapchainKHR takes (presentCount + 1 when it was made). Present ids belong to a
+		// swapchain: a wait for an id an earlier swapchain took never completes on this one, so waits for those return at once.
+		uint64_t swapchainFirstPresentId = 1;
 		bool hasHdrMetadata = false;
 		HdrMetadata hdrMetadata{};
 	};
