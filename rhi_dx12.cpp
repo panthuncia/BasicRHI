@@ -1,6 +1,6 @@
 #include "rhi_dx12.h"
 #include "rhi_interop_dx12.h"
-#include <atlbase.h>
+// No ATL (atlbase.h): clang-cl cross toolchains lack it. ComPtr is WRL's, from rhi_dx12.h.
 #include <d3d12sdklayers.h>   // ID3D12DebugDevice + D3D12_RLDO_*
 #include <initguid.h>   // defines INITGUID
 #include <dxgidebug.h>  // DXGI live object reporting
@@ -13617,8 +13617,8 @@ namespace rhi {
 		// ---------------- Helpers ----------------
 
 		void EnableShaderBasedValidation() {
-			CComPtr<ID3D12Debug> spDebugController0;
-			CComPtr<ID3D12Debug1> spDebugController1;
+			ComPtr<ID3D12Debug> spDebugController0;
+			ComPtr<ID3D12Debug1> spDebugController1;
 			VERIFY(D3D12GetDebugInterface(IID_PPV_ARGS(&spDebugController0)));
 			VERIFY(spDebugController0->QueryInterface(IID_PPV_ARGS(&spDebugController1)));
 			spDebugController1->SetEnableGPUBasedValidation(true);
