@@ -859,6 +859,26 @@ namespace rhi {
 		std::unordered_map<uint64_t, std::shared_ptr<const rhi::dx12::PipelineCaptureInfo>> pipelines;  // by handle index and generation
 	};
 
+	/**
+	 * @brief AMD's D3D12 driver extension (amdxc64.dll) as RGP reads markers from it: the factory AmdExtD3DCreateInterface returns,
+	 * and the device interface whose PushMarker, PopMarker and SetMarker name a command list's work. Declared from the ABI of AMD's
+	 * AmdExtD3D.h and AmdExtD3DDeviceApi.h; the interface IDs are AMD's.
+	 */
+	MIDL_INTERFACE("014937EC-9288-446F-A9AC-D75A8E3A984F")
+	Dx12AmdExtFactory : public IUnknown {
+	public:
+		virtual HRESULT CreateInterface(IUnknown* outer, REFIID riid, void** object) = 0;
+	};
+	MIDL_INTERFACE("4BBCAF68-EAF7-4FA4-B653-CB458C334A4E")
+	Dx12AmdExtDevice1 : public IUnknown {
+	public:
+		// IAmdExtD3DDevice's one method, kept for the vtable's layout.
+		virtual HRESULT CreateGraphicsPipelineState(const void* amdCreateInfo, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipeline) = 0;
+		virtual void PushMarker(ID3D12GraphicsCommandList* list, const char* marker) = 0;
+		virtual void PopMarker(ID3D12GraphicsCommandList* list) = 0;
+		virtual void SetMarker(ID3D12GraphicsCommandList* list, const char* marker) = 0;
+	};
+
 	struct Dx12Device {
 		~Dx12Device() = default;
 		void Shutdown() noexcept;
@@ -874,6 +894,8 @@ namespace rhi {
 		ComPtr<ID3D12DeviceRaytracing2> pNativeDeviceRaytracing2;
 		bool previewRayTracingEnabled = false;
 		ComPtr<IDXGIAdapter4>  adapter;
+		// DeviceCreateInfo::enableDebugLabels on an AMD driver: debug labels also go here, where RGP reads them.
+		ComPtr<Dx12AmdExtDevice1> amdMarkers;
 
 		Registry<Dx12Resource> resources;
 		Dx12ViewRefPairs viewRefs;

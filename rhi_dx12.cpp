@@ -10507,6 +10507,8 @@ namespace rhi {
 			if (!l || !l->cl)
 				return;
 			Dx12LabelEvent(l->cl.Get(), name, false);
+			if (auto* dev = dx12_detail::Dev(cl); dev && dev->amdMarkers)
+				dev->amdMarkers->PushMarker(l->cl.Get(), name ? name : "");
 			Dx12WriteCrashMarker(*l, name ? name : "");
 			uint32_t index = UINT32_MAX;
 			if (l->labels.size() < Dx12CommandList::kMaxLabels) {
@@ -10527,6 +10529,8 @@ namespace rhi {
 			if (!l || !l->cl)
 				return;
 			l->cl->EndEvent();
+			if (auto* dev = dx12_detail::Dev(cl); dev && dev->amdMarkers)
+				dev->amdMarkers->PopMarker(l->cl.Get());
 			if (!l->openLabels.empty()) {
 				const uint32_t open = l->openLabels.back();
 				if (g_dx12Markers.enabled.load(std::memory_order_relaxed))
@@ -10537,8 +10541,11 @@ namespace rhi {
 
 		static void cl_insertDebugLabel(CommandList* cl, const float /*rgba*/[4], const char* name) noexcept {
 			auto* l = dx12_detail::CL(cl);
-			if (l && l->cl)
-				Dx12LabelEvent(l->cl.Get(), name, true);
+			if (!l || !l->cl)
+				return;
+			Dx12LabelEvent(l->cl.Get(), name, true);
+			if (auto* dev = dx12_detail::Dev(cl); dev && dev->amdMarkers)
+				dev->amdMarkers->SetMarker(l->cl.Get(), name ? name : "");
 		}
 
 		static Result cl_endChecked(CommandList* cl) noexcept {
@@ -14464,6 +14471,24 @@ namespace rhi {
 
 		if (ci.enableDebug) {
 			EnableDebug(impl->pNativeDevice.Get());
+		}
+
+		// RGP reads D3D12 pass names only from AMD's driver extension, not from BeginEvent. The extension's DLL comes with AMD's
+		// driver, so on another vendor's driver it is absent and labels stay BeginEvent only.
+		if (ci.enableDebugLabels) {
+			HMODULE amd = GetModuleHandleW(L"amdxc64.dll");
+			if (!amd)
+				amd = LoadLibraryW(L"amdxc64.dll");
+			using CreateInterface = HRESULT(__cdecl*)(IUnknown*, REFIID, void**);
+			const auto create = amd ? reinterpret_cast<CreateInterface>(GetProcAddress(amd, "AmdExtD3DCreateInterface")) : nullptr;
+			ComPtr<Dx12AmdExtFactory> factory;
+			HRESULT hr = create ? create(impl->pNativeDevice.Get(), __uuidof(Dx12AmdExtFactory), reinterpret_cast<void**>(factory.GetAddressOf())) : E_NOINTERFACE;
+			if (SUCCEEDED(hr) && factory)
+				hr = factory->CreateInterface(impl->pNativeDevice.Get(), __uuidof(Dx12AmdExtDevice1), reinterpret_cast<void**>(impl->amdMarkers.GetAddressOf()));
+			if (impl->amdMarkers)
+				spdlog::info("BasicRHI D3D12: debug labels also go to AMD's driver extension (RGP markers)");
+			else
+				spdlog::info("BasicRHI D3D12: no AMD driver extension for RGP markers ({}); labels are BeginEvent only", amd ? fmt::format("0x{:08X}", static_cast<uint32_t>(hr)) : std::string("amdxc64.dll not found"));
 		}
 
 		// Register for process-wide abnormal-exit diagnostics in every build.
