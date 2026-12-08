@@ -13845,6 +13845,77 @@ namespace rhi {
 	}
 
 
+	namespace {
+		/**
+		 * @brief The live ledger's totals by site and kind to a_path (D3D12 counts no single allocations), and every live resource
+		 * to a_path + ".resources.csv": its bytes, whether it owns its memory (committed), is placed in a heap or packed into one.
+		 */
+		Result d_writeLiveMemoryCsv(const Device* d, const char* a_path) noexcept {
+			auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr;
+			if (!impl || !a_path || !*a_path) return Result::InvalidArgument;
+			try {
+				static const char* const names[] = { "root-constant pages", "preprocess pages", "descriptor heaps", "buffers", "textures", "heaps", "imports", "other" };
+				static const char* const kinds[] = { "device-local", "ReBAR", "system" };
+				static_assert(std::size(names) == kLiveSites && std::size(kinds) == kLiveKinds);
+				bool written = false;
+				if (FILE* file = std::fopen(a_path, "w")) {
+					std::fprintf(file, "bytes,count,site,kind\n");
+					for (uint32_t site = 0; site < kLiveSites; ++site)
+						for (uint32_t kind = 0; kind < kLiveKinds; ++kind)
+							if (const uint64_t n = g_dx12LiveCount[site][kind].load(std::memory_order_relaxed))
+								std::fprintf(file, "%llu,%llu,%s,%s\n", static_cast<unsigned long long>(g_dx12LiveBytes[site][kind].load(std::memory_order_relaxed)),
+									static_cast<unsigned long long>(n), names[site], kinds[kind]);
+					written = std::fclose(file) == 0;
+				}
+				struct Row { uint64_t bytes = 0; bool texture = false; bool committed = false; bool packed = false; bool placed = false; uint32_t width = 0, height = 0, layers = 0, mips = 0, format = 0; ID3D12Resource* res = nullptr; std::string name; };
+				std::vector<Row> rows;
+				{
+					std::shared_lock lock(impl->resources.mutex);
+					rows.reserve(impl->resources.slots.size());
+					for (const auto& slot : impl->resources.slots) {
+						if (!slot.alive || !slot.obj.res) continue;
+						const auto& r = slot.obj;
+						Row row;
+						row.texture = r.kind == Dx12ResourceKind::Texture;
+						row.committed = r.live != nullptr;
+						row.packed = r.packed;
+						row.placed = r.placedHeap != nullptr;
+						row.format = static_cast<uint32_t>(r.fmt);
+						if (row.texture) {
+							row.width = r.tex.w; row.height = r.tex.h; row.layers = (std::max)(r.tex.arraySize, r.tex.depth); row.mips = r.tex.mips;
+						} else {
+							row.bytes = r.buf.size;
+							row.width = static_cast<uint32_t>((std::min<uint64_t>)(r.buf.size, UINT32_MAX));
+						}
+						if (r.packed) row.name = r.name;
+						row.res = r.res.Get();
+						row.res->AddRef();
+						rows.push_back(std::move(row));
+					}
+				}
+				for (auto& row : rows) {
+					if (row.texture && impl->pNativeDevice) {
+						const D3D12_RESOURCE_DESC desc = row.res->GetDesc();
+						row.bytes = impl->pNativeDevice->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+					}
+					if (row.name.empty()) row.name = Dx12KeptName(row.res);
+					row.res->Release();
+					row.res = nullptr;
+				}
+				std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.bytes > b.bytes; });
+				FILE* file = std::fopen((std::string(a_path) + ".resources.csv").c_str(), "w");
+				if (!file) return Result::Failed;
+				std::fprintf(file, "bytes,texture,committed,placed,packed,width,height,layers,mips,format,name\n");
+				for (const auto& row : rows)
+					std::fprintf(file, "%llu,%d,%d,%d,%d,%u,%u,%u,%u,%u,%s\n", static_cast<unsigned long long>(row.bytes), row.texture ? 1 : 0, row.committed ? 1 : 0,
+						row.placed ? 1 : 0, row.packed ? 1 : 0, row.width, row.height, row.layers, row.mips, row.format, row.name.c_str());
+				return std::fclose(file) == 0 && written ? Result::Ok : Result::Failed;
+			} catch (...) {
+				return Result::Failed;
+			}
+		}
+	}
+
 	const DeviceVTable g_devvt = {
 		&d_createPipelineFromStream,
 		&d_createWorkGraph,
@@ -13935,7 +14006,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		20u,
+		21u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -13947,7 +14018,8 @@ namespace rhi {
 		&d_retargetBufferViewRef,
 		&d_hasBufferViewRef,
 		&d_missingRequiredFeatures,
-		&d_setBufferViewRefSlots
+		&d_setBufferViewRefSlots,
+		&d_writeLiveMemoryCsv
 	};
 
 	const QueueVTable g_qvt = {

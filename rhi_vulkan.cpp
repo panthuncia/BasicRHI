@@ -2040,89 +2040,80 @@ namespace rhi {
 			else if (data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT)
 				g_reportLive.erase(data->memoryObjectId);
 		}
-		static std::string VkDeviceMemoryReportText() {
-			if (!g_reportActive) return {};
-			struct Total { uint64_t bytes = 0; uint64_t count = 0; };
-			std::vector<std::pair<std::pair<uint32_t, uint32_t>, Total>> totals;
+		struct VkReportTotal {
+			uint32_t objectType = 0;
+			uint32_t heapIndex = 0;
+			uint64_t count = 0;
+			uint64_t bytes = 0;
+		};
+		// The device memory report's live memory by (object type, heap), largest first. Empty while no report runs.
+		static std::vector<VkReportTotal> VkDeviceMemoryReportTotals() {
+			std::vector<VkReportTotal> totals;
+			if (!g_reportActive) return totals;
 			{
 				std::scoped_lock lock(g_reportMutex);
 				for (const auto& [id, entry] : g_reportLive) {
-					auto it = std::find_if(totals.begin(), totals.end(), [&](const auto& t) { return t.first.first == entry.objectType && t.first.second == entry.heapIndex; });
-					if (it == totals.end()) { totals.push_back({ { entry.objectType, entry.heapIndex }, {} }); it = totals.end() - 1; }
-					it->second.bytes += entry.bytes;
-					it->second.count += 1;
+					auto it = std::find_if(totals.begin(), totals.end(), [&](const VkReportTotal& t) { return t.objectType == entry.objectType && t.heapIndex == entry.heapIndex; });
+					if (it == totals.end()) { totals.push_back({ entry.objectType, entry.heapIndex }); it = totals.end() - 1; }
+					it->bytes += entry.bytes;
+					it->count += 1;
 				}
 			}
-			std::sort(totals.begin(), totals.end(), [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
-			const auto typeName = [](uint32_t type) -> std::string {
-				switch (type) {
-				case VK_OBJECT_TYPE_UNKNOWN: return "unknown";
-				case VK_OBJECT_TYPE_DEVICE: return "device";
-				case VK_OBJECT_TYPE_QUEUE: return "queue";
-				case VK_OBJECT_TYPE_COMMAND_BUFFER: return "command buffer";
-				case VK_OBJECT_TYPE_DEVICE_MEMORY: return "device memory";
-				case VK_OBJECT_TYPE_BUFFER: return "buffer";
-				case VK_OBJECT_TYPE_IMAGE: return "image";
-				case VK_OBJECT_TYPE_QUERY_POOL: return "query pool";
-				case VK_OBJECT_TYPE_SHADER_MODULE: return "shader module";
-				case VK_OBJECT_TYPE_PIPELINE_CACHE: return "pipeline cache";
-				case VK_OBJECT_TYPE_PIPELINE: return "pipeline";
-				case VK_OBJECT_TYPE_DESCRIPTOR_POOL: return "descriptor pool";
-				case VK_OBJECT_TYPE_COMMAND_POOL: return "command pool";
-				case VK_OBJECT_TYPE_SWAPCHAIN_KHR: return "swap chain";
-				default: return std::to_string(type);
-				}
-			};
+			std::sort(totals.begin(), totals.end(), [](const VkReportTotal& a, const VkReportTotal& b) { return a.bytes > b.bytes; });
+			return totals;
+		}
+		static std::string VkReportTypeName(uint32_t type) {
+			switch (type) {
+			case VK_OBJECT_TYPE_UNKNOWN: return "unknown";
+			case VK_OBJECT_TYPE_DEVICE: return "device";
+			case VK_OBJECT_TYPE_QUEUE: return "queue";
+			case VK_OBJECT_TYPE_COMMAND_BUFFER: return "command buffer";
+			case VK_OBJECT_TYPE_DEVICE_MEMORY: return "device memory";
+			case VK_OBJECT_TYPE_BUFFER: return "buffer";
+			case VK_OBJECT_TYPE_IMAGE: return "image";
+			case VK_OBJECT_TYPE_QUERY_POOL: return "query pool";
+			case VK_OBJECT_TYPE_SHADER_MODULE: return "shader module";
+			case VK_OBJECT_TYPE_PIPELINE_CACHE: return "pipeline cache";
+			case VK_OBJECT_TYPE_PIPELINE: return "pipeline";
+			case VK_OBJECT_TYPE_DESCRIPTOR_POOL: return "descriptor pool";
+			case VK_OBJECT_TYPE_COMMAND_POOL: return "command pool";
+			case VK_OBJECT_TYPE_SWAPCHAIN_KHR: return "swap chain";
+			default: return std::to_string(type);
+			}
+		}
+		static std::string VkDeviceMemoryReportText() {
+			if (!g_reportActive) return {};
 			std::string text = "; driver report (type, heap):";
-			for (const auto& [key, total] : totals)
-				text += std::format(" {} h{} {} ({:.1f} MiB),", typeName(key.first), key.second, total.count, total.bytes / 1048576.0);
+			for (const auto& total : VkDeviceMemoryReportTotals())
+				text += std::format(" {} h{} {} ({:.1f} MiB),", VkReportTypeName(total.objectType), total.heapIndex, total.count, total.bytes / 1048576.0);
 			return text;
 		}
-		// One line of live memory by site and kind. BASICRHI_MEMORY_DUMP=<file>: also every live allocation, largest first.
-		// A "{n}" in the path is replaced by the report's number, so each report keeps its own files.
-		static void VkLogLiveMemory(VulkanDevice* impl) noexcept {
-			static const char* const names[kAllocSites] = { "root-constant pages", "preprocess pages", "descriptor heaps", "buffers", "textures", "heaps", "imports", "other" };
-			static const char* const kinds[3] = { "device-local", "ReBAR", "system" };
-			static const std::string dumpPattern = [] {
-				char value[512]{};
-				const DWORD n = GetEnvironmentVariableA("BASICRHI_MEMORY_DUMP", value, sizeof(value));
-				return n > 0 && n < sizeof(value) ? std::string(value) : std::string();
-			}();
-			static uint32_t reportNumber = 0;
-			std::string dumpPath = dumpPattern;
-			if (const size_t at = dumpPath.find("{n}"); at != std::string::npos) dumpPath.replace(at, 3, std::format("{:03}", reportNumber));
-			++reportNumber;
-			std::string text;
+		static const char* const kLiveSiteNames[kAllocSites] = { "root-constant pages", "preprocess pages", "descriptor heaps", "buffers", "textures", "heaps", "imports", "other" };
+		static const char* const kLiveKindNames[3] = { "device-local", "ReBAR", "system" };
+		// Every live allocation to dumpPath, largest first, and every live resource with its memory to dumpPath + ".resources.csv".
+		// False when either file could not be written.
+		static bool VkWriteLiveMemoryFiles(VulkanDevice* impl, const std::string& dumpPath) noexcept {
+			const auto& names = kLiveSiteNames;
+			const auto& kinds = kLiveKindNames;
 			std::vector<VkLiveMemory> all;
-			{
+			try {
 				std::scoped_lock lock(g_liveMemoryMutex);
-				for (uint32_t kind = 0; kind < 3; ++kind) {
-					std::string part;
-					uint64_t total = 0;
-					for (uint32_t site = 0; site < kAllocSites; ++site) {
-						total += g_liveSiteBytes[site][kind];
-						if (g_liveSiteCount[site][kind])
-							part += std::format("{}{} {} ({:.1f} MiB)", part.empty() ? "" : ", ", names[site], g_liveSiteCount[site][kind], g_liveSiteBytes[site][kind] / 1048576.0);
-					}
-					if (!part.empty()) text += std::format("; {} {:.1f} MiB: {}", kinds[kind], total / 1048576.0, part);
-				}
-				if (!dumpPath.empty()) {
-					all.reserve(g_liveMemory.size());
-					for (const auto& entry : g_liveMemory) all.push_back(entry.second);
-				}
+				all.reserve(g_liveMemory.size());
+				for (const auto& entry : g_liveMemory) all.push_back(entry.second);
+			} catch (...) {
+				return false;
 			}
-			spdlog::info("BasicRHI Vulkan: live device memory{}{}", text, VkDeviceMemoryReportText());
-			if (dumpPath.empty()) return;
 			std::sort(all.begin(), all.end(), [](const VkLiveMemory& a, const VkLiveMemory& b) { return a.bytes > b.bytes; });
+			bool written = false;
 			if (FILE* file = std::fopen(dumpPath.c_str(), "w")) {
 				std::fprintf(file, "bytes,site,kind,name\n");
 				for (const auto& entry : all)
 					std::fprintf(file, "%llu,%s,%s,%s\n", static_cast<unsigned long long>(entry.bytes), names[entry.site], kinds[entry.kind], entry.name.c_str());
-				std::fclose(file);
+				written = std::fclose(file) == 0;
 			}
 			// Every live resource with its memory: placed ones name what the heaps hold. Aliased resources share memory, so the
 			// memory handle and offset are written too.
-			if (!impl || impl->device == VK_NULL_HANDLE) return;
+			if (!impl || impl->device == VK_NULL_HANDLE) return false;
 			struct Row { uint64_t bytes; uint64_t memory; uint64_t offset; uint32_t site; uint32_t kind; bool image; bool owns; uint32_t width, height, layers, mips, format; std::string name; };
 			std::vector<Row> rows;
 			{
@@ -2159,14 +2150,43 @@ namespace rhi {
 					}
 				}
 			}
-			if (FILE* file = std::fopen((dumpPath + ".resources.csv").c_str(), "w")) {
-				std::fprintf(file, "bytes,memory,offset,site,kind,image,owns,width,height,layers,mips,format,name\n");
-				for (const auto& row : rows)
-					std::fprintf(file, "%llu,%llx,%llu,%s,%s,%d,%d,%u,%u,%u,%u,%u,%s\n", static_cast<unsigned long long>(row.bytes), static_cast<unsigned long long>(row.memory),
-						static_cast<unsigned long long>(row.offset), row.site < kAllocSites ? names[row.site] : "unknown", kinds[row.kind], row.image ? 1 : 0, row.owns ? 1 : 0,
-						row.width, row.height, row.layers, row.mips, row.format, row.name.c_str());
-				std::fclose(file);
+			FILE* file = std::fopen((dumpPath + ".resources.csv").c_str(), "w");
+			if (!file) return false;
+			std::fprintf(file, "bytes,memory,offset,site,kind,image,owns,width,height,layers,mips,format,name\n");
+			for (const auto& row : rows)
+				std::fprintf(file, "%llu,%llx,%llu,%s,%s,%d,%d,%u,%u,%u,%u,%u,%s\n", static_cast<unsigned long long>(row.bytes), static_cast<unsigned long long>(row.memory),
+					static_cast<unsigned long long>(row.offset), row.site < kAllocSites ? names[row.site] : "unknown", kinds[row.kind], row.image ? 1 : 0, row.owns ? 1 : 0,
+					row.width, row.height, row.layers, row.mips, row.format, row.name.c_str());
+			return std::fclose(file) == 0 && written;
+		}
+		// One line of live memory by site and kind. BASICRHI_MEMORY_DUMP=<file>: also every live allocation, largest first.
+		// A "{n}" in the path is replaced by the report's number, so each report keeps its own files.
+		static void VkLogLiveMemory(VulkanDevice* impl) noexcept {
+			static const std::string dumpPattern = [] {
+				char value[512]{};
+				const DWORD n = GetEnvironmentVariableA("BASICRHI_MEMORY_DUMP", value, sizeof(value));
+				return n > 0 && n < sizeof(value) ? std::string(value) : std::string();
+			}();
+			static uint32_t reportNumber = 0;
+			std::string dumpPath = dumpPattern;
+			if (const size_t at = dumpPath.find("{n}"); at != std::string::npos) dumpPath.replace(at, 3, std::format("{:03}", reportNumber));
+			++reportNumber;
+			std::string text;
+			{
+				std::scoped_lock lock(g_liveMemoryMutex);
+				for (uint32_t kind = 0; kind < 3; ++kind) {
+					std::string part;
+					uint64_t total = 0;
+					for (uint32_t site = 0; site < kAllocSites; ++site) {
+						total += g_liveSiteBytes[site][kind];
+						if (g_liveSiteCount[site][kind])
+							part += std::format("{}{} {} ({:.1f} MiB)", part.empty() ? "" : ", ", kLiveSiteNames[site], g_liveSiteCount[site][kind], g_liveSiteBytes[site][kind] / 1048576.0);
+					}
+					if (!part.empty()) text += std::format("; {} {:.1f} MiB: {}", kLiveKindNames[kind], total / 1048576.0, part);
+				}
 			}
+			spdlog::info("BasicRHI Vulkan: live device memory{}{}", text, VkDeviceMemoryReportText());
+			if (!dumpPath.empty()) VkWriteLiveMemoryFiles(impl, dumpPath);
 		}
 		static VkResult VkAllocateDeviceMemory(VulkanDevice* impl, const VkMemoryAllocateInfo* info, VkDeviceMemory* memory) noexcept {
 			const VkAllocationSite site = t_nextAllocationSite;
@@ -13080,6 +13100,14 @@ namespace rhi {
 			impl->loweredModules.path.clear();
 		}
 
+		static Result d_writeLiveMemoryCsv(const Device* device, const char* a_path) noexcept {
+			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
+			if (!impl || !a_path || !*a_path) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			return VkWriteLiveMemoryFiles(impl, a_path) ? Result::Ok : Result::Failed;
+		}
+
 		static Result d_openPipelineCache(Device* device, const char* a_path) noexcept {
 			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
 			if (!impl || impl->device == VK_NULL_HANDLE) {
@@ -15578,6 +15606,39 @@ namespace rhi {
 							out->bytes[site][kind] = g_liveSiteBytes[site][kind];
 							out->allocations[site][kind] = g_liveSiteCount[site][kind];
 						}
+				} break;
+
+				case FeatureInfoStructType::DriverObjects: {
+					if (header->structSize < sizeof(DriverObjectsFeatureInfo)) {
+						RHI_FAIL(Result::InvalidArgument);
+					}
+					// The counts LogDriverObjects logs, and the device memory report's totals where the device was created with it.
+					auto* out = reinterpret_cast<DriverObjectsFeatureInfo*>(header);
+					const auto count = [](const std::atomic<int64_t>& value) { return static_cast<uint64_t>((std::max<int64_t>)(value.load(std::memory_order_relaxed), 0)); };
+					out->counted = true;
+					out->pipelines = count(g_livePipelines);
+					out->commandPools = count(g_liveCommandPools);
+					out->commandBuffers = count(g_liveCommandBuffers);
+					out->queryPools = count(g_liveQueryPools);
+					out->queries = count(g_liveQueries);
+					out->memoryReport = g_reportActive;
+					out->reportEntries = 0;
+					out->reportEntriesLeftOut = 0;
+					try {
+						for (const auto& total : VkDeviceMemoryReportTotals()) {
+							if (out->reportEntries >= DriverObjectsFeatureInfo::kMaxReportEntries) {
+								++out->reportEntriesLeftOut;
+								continue;
+							}
+							auto& entry = out->report[out->reportEntries++];
+							const std::string name = VkReportTypeName(total.objectType);
+							std::snprintf(entry.objectType, sizeof(entry.objectType), "%s", name.c_str());
+							entry.heapIndex = total.heapIndex;
+							entry.count = total.count;
+							entry.bytes = total.bytes;
+						}
+					} catch (...) {
+					}
 				} break;
 
 				case FeatureInfoStructType::FixedFunction: {
@@ -18612,7 +18673,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		20u,
+		21u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -18624,7 +18685,8 @@ namespace rhi {
 		&d_retargetBufferViewRef,
 		&d_hasBufferViewRef,
 		&d_missingRequiredFeatures,
-		&d_setBufferViewRefSlots
+		&d_setBufferViewRefSlots,
+		&d_writeLiveMemoryCsv
 	};
 
 	const QueueVTable g_vkqvt = {
@@ -19993,6 +20055,14 @@ namespace rhi {
 			}), names.end());
 		};
 		(void)removeName;
+
+		// Debug labels without the validation layer: debug utils alone, so labels and object names are on (debugUtilsEnabled).
+		if (ci.enableDebugLabels) {
+			if (VkHasInstanceExtension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
+				appendUniqueName(enabledExtensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+			else
+				spdlog::warn("CreateVulkanDevice: debug labels were asked for, but the instance has no VK_EXT_debug_utils.");
+		}
 
 		// Address binding reports come with crash markers and need a debug utils messenger. Debug utils turned on only for them leaves
 		// object names and labels off.

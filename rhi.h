@@ -3662,6 +3662,8 @@ namespace rhi {
 		Result(*missingRequiredFeatures)(const Device*, const DeviceRequirements&, std::vector<std::string>&) noexcept = nullptr;
 		// abi_version 20: buffer view ref pairs in slots of the client's heap.
 		Result(*setBufferViewRefSlots)(Device*, DescriptorHeapHandle, const BufferViewRefSlotSource&) noexcept = nullptr;
+		// abi_version 21: the live ledger's allocations and the live resources, written to files on demand.
+		Result(*writeLiveMemoryCsv)(const Device*, const char* path) noexcept = nullptr;
 	};
 
 
@@ -3881,6 +3883,20 @@ namespace rhi {
 			LiveMemoryFeatureInfo info{};
 			(void)QueryFeatureInfo(&info.header);
 			return info;
+		}
+		// The driver objects the backend has alive and the driver's own memory by object type (DriverObjectsFeatureInfo).
+		// `counted` is false where the backend does not count them.
+		DriverObjectsFeatureInfo DriverObjectStats() const noexcept {
+			DriverObjectsFeatureInfo info{};
+			(void)QueryFeatureInfo(&info.header);
+			return info;
+		}
+		/**
+		 * @brief Writes every allocation of the live ledger to `path` (CSV: bytes, site, kind, name, largest first) and every live
+		 * resource with its memory to `path` + ".resources.csv". Unsupported where the backend has neither (abi_version 21).
+		 */
+		Result WriteLiveMemoryCsv(const char* path) const noexcept {
+			return vt->abi_version >= 21 && vt->writeLiveMemoryCsv ? vt->writeLiveMemoryCsv(this, path) : Result::Unsupported;
 		}
 		Result SetResidencyPriority(const Span<PageableRef>& resources, ResidencyPriority p) const noexcept { return vt->setResidencyPriority(this, resources, p); }
 		Result QueryVideoMemoryInfo(uint32_t nodeIndex, MemorySegmentGroup segmentGroup, VideoMemoryInfo& out) const noexcept {
@@ -4152,6 +4168,9 @@ namespace rhi {
 		// D3D12: turns on DRED auto-breadcrumbs, breadcrumb context and page-fault reports without the debug layer. The
 		// DRED report is logged on device removal. SARP_D3D12_DRED=0 still turns DRED off.
 		bool enableCrashMarkers = false;
+		// Vulkan: VK_EXT_debug_utils without the validation layer, so command buffers carry the debug labels and objects
+		// their names. Profilers (RGP, Nsight) then show pass names. enableDebug implies it. D3D12 issues its events always.
+		bool enableDebugLabels = false;
 		// D3D12: a borrowed ID3D12DeviceFactory (from ID3D12SDKConfiguration1::CreateDeviceFactory). BasicRHI then creates
 		// the device, the debug layer and the DRED settings through it, instead of through the process's D3D12 runtime.
 		// A DLL host uses it to load an Agility SDK: only an executable can export D3D12SDKVersion. BasicRHI keeps a

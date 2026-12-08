@@ -15,6 +15,7 @@ enum class FeatureInfoStructType : uint64_t {
 	FixedFunction = 11,
 	CommandMemory = 12,
 	LiveMemory = 13,
+	DriverObjects = 14,
 };
 
 struct FeatureInfoHeader {
@@ -267,6 +268,33 @@ struct LiveMemoryFeatureInfo {
     bool counted = false;  // the backend keeps the ledger
     uint64_t bytes[static_cast<uint32_t>(LiveMemorySite::Count)][static_cast<uint32_t>(LiveMemoryKind::Count)]{};
     uint64_t allocations[static_cast<uint32_t>(LiveMemorySite::Count)][static_cast<uint32_t>(LiveMemoryKind::Count)]{};
+};
+
+// Not a capability: the driver objects the backend has alive (Device::DriverObjectStats), and the driver's own memory by object
+// type and heap where the device reports it (Vulkan's VK_EXT_device_memory_report). Process-wide. Zero where a backend does
+// not count them (D3D12): check `counted` and `memoryReport`.
+struct DriverObjectsFeatureInfo {
+    FeatureInfoHeader header{ FeatureInfoStructType::DriverObjects, nullptr, sizeof(DriverObjectsFeatureInfo), 1 };
+
+    bool counted = false;  // the backend counts its driver objects
+    uint64_t pipelines = 0;
+    uint64_t commandPools = 0;
+    uint64_t commandBuffers = 0;
+    uint64_t queryPools = 0;
+    uint64_t queries = 0;
+
+    // The device memory report's live totals, largest first. False where the device was not created with it.
+    bool memoryReport = false;
+    struct ReportEntry {
+        char objectType[24]{};  // "pipeline", "command pool", ... or the VkObjectType value
+        uint32_t heapIndex = 0;
+        uint64_t count = 0;
+        uint64_t bytes = 0;
+    };
+    static constexpr uint32_t kMaxReportEntries = 48;
+    uint32_t reportEntries = 0;
+    uint32_t reportEntriesLeftOut = 0;  // (type, heap) pairs past kMaxReportEntries
+    ReportEntry report[kMaxReportEntries]{};
 };
 
 struct FixedFunctionFeatureInfo {
