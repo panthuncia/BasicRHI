@@ -7039,6 +7039,27 @@ namespace rhi {
 			return value;
 		}
 
+		/** @brief Signals the semaphore from the CPU (vkSignalSemaphore). GPU waits for the value may be submitted before it. */
+		static Result tl_timelineHostSignal(Timeline* timeline, uint64_t value) noexcept {
+			auto* impl = timeline ? static_cast<VulkanDevice*>(timeline->impl) : nullptr;
+			if (!impl) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			const std::lock_guard lock(impl->timelinesMutex);
+			VulkanTimeline* timelineState = VkTimelineState(impl, timeline->GetHandle());
+			if (!timelineState || timelineState->semaphore == VK_NULL_HANDLE) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			VkSemaphoreSignalInfo signal{ VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
+			signal.semaphore = timelineState->semaphore;
+			signal.value = value;
+			if (const VkResult result = vkSignalSemaphore(impl->device, &signal); result != VK_SUCCESS) {
+				RHI_FAIL(ToRHI(result));
+			}
+			timelineState->lastSubmittedSignalValue = (std::max)(timelineState->lastSubmittedSignalValue, value);
+			return Result::Ok;
+		}
+
 		static Result tl_timelineHostWait(Timeline* timeline, const uint64_t value, uint32_t timeoutMs) noexcept {
 			auto* impl = timeline ? static_cast<VulkanDevice*>(timeline->impl) : nullptr;
 			if (!impl) {
@@ -18863,7 +18884,8 @@ namespace rhi {
 		&tl_timelineCompletedValue,
 		&tl_timelineHostWait,
 		&tl_setName,
-		1u
+		2u,
+		&tl_timelineHostSignal
 	};
 
 	const HeapVTable g_vkhevt = {
