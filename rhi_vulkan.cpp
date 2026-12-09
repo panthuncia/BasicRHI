@@ -6208,6 +6208,96 @@ namespace rhi {
 			return buffer;
 		}
 
+		// The submission trace's GPU timing (submittrace::GpuTime). Per queue, a ring of timestamp queries, each with a command
+		// buffer recorded once that resets it and writes it at the bottom of the pipe. A traced submission of n lists takes n + 1
+		// of them, one before each list and one after the last: each mark is when everything before it on the queue finished.
+		// Entries are used again only once the submission that took them completed (the queue's progress timeline) and they
+		// were read. Only q_submit touches these, under submitMutex.
+		struct VkSubmitTimer {
+			static constexpr uint32_t kQueries = 32768;
+			struct Taken {
+				uint64_t serial = 0;
+				uint64_t progress = 0;  // the queue progress value that marks it done; 0 until submitted
+				uint32_t first = 0, count = 0;
+			};
+			bool failed = false;
+			VkQueryPool queries = VK_NULL_HANDLE;
+			VkCommandPool commandPool = VK_NULL_HANDLE;
+			std::vector<VkCommandBuffer> marks;
+			std::deque<Taken> taken;  // oldest first
+			uint32_t next = 0, used = 0;
+		};
+
+		static VkSubmitTimer* VkSubmitTimerFor(VulkanDevice* impl, const VulkanQueueState& queue) noexcept {
+			try {
+				static std::unordered_map<VkQueue, VkSubmitTimer> timers;
+				VkSubmitTimer& timer = timers[queue.queue];
+				if (timer.failed) return nullptr;
+				if (timer.queries != VK_NULL_HANDLE) return &timer;
+				timer.failed = true;
+				if (queue.familyIndex >= impl->queueFamilyProperties.size() || impl->queueFamilyProperties[queue.familyIndex].timestampValidBits == 0) {
+					spdlog::info("BasicRHI submit trace: queue family {} has no timestamps; its submissions are not timed", queue.familyIndex);
+					return nullptr;
+				}
+				VkQueryPoolCreateInfo queryInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+				queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+				queryInfo.queryCount = VkSubmitTimer::kQueries;
+				if (vkCreateQueryPool(impl->device, &queryInfo, nullptr, &timer.queries) != VK_SUCCESS) return nullptr;
+				VkCommandPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+				poolInfo.queueFamilyIndex = queue.familyIndex;
+				if (vkCreateCommandPool(impl->device, &poolInfo, nullptr, &timer.commandPool) != VK_SUCCESS) return nullptr;
+				timer.marks.resize(VkSubmitTimer::kQueries);
+				VkCommandBufferAllocateInfo allocateInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+				allocateInfo.commandPool = timer.commandPool;
+				allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+				allocateInfo.commandBufferCount = VkSubmitTimer::kQueries;
+				if (vkAllocateCommandBuffers(impl->device, &allocateInfo, timer.marks.data()) != VK_SUCCESS) return nullptr;
+				const VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+				for (uint32_t query = 0; query < VkSubmitTimer::kQueries; ++query) {
+					if (vkBeginCommandBuffer(timer.marks[query], &beginInfo) != VK_SUCCESS) return nullptr;
+					vkCmdResetQueryPool(timer.marks[query], timer.queries, query, 1);
+					vkCmdWriteTimestamp(timer.marks[query], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timer.queries, query);
+					if (vkEndCommandBuffer(timer.marks[query]) != VK_SUCCESS) return nullptr;
+				}
+				timer.failed = false;
+				spdlog::info("BasicRHI submit trace: timing queue family {} index {} ({} marks)", queue.familyIndex, queue.queueIndex, VkSubmitTimer::kQueries);
+				return &timer;
+			} catch (...) {
+				return nullptr;
+			}
+		}
+
+		// Reads the marks of the timer's completed submissions, oldest first, into the trace. timelinesMutex must be held.
+		static void VkResolveSubmitTimer(VulkanDevice* impl, const VulkanQueueState& queue, VkSubmitTimer& timer) noexcept {
+			const VulkanTimeline* progress = queue.hasProgress ? VkTimelineState(impl, queue.progress) : nullptr;
+			uint64_t completed = 0;
+			if (!progress || vkGetSemaphoreCounterValue(impl->device, progress->semaphore, &completed) != VK_SUCCESS) return;
+			const double period = static_cast<double>(impl->physicalDeviceProperties.limits.timestampPeriod);
+			try {
+				while (!timer.taken.empty()) {
+					const VkSubmitTimer::Taken taken = timer.taken.front();
+					if (taken.progress != 0) {
+						if (completed < taken.progress) return;
+						submittrace::GpuTime time;
+						time.serial = taken.serial;
+						time.marks.resize(taken.count);
+						bool read = true;
+						for (uint32_t i = 0; i < taken.count && read; ++i)
+							read = vkGetQueryPoolResults(impl->device, timer.queries, (taken.first + i) % VkSubmitTimer::kQueries, 1, sizeof(uint64_t), &time.marks[i],
+								sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+						if (read) {
+							time.begin = time.marks.front();
+							time.end = time.marks.back();
+							submittrace::AddGpuTime(time, period);
+						}
+					}
+					timer.used -= taken.count;
+					timer.taken.pop_front();
+				}
+			} catch (...) {
+			}
+		}
+
 		// Holds the queue hooks' lock. The hooks are read once, so the unlock always matches the lock even when
 		// ShareVulkanDevice publishes new hooks in between.
 		struct VkQueueAccessGuard {
@@ -6371,37 +6461,38 @@ namespace rhi {
 			swapchain.acquireValue = 0;
 		}
 
-		// Acquires the next image. The acquire semaphore is waited on the GPU, in a batch on the queue that presented last:
-		// a semaphore wait made by vkQueueSubmit orders every later submission on that queue, so the host does not wait.
-		// The batch also moves an image used for the first time to PRESENT_SRC, and signals the acquire timeline, which
-		// work on other queues waits on (Swapchain::AcquirePoint).
-		static Result VkAcquireNextSwapchainImage(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
-			if (!impl || impl->device == VK_NULL_HANDLE || swapchain.swapchain == VK_NULL_HANDLE || swapchain.acquireSemaphores.empty()) {
-				RHI_FAIL(Result::InvalidArgument);
+		// The host's part of an acquire: the next image's index, whose acquire semaphore the presentation engine signals. Some WSIs
+		// (NVIDIA's X11 and Xwayland) block here until the presentation engine gives an image back. An acquire still blocked after
+		// 250 ms logs the queues' pending work once, for the first few, then waits on: a stall that long is the presentation engine
+		// holding every image, or the GPU not reaching the presents that would free one.
+		static VkResult VkAcquireImageOnHost(VulkanDevice* impl, VkSwapchainKHR swapchain, VkSemaphore semaphore, uint32_t& imageIndex) noexcept {
+			VkResult result = VkAcquireNextImageKHRHooked(impl->device, swapchain, 250'000'000ull, semaphore, VK_NULL_HANDLE, &imageIndex);
+			if (result != VK_TIMEOUT && result != VK_NOT_READY) return result;
+			static std::atomic<uint32_t> reports{ 0 };
+			if (const uint32_t report = reports.fetch_add(1, std::memory_order_relaxed) + 1; report <= 4) {
+				spdlog::warn("Vulkan swapchain: an acquire is still blocked after 250 ms (report {} of at most 4); the queues' pending work follows", report);
+				VkLogPendingSubmissions(impl, spdlog::level::warn);
 			}
+			return VkAcquireNextImageKHRHooked(impl->device, swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, &imageIndex);
+		}
 
-			const uint32_t slot = swapchain.nextAcquireSlot;
-			if (swapchain.acquireFencePending[slot]) {
-				// Normally long done: the slot was last used imageCount + 1 acquires ago.
-				ZoneScopedN("RHI.Vulkan.AcquireSlotWait");
-				VkResult result = vkWaitForFences(impl->device, 1, &swapchain.acquireFences[slot], VK_TRUE, UINT64_MAX);
-				if (result == VK_SUCCESS) result = vkResetFences(impl->device, 1, &swapchain.acquireFences[slot]);
-				if (result != VK_SUCCESS) return ToRHI(result);
-				swapchain.acquireFencePending[slot] = 0;
-			}
+		// Waits for the next acquire slot's fence: the slot's last acquire batch has finished with its semaphore.
+		static Result VkWaitAcquireSlot(VulkanDevice* impl, VulkanSwapchain& swapchain, uint32_t slot) noexcept {
+			if (!swapchain.acquireFencePending[slot]) return Result::Ok;
+			// Normally long done: the slot was last used imageCount + 1 acquires ago.
+			ZoneScopedN("RHI.Vulkan.AcquireSlotWait");
+			VkResult result = vkWaitForFences(impl->device, 1, &swapchain.acquireFences[slot], VK_TRUE, UINT64_MAX);
+			if (result == VK_SUCCESS) result = vkResetFences(impl->device, 1, &swapchain.acquireFences[slot]);
+			if (result != VK_SUCCESS) return ToRHI(result);
+			swapchain.acquireFencePending[slot] = 0;
+			return Result::Ok;
+		}
 
-			uint32_t imageIndex = 0;
-			const VkResult result = VkAcquireNextImageKHRHooked(
-				impl->device,
-				swapchain.swapchain,
-				UINT64_MAX,
-				swapchain.acquireSemaphores[slot],
-				VK_NULL_HANDLE,
-				&imageIndex);
-			if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-				return ToRHI(result);
-			}
-
+		// The GPU's part of an acquire of image imageIndex through slot (acquired: the host acquire's result). The acquire semaphore
+		// is waited on the GPU, in a batch on the queue that presented last: a semaphore wait made by vkQueueSubmit orders every
+		// later submission on that queue, so the host does not wait. The batch also moves an image used for the first time to
+		// PRESENT_SRC, and signals the acquire timeline, which work on other queues waits on (Swapchain::AcquirePoint).
+		static Result VkSubmitAcquiredImage(VulkanDevice* impl, VulkanSwapchain& swapchain, uint32_t slot, uint32_t imageIndex, VkResult acquired) noexcept {
 			VulkanQueueState* queueState = VkQueueStateForHandle(impl, swapchain.presentQueue);
 			if (!queueState || queueState->queue == VK_NULL_HANDLE) {
 				queueState = VkPrimaryQueueStateForKind(impl, QueueKind::Graphics);
@@ -6486,7 +6577,135 @@ namespace rhi {
 				imageIndex < swapchain.images.size()
 					? reinterpret_cast<uint64_t>(swapchain.images[imageIndex])
 					: 0ull);
-			return ToRHI(result);
+			return ToRHI(acquired);
+		}
+
+		// Acquires the next image on this thread, host and GPU parts.
+		static Result VkAcquireNextSwapchainImage(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
+			if (!impl || impl->device == VK_NULL_HANDLE || swapchain.swapchain == VK_NULL_HANDLE || swapchain.acquireSemaphores.empty()) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			const uint32_t slot = swapchain.nextAcquireSlot;
+			if (const Result slotResult = VkWaitAcquireSlot(impl, swapchain, slot); slotResult != Result::Ok) return slotResult;
+			uint32_t imageIndex = 0;
+			const VkResult acquired = VkAcquireImageOnHost(impl, swapchain.swapchain, swapchain.acquireSemaphores[slot], imageIndex);
+			if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return ToRHI(acquired);
+			return VkSubmitAcquiredImage(impl, swapchain, slot, imageIndex, acquired);
+		}
+
+		// The thread a swapchain's host acquires run on (VulkanSwapchain::acquireWorker). One acquire at a time: Start hands it the
+		// swapchain and semaphore, Wait returns the result. The swapchain is externally synchronized, so nothing else uses it
+		// between a Start and its Wait (VkFinishAcquire comes first in every swapchain operation). In namespace rhi, where
+		// VulkanSwapchain declares it.
+	}  // namespace
+	struct VulkanAcquireWorker {
+			VulkanDevice* impl = nullptr;
+			std::mutex mutex;
+			std::condition_variable condition;
+			bool stop = false, requested = false, done = false;
+			VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+			VkSemaphore semaphore = VK_NULL_HANDLE;
+			VkResult result = VK_SUCCESS;
+			uint32_t imageIndex = 0;
+			std::thread thread;
+
+			explicit VulkanAcquireWorker(VulkanDevice* device) : impl(device) { thread = std::thread([this] { Run(); }); }
+			~VulkanAcquireWorker() {
+				{
+					const std::lock_guard lock(mutex);
+					stop = true;
+				}
+				condition.notify_all();
+				if (thread.joinable()) thread.join();
+			}
+			VulkanAcquireWorker(const VulkanAcquireWorker&) = delete;
+			VulkanAcquireWorker& operator=(const VulkanAcquireWorker&) = delete;
+
+			void Start(VkSwapchainKHR a_swapchain, VkSemaphore a_semaphore) {
+				{
+					const std::lock_guard lock(mutex);
+					swapchain = a_swapchain;
+					semaphore = a_semaphore;
+					done = false;
+					requested = true;
+				}
+				condition.notify_all();
+			}
+			VkResult Wait(uint32_t& a_imageIndex) {
+				std::unique_lock lock(mutex);
+				condition.wait(lock, [this] { return done; });
+				a_imageIndex = imageIndex;
+				return result;
+			}
+
+		private:
+			void Run() {
+#if defined(_WIN32)
+				(void)SetThreadDescription(GetCurrentThread(), L"BasicRHI swapchain acquire");
+#endif
+#if BASICRHI_ENABLE_TRACY_CPU_PROFILING
+				tracy::SetThreadName("BasicRHI swapchain acquire");
+#endif
+				std::unique_lock lock(mutex);
+				for (;;) {
+					condition.wait(lock, [this] { return stop || requested; });
+					if (stop) return;
+					requested = false;
+					const VkSwapchainKHR acquireFrom = swapchain;
+					const VkSemaphore signal = semaphore;
+					lock.unlock();
+					uint32_t index = 0;
+					const VkResult acquired = VkAcquireImageOnHost(impl, acquireFrom, signal, index);
+					lock.lock();
+					result = acquired;
+					imageIndex = index;
+					done = true;
+					condition.notify_all();
+				}
+			}
+		};
+	namespace {
+
+		// Starts the next image's host acquire on the swapchain's acquire thread and returns: the caller goes on to submit work
+		// that does not touch the image. VkFinishAcquire completes it. Falls back to acquiring here when the thread cannot be made.
+		static Result VkStartAcquire(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
+			if (!impl || impl->device == VK_NULL_HANDLE || swapchain.swapchain == VK_NULL_HANDLE || swapchain.acquireSemaphores.empty()) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			const uint32_t slot = swapchain.nextAcquireSlot;
+			if (const Result slotResult = VkWaitAcquireSlot(impl, swapchain, slot); slotResult != Result::Ok) return slotResult;
+			try {
+				if (!swapchain.acquireWorker) swapchain.acquireWorker = std::make_shared<VulkanAcquireWorker>(impl);
+			} catch (...) {
+				return VkAcquireNextSwapchainImage(impl, swapchain);
+			}
+			swapchain.acquireWorker->Start(swapchain.swapchain, swapchain.acquireSemaphores[slot]);
+			swapchain.acquireInFlight = true;
+			return Result::Ok;
+		}
+
+		// Completes the acquire VkStartAcquire started, if any: waits for the host acquire, then submits its GPU batch on this thread,
+		// so the batch reaches the queue after the work submitted meanwhile and before the work that reads the image index. A
+		// failure stays in acquireError for the next present to return instead of presenting; currentImageIndex then keeps its
+		// last value. A suboptimal acquire has its image: the next present shows it, then reports the mode change.
+		static void VkFinishAcquire(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
+			if (!swapchain.acquireInFlight) return;
+			swapchain.acquireInFlight = false;
+			uint32_t imageIndex = 0;
+			VkResult acquired;
+			{
+				ZoneScopedN("RHI.Vulkan.AcquireWait");
+				acquired = swapchain.acquireWorker->Wait(imageIndex);
+			}
+			if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
+				swapchain.acquireError = ToRHI(acquired);
+				return;
+			}
+			const Result submitted = VkSubmitAcquiredImage(impl, swapchain, swapchain.nextAcquireSlot, imageIndex, VK_SUCCESS);
+			if (submitted != Result::Ok)
+				swapchain.acquireError = submitted;
+			else if (acquired == VK_SUBOPTIMAL_KHR)
+				swapchain.acquireSuboptimal = true;
 		}
 
 		static bool VkHasPresentMode(const std::vector<VkPresentModeKHR>& modes, VkPresentModeKHR mode) noexcept {
@@ -6674,6 +6893,11 @@ namespace rhi {
 			if (!impl || impl->device == VK_NULL_HANDLE || impl->physicalDevice == VK_NULL_HANDLE || swapchain.surface == VK_NULL_HANDLE || !impl->swapchainExtensionEnabled) {
 				RHI_FAIL(Result::Unsupported);
 			}
+			// An acquire the acquire thread still holds completes against the old swapchain first. Its result no longer matters:
+			// the new swapchain acquires its own first image below.
+			VkFinishAcquire(impl, swapchain);
+			swapchain.acquireError = Result::Ok;
+			swapchain.acquireSuboptimal = false;
 
 			VkBool32 graphicsPresentSupported = VK_FALSE;
 			const VulkanQueueState* graphicsQueueState = VkPrimaryQueueStateForKind(impl, QueueKind::Graphics);
@@ -7546,6 +7770,34 @@ namespace rhi {
 				commandBuffers.push_back(commandListState->commandBuffer);
 			}
 
+			// The submission trace times the batch on the GPU: a timestamp before its first list and one after its last.
+			const bool traced = submittrace::Enabled();
+			static std::atomic<uint64_t> tracedSerials{ 0 };
+			const uint64_t tracedSerial = traced ? tracedSerials.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+			VkSubmitTimer* timer = traced && signalProgress && !commandBuffers.empty() ? VkSubmitTimerFor(impl, *queueState) : nullptr;
+			if (timer) {
+				VkResolveSubmitTimer(impl, *queueState, *timer);
+				const uint32_t count = static_cast<uint32_t>(commandBuffers.size()) + 1;
+				if (timer->used + count <= VkSubmitTimer::kQueries) {
+					try {
+						std::vector<VkCommandBuffer> marked;
+						marked.reserve(commandBuffers.size() * 2 + 1);
+						for (uint32_t i = 0; i < count; ++i) {
+							marked.push_back(timer->marks[(timer->next + i) % VkSubmitTimer::kQueries]);
+							if (i < commandBuffers.size()) marked.push_back(commandBuffers[i]);
+						}
+						timer->taken.push_back({ tracedSerial, 0, timer->next, count });
+						timer->next = (timer->next + count) % VkSubmitTimer::kQueries;
+						timer->used += count;
+						commandBuffers = std::move(marked);
+					} catch (...) {
+						timer = nullptr;
+					}
+				} else {
+					timer = nullptr;
+				}
+			}
+
 			if (impl->validateBarrierTransitions) {
 				const Result barrierValidationResult = VkValidateAndApplySubmittedBarriers(impl, lists);
 				if (barrierValidationResult != Result::Ok) {
@@ -7627,7 +7879,6 @@ namespace rhi {
 			submitInfo.pSignalSemaphores = signalSemaphores.empty() ? nullptr : signalSemaphores.data();
 
 			Result submitResult = Result::Ok;
-			const bool traced = submittrace::Enabled();
 			const int64_t tracedBegin = traced ? VkTraceNow() : 0;
 			const VulkanDevice::SubmissionHooks* hooks = impl->submissionHooks.load(std::memory_order_acquire);
 			if (hooks && hooks->submit) {
@@ -7708,9 +7959,12 @@ namespace rhi {
 				record.queueKind = queueState->queueIndex;
 				record.queueFamily = queueState->familyIndex;
 				record.thread = static_cast<uint32_t>(GetCurrentThreadId());
+				record.serial = tracedSerial;
 				record.lists.reserve(lists.size);
 				for (uint32_t index = 0; index < lists.size; ++index) {
 					record.lists.push_back(lists.data[index].GetHandle().index | (uint64_t{lists.data[index].GetHandle().generation} << 32));
+					const VulkanCommandList* named = VkCommandListState(impl, lists.data[index].GetHandle());
+					record.names.emplace_back(named ? named->name.data() : "");
 					if (census::Enabled()) {
 						const VulkanCommandList* commandListState = VkCommandListState(impl, lists.data[index].GetHandle());
 						record.labels.push_back(commandListState && commandListState->censusLabelled ? commandListState->censusLabel : std::string());
@@ -7738,6 +7992,7 @@ namespace rhi {
 				if (signalProgress) {
 					++queueState->progressSubmitted;
 					VkTimelineState(impl, queueState->progress)->lastSubmittedSignalValue = queueState->progressSubmitted;
+					if (timer) timer->taken.back().progress = queueState->progressSubmitted;
 					queueState->submitLog.Note("submission", queueState->progressSubmitted, static_cast<uint32_t>(GetCurrentThreadId()), lists.size, submit.waits,
 						submit.signals);
 					for (uint32_t index = 0; index < lists.size; ++index) {
@@ -11294,6 +11549,7 @@ namespace rhi {
 
 		static uint32_t sc_curr(Swapchain* swapchain) noexcept {
 			if (VulkanSwapchain* swapchainState = VkSwapchainState(swapchain)) {
+				VkFinishAcquire(static_cast<VulkanDevice*>(swapchain->impl), *swapchainState);
 				return swapchainState->currentImageIndex;
 			}
 			return 0;
@@ -11339,6 +11595,12 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 
+			// The image this present shows: acquired when its index was read, or here when nobody read it.
+			VkFinishAcquire(impl, *swapchainState);
+			if (const Result acquireError = std::exchange(swapchainState->acquireError, Result::Ok); acquireError != Result::Ok) {
+				return acquireError;
+			}
+			const bool acquiredSuboptimal = std::exchange(swapchainState->acquireSuboptimal, false);
 			VkBarrierProbePoll(impl);
 			{
 				static uint32_t presentsSinceReport = 0;
@@ -11524,11 +11786,14 @@ namespace rhi {
 				return recreateResult == Result::Ok ? Result::ModeChanged : recreateResult;
 			}
 
-			const Result acquireResult = VkAcquireNextSwapchainImage(impl, *swapchainState);
-			if (presentResult == VK_SUBOPTIMAL_KHR && acquireResult == Result::Ok) {
+			// The next image's acquire runs on the acquire thread, so this thread goes on to submit the next frame's work while the
+			// WSI holds the acquire. Its GPU batch reaches the queue at the first read of the image (VkFinishAcquire).
+			const Result acquireResult = VkStartAcquire(impl, *swapchainState);
+			if (acquireResult != Result::Ok) return acquireResult;
+			if (presentResult == VK_SUBOPTIMAL_KHR || acquiredSuboptimal) {
 				RHI_FAIL(Result::ModeChanged);
 			}
-			return acquireResult;
+			return Result::Ok;
 		}
 
 		static Result sc_resizeBuffers(Swapchain* swapchain, uint32_t bufferCount, uint32_t width, uint32_t height, Format newFormat, uint32_t flags) noexcept {
@@ -11656,10 +11921,17 @@ namespace rhi {
 
 		static TimelinePoint sc_acquirePoint(Swapchain* swapchain) noexcept {
 			auto* impl = swapchain ? static_cast<VulkanDevice*>(swapchain->impl) : nullptr;
-			const VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
-			if (!impl || !swapchainState || !swapchainState->hasAcquireTimeline) return {};
+			VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
+			if (!impl || !swapchainState) return {};
+			VkFinishAcquire(impl, *swapchainState);
+			if (!swapchainState->hasAcquireTimeline) return {};
 			const std::lock_guard timelineLock(impl->timelinesMutex);
 			return TimelinePoint{ swapchainState->acquireTimeline, swapchainState->acquireValue };
+		}
+
+		static Format sc_format(Swapchain* swapchain) noexcept {
+			const VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
+			return swapchainState ? swapchainState->rhiFormat : Format::Unknown;
 		}
 
 		static void sc_extent(Swapchain* swapchain, uint32_t* width, uint32_t* height) noexcept {
@@ -14976,6 +15248,9 @@ namespace rhi {
 			}
 
 			if (impl->device != VK_NULL_HANDLE) {
+				// The acquire thread's last acquire is done before the swapchain and its semaphores go.
+				VkFinishAcquire(impl, *swapchainState);
+				swapchainState->acquireWorker.reset();
 				(void)VkWaitDeviceIdle(impl);
 				VkReleaseSwapchainImageHandles(impl, *swapchainState);
 				VkReleaseSwapchainPresentSemaphores(impl, *swapchainState);
@@ -18803,7 +19078,7 @@ namespace rhi {
 		&sc_present,
 		&sc_resizeBuffers,
 		&sc_setName,
-		4u,
+		5u,
 		&sc_caps,
 		&sc_isColorSpaceSupported,
 		&sc_setColorSpace,
@@ -18815,7 +19090,8 @@ namespace rhi {
 		&sc_presentCount,
 		&sc_waitForPresent,
 		&sc_acquirePoint,
-		&sc_extent
+		&sc_extent,
+		&sc_format
 	};
 
 	const ResourceVTable g_vkbuf_rvt = {

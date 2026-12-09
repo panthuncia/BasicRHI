@@ -12936,6 +12936,14 @@ namespace rhi {
 			return {};
 		}
 
+		static Format sc_format(Swapchain* sc) noexcept {
+			auto* s = dx12_detail::SC(sc);
+			if (!s) return Format::Unknown;
+			// DXGI makes the format asked for; the HDR colour spaces fix their own (as sc_setColorSpace does).
+			return s->colorSpace == SwapchainColorSpace::Hdr10St2084 ? Format::R10G10B10A2_UNorm
+				: s->colorSpace == SwapchainColorSpace::ScRgbLinear ? Format::R16G16B16A16_Float
+				: s->sdrFormat;
+		}
 		static void sc_extent(Swapchain* sc, uint32_t* width, uint32_t* height) noexcept {
 			auto* s = dx12_detail::SC(sc);
 			if (width) *width = s ? s->w : 0;
@@ -14131,7 +14139,7 @@ namespace rhi {
 		&sc_present,
 		&sc_resizeBuffers,
 		&sc_setName,
-		4u,
+		5u,
 		&sc_caps,
 		&sc_isColorSpaceSupported,
 		&sc_setColorSpace,
@@ -14143,7 +14151,8 @@ namespace rhi {
 		&sc_presentCount,
 		&sc_waitForPresent,
 		&sc_acquirePoint,
-		&sc_extent };
+		&sc_extent,
+		&sc_format };
 	const ResourceVTable g_buf_rvt = {
 		&buf_map,
 		&buf_unmap,

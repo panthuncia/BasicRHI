@@ -2880,8 +2880,10 @@ namespace rhi {
 	};
 
 	// What a present waits for: the queue that produced the frame and the timeline point its last submission signals. The
-	// wait runs on the GPU. The present goes out on that queue, and the next image's acquire is ordered before later work
-	// on it. Work on any other queue that touches the next back buffer waits on Swapchain::AcquirePoint() first.
+	// wait runs on the GPU. The present goes out on that queue. Vulkan acquires the next image on a thread of its own, so the
+	// present returns without waiting for the presentation engine; the first read of CurrentImageIndex() or AcquirePoint()
+	// (else the next Present) waits for that acquire and orders it before the work that queue receives after the read. Work
+	// on any other queue that touches the next back buffer waits on Swapchain::AcquirePoint() first.
 	struct PresentSyncDesc {
 		Queue queue;
 		TimelinePoint wait{};
@@ -3389,6 +3391,8 @@ namespace rhi {
 		TimelinePoint(*acquirePoint)(Swapchain*) noexcept = nullptr;
 		// abi_version 4.
 		void (*extent)(Swapchain*, uint32_t* width, uint32_t* height) noexcept = nullptr;
+		// abi_version 5.
+		Format(*format)(Swapchain*) noexcept = nullptr;
 	};
 
 	class Swapchain {
@@ -3405,6 +3409,8 @@ namespace rhi {
 		const SwapChainHandle& GetHandle() const noexcept { return handle; }
 
 		inline uint32_t ImageCount() noexcept;
+		/** @brief The image the next Present shows. Vulkan: the first read after a Present waits for the next image's acquire
+		 * (PresentSyncDesc). Read it on the thread that presents. */
 		inline uint32_t CurrentImageIndex() noexcept;
 		//inline ViewHandle RTV(uint32_t i) noexcept;
 		inline ResourceHandle Image(uint32_t i) noexcept;
@@ -3494,6 +3500,16 @@ namespace rhi {
 			if (vt->abi_version < 4 || !vt->extent) return false;
 			vt->extent(this, &width, &height);
 			return true;
+		}
+
+		/**
+		 * @brief The images' format, which can differ from the one asked for: Vulkan takes an 8-bit UNORM format when the
+		 * surface has no SrgbNonlinear entry for the requested one (NVIDIA's X11 at 24-bit depth offers no 10-bit format),
+		 * and the HDR colour spaces fix their own. Read it again after every ResizeBuffers and SetColorSpace. Unknown when
+		 * the backend cannot say.
+		 */
+		Format ImageFormat() noexcept {
+			return vt->abi_version >= 5 && vt->format ? vt->format(this) : Format::Unknown;
 		}
 	private:
 		// A version 2 entry the backend filled in.
@@ -4547,10 +4563,21 @@ namespace rhi {
 			uint32_t thread = 0;               // the submitting thread's id
 			Kind kind = Kind::Submit;
 			std::vector<uint64_t> lists;       // CommandList handles, in submission order
+			std::vector<std::string> names;    // each list's SetName, in the order of lists
+			uint64_t serial = 0;               // a Submit's number, which its GpuTime names; 0 for the other kinds
 			// With the command census on (rhi::census) as well: each list's census label and counts, in the order of lists.
 			std::vector<std::string> labels;
 			std::vector<census::Counts> counts;
 			std::vector<Point> waits, signals;
+		};
+		// When a Submit ran on the GPU: timestamps around and between its lists, in device ticks
+		// (Log::timestampPeriod nanoseconds each). Added once the queue finished the submission, so later than its Record.
+		struct GpuTime {
+			uint64_t serial = 0;
+			uint64_t begin = 0, end = 0;
+			// Every mark: before each list and after the last, each when everything before it on the queue finished. List i
+			// ran from marks[i] to marks[i + 1].
+			std::vector<uint64_t> marks;
 		};
 		struct Calibration {
 			uint64_t gpu = 0;        // the device's timestamp, in its ticks
@@ -4567,6 +4594,8 @@ namespace rhi {
 			std::mutex mutex;
 			std::vector<Record> records;
 			std::vector<Calibration> calibrations;
+			std::vector<GpuTime> gpuTimes;
+			double timestampPeriod = 0.0;  // nanoseconds per device tick; 0 until the backend sets it
 			std::unordered_map<uint32_t, std::string> timelineNames;  // by handle index, as the timelines were made
 		};
 		inline Log& GlobalLog() noexcept {
@@ -4578,6 +4607,15 @@ namespace rhi {
 				auto& log = GlobalLog();
 				std::scoped_lock lock(log.mutex);
 				log.records.push_back(std::move(record));
+			} catch (...) {
+			}
+		}
+		inline void AddGpuTime(const GpuTime& time, double period) noexcept {
+			try {
+				auto& log = GlobalLog();
+				std::scoped_lock lock(log.mutex);
+				log.gpuTimes.push_back(time);
+				log.timestampPeriod = period;
 			} catch (...) {
 			}
 		}
@@ -4604,6 +4642,15 @@ namespace rhi {
 			std::scoped_lock lock(log.mutex);
 			records = std::exchange(log.records, {});
 			calibrations = std::exchange(log.calibrations, {});
+		}
+		// As Take, with the GPU times since the last call and the device's tick length.
+		inline void Take(std::vector<Record>& records, std::vector<Calibration>& calibrations, std::vector<GpuTime>& gpuTimes, double& timestampPeriod) {
+			auto& log = GlobalLog();
+			std::scoped_lock lock(log.mutex);
+			records = std::exchange(log.records, {});
+			calibrations = std::exchange(log.calibrations, {});
+			gpuTimes = std::exchange(log.gpuTimes, {});
+			timestampPeriod = log.timestampPeriod;
 		}
 		inline std::unordered_map<uint32_t, std::string> TimelineNames() {
 			auto& log = GlobalLog();

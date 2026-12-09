@@ -350,6 +350,9 @@ namespace rhi {
 		std::vector<VulkanImageViewSlot> imageViewSlots;
 	};
 
+	// A swapchain's acquire thread (rhi_vulkan.cpp).
+	struct VulkanAcquireWorker;
+
 	struct VulkanSwapchain {
 		VkSurfaceKHR surface = VK_NULL_HANDLE;
 		VkSwapchainKHR swapchain = VK_NULL_HANDLE;
@@ -362,6 +365,15 @@ namespace rhi {
 		uint32_t height = 0;
 		uint32_t imageCount = 0;
 		uint32_t currentImageIndex = 0;
+		// The thread a present hands the next image's host acquire to (VkStartAcquire); made at the first present. Shared because
+		// the registry copies its objects; one swapchain owns it.
+		std::shared_ptr<VulkanAcquireWorker> acquireWorker;
+		// A host acquire is running on acquireWorker; VkFinishAcquire completes it.
+		bool acquireInFlight = false;
+		// The last acquire failed: the next present returns this without presenting.
+		Result acquireError = Result::Ok;
+		// The last acquire was suboptimal: the next present shows its image, then returns ModeChanged.
+		bool acquireSuboptimal = false;
 		bool allowTearing = false;
 		// SwapchainDesc::presentationLayer: no pNext chains, no present mode switch, destroy before create.
 		bool presentationLayer = false;
