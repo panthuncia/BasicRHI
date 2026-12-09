@@ -198,6 +198,10 @@ struct ResourceAllocationFeatureInfo {
     FeatureInfoHeader header{ FeatureInfoStructType::ResourceAllocation, nullptr, sizeof(ResourceAllocationFeatureInfo), 1 };
 
     bool gpuUploadHeapSupported = false;     // D3D12_OPTIONS16
+    // The size of the memory heap that HeapType::GPUUpload allocations come from, 0 when there is none. With resizable BAR
+    // it is about all of video memory. Without it, Vulkan devices still expose a BAR window of 256 MB or less, and
+    // GPUUpload allocations are placed there; D3D12 has no GPU upload heap then.
+    uint64_t gpuUploadHeapBytes = 0;
     bool tightAlignmentSupported = false;    // D3D12_TIGHT_ALIGNMENT tier >= 1
 
     bool createNotZeroedHeapSupported = false; // "heap flag create_not_zeroed" proxy (D3D12MA-style)

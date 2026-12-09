@@ -3886,6 +3886,11 @@ namespace rhi {
 					auto* out = reinterpret_cast<ResourceAllocationFeatureInfo*>(h);
 
 					out->gpuUploadHeapSupported = gpuUploadHeapSupported;
+					// A GPU upload heap is video memory the CPU can map, all of it (D3D12 needs resizable BAR for it).
+					out->gpuUploadHeapBytes = 0;
+					DXGI_ADAPTER_DESC3 adapterDesc{};
+					if (gpuUploadHeapSupported && impl->adapter && SUCCEEDED(impl->adapter->GetDesc3(&adapterDesc)))
+						out->gpuUploadHeapBytes = adapterDesc.DedicatedVideoMemory;
 					out->tightAlignmentSupported = tightAlignmentSupported;
 					out->createNotZeroedHeapSupported = createNotZeroedSupported;
 					// Small buffers are packed when placed (Dx12Packs), so the allocator places them like any other resource. A committed
@@ -3893,9 +3898,9 @@ namespace rhi {
 					out->committedSmallBuffersPacked = false;
 					static std::atomic_flag logged;
 					if (!logged.test_and_set())
-						spdlog::info("DX12 resource allocation: tight alignment {}, GPU upload heaps {}; buffers up to {} KiB are packed at {}-byte starts",
+						spdlog::info("DX12 resource allocation: tight alignment {}, GPU upload heaps {} ({} MB); buffers up to {} KiB are packed at {}-byte starts",
 							tightAlignmentSupported ? "supported" : "not supported", gpuUploadHeapSupported ? "supported" : "not supported",
-							kPackedBufferMaxBytes / 1024, kPackedBufferAlignment);
+							out->gpuUploadHeapBytes >> 20, kPackedBufferMaxBytes / 1024, kPackedBufferAlignment);
 				} break;
 				case FeatureInfoStructType::WorkGraphs: {
 					if (h->structSize < sizeof(WorkGraphFeatureInfo)) return Result::InvalidArgument;

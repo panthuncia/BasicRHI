@@ -15600,6 +15600,8 @@ namespace rhi {
 			bool hasDeviceLocalHeap = false;
 			bool hasHostOnlyHeap = false;
 			bool hostCoherentDeviceLocal = false;
+			// The heap of the type GPUUpload allocations take first (VkFindMemoryTypeIndex's preferred flags, in type order).
+			uint64_t gpuUploadHeapBytes = 0;
 			for (uint32_t heapIndex = 0; heapIndex < impl->memoryProperties.memoryHeapCount; ++heapIndex) {
 				if ((impl->memoryProperties.memoryHeaps[heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
 					hasDeviceLocalHeap = true;
@@ -15626,6 +15628,9 @@ namespace rhi {
 				if ((type.propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
 					== (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
 					hostCoherentDeviceLocal = true;
+					if (gpuUploadHeapBytes == 0 && (type.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+						gpuUploadHeapBytes = impl->memoryProperties.memoryHeaps[heapIndex].size;
+					}
 				}
 			}
 
@@ -15818,6 +15823,7 @@ namespace rhi {
 
 					auto* out = reinterpret_cast<ResourceAllocationFeatureInfo*>(header);
 					out->gpuUploadHeapSupported = hostCoherentDeviceLocal;
+					out->gpuUploadHeapBytes = gpuUploadHeapBytes;
 					out->tightAlignmentSupported = false;
 					out->createNotZeroedHeapSupported = false;
 					out->committedSmallBuffersPacked = false;  // each committed buffer is a vkAllocateMemory of its own
