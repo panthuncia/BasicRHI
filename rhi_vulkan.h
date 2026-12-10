@@ -473,6 +473,9 @@ namespace rhi {
 		bool dynamicStencilReference = false; // the stencil reference is dynamic state (stencil test on)
 		bool dynamicBlendConstants = false;  // the blend constants are dynamic state (a blend reads them)
 		VkShaderStageFlags shaderStages = 0; // stages the pipeline contains
+		// With crash markers on, the pipeline's label (set_pipeline_statistics_label): a bind writes a marker with it, so a device
+		// lost inside a pass names the last pipeline the GPU began. Empty otherwise.
+		std::string crashMarkerName;
 	};
 
 	struct VulkanAccelerationStructure {
@@ -792,7 +795,10 @@ namespace rhi {
 		// acceleration structures.
 		bool uniformBuffers = false;
 		bool accelerationStructures = false;
-		uint32_t resourceCapacity = 0;        // descriptors of set 0: the largest shader-visible resource heap (the chosen capacity)
+		// Fragment modules that read the resource heap get a dead storage buffer read (LoweringTarget::fragmentHeapStorageUse), for
+		// AMD's GCN legacy driver.
+		bool fragmentHeapStorageUse = false;
+		uint32_t resourceCapacity = 0;       // descriptors of set 0: the largest shader-visible resource heap (the chosen capacity)
 		uint32_t samplerCapacity = 0;         // the largest shader-visible sampler heap's caller samplers (the chosen capacity)
 		uint32_t staticSamplerCapacity = 0;   // the static-sampler tail past samplerCapacity
 		uint64_t resourceStride = 0;          // bytes between consecutive elements (vkGetDescriptorSetLayoutSizeEXT)

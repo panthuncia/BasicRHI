@@ -9679,6 +9679,7 @@ namespace rhi {
 				commandListState->boundPipeline.generation == pipeline.generation) {
 				return;
 			}
+			if (!pipelineState->crashMarkerName.empty()) VkWriteCrashMarker(impl, *commandListState, pipelineState->crashMarkerName);
 			VkCmdBindPipelineHooked(commandListState->commandBuffer, pipelineState->bindPoint, pipelineState->pipeline);
 			commandListState->boundPipeline = pipeline;
 			commandListState->boundPipelineRecorded = true;
@@ -9805,7 +9806,18 @@ namespace rhi {
 			vkCmdBindIndexBuffer(commandListState->commandBuffer, resource->buffer, view.offset, VkIndexTypeForFormat(view.format));
 		}
 
+		// BASICRHI_VK_CRASH_MARKER_DRAWS=1, with crash markers on: a native marker per draw, named by its arguments, so a device lost
+		// inside one pipeline's draws names the draw.
+		static void VkDrawCrashMarker(CommandList* commandList, const char* text) noexcept {
+			static const bool requested = [] { const char* value = std::getenv("BASICRHI_VK_CRASH_MARKER_DRAWS"); return value && std::strcmp(value, "1") == 0; }();
+			if (!requested) return;
+			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
+			VulkanCommandList* state = VkCommandListState(commandList);
+			if (impl && state && state->isRecording) VkWriteCrashMarker(impl, *state, text);
+		}
+
 		static void VkDetailedCheckpoint(CommandList* commandList, const char* text) noexcept {
+			VkDrawCrashMarker(commandList, text);
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			if (!impl || !impl->detailedCheckpoints || !impl->setCheckpoint || !impl->registerCheckpoint) return;
 			if (auto* state = VkCommandListState(commandList); state && state->commandBuffer && state->isRecording)
@@ -9816,7 +9828,7 @@ namespace rhi {
 		static void cl_draw(CommandList* commandList, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) noexcept {
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
 			if (commandListState && commandListState->isRecording) {
-				if (auto* impl = static_cast<VulkanDevice*>(commandList->impl); impl && impl->detailedCheckpoints) {
+				if (auto* impl = static_cast<VulkanDevice*>(commandList->impl); impl && (impl->detailedCheckpoints || impl->crashMarkers.enabled)) {
 					char marker[160]{};
 					std::snprintf(marker, sizeof(marker), "ORG Draw v=%u i=%u first=%u firstInstance=%u", vertexCount, instanceCount, firstVertex, firstInstance);
 					VkDetailedCheckpoint(commandList, marker);
@@ -9829,7 +9841,7 @@ namespace rhi {
 		static void cl_drawIndexed(CommandList* commandList, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) noexcept {
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
 			if (commandListState && commandListState->isRecording) {
-				if (auto* impl = static_cast<VulkanDevice*>(commandList->impl); impl && impl->detailedCheckpoints) {
+				if (auto* impl = static_cast<VulkanDevice*>(commandList->impl); impl && (impl->detailedCheckpoints || impl->crashMarkers.enabled)) {
 					char marker[160]{};
 					std::snprintf(marker, sizeof(marker), "ORG DrawIndexed n=%u i=%u first=%u base=%d firstInstance=%u", indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 					VkDetailedCheckpoint(commandList, marker);
@@ -10596,7 +10608,7 @@ namespace rhi {
 			}
 
 			const uint32_t stride = signatureState->byteStride;
-			if (impl->detailedCheckpoints) {
+			if (impl->detailedCheckpoints || impl->crashMarkers.enabled) {
 				char marker[160]{};
 				std::snprintf(marker, sizeof(marker), "ORG ExecuteIndirect arg=%p off=%llu bytes=%llu count=%p countOff=%llu max=%u stride=%u",
 					static_cast<const void*>(argumentResource->buffer), static_cast<unsigned long long>(argumentOffset),
@@ -11975,6 +11987,8 @@ namespace rhi {
 			// Heap CBVs are storage buffers wherever the resource heap holds no uniform buffers (VulkanDescriptorBufferModel::
 			// uniformBuffers): always in the descriptor-sets model, and on devices whose uniform buffer limits are below the capacity.
 			target.cbvAsStorageBuffer = !impl->descriptorBuffer.uniformBuffers;
+			// The driver's fragment-stage heap workaround (VkEvaluateBindingModels): one mutable binding only, so not the sets model.
+			target.fragmentHeapStorageUse = impl->descriptorBuffer.fragmentHeapStorageUse;
 			// Descriptor-sets model: one binding per kind in set 0 (VulkanDescriptorSetsModel::kBinding). Uniform buffers have no
 			// binding there, so theirs (6) is past the last.
 			if (VkDescriptorSetsModel(impl)) {
@@ -12014,6 +12028,7 @@ namespace rhi {
 			hash.AddValue(static_cast<uint64_t>(target.staticSamplerElements.size()));
 			hash.Add(target.staticSamplerElements.data(), target.staticSamplerElements.size_bytes());
 			hash.AddValue(target.perType); hash.AddValue(target.kindBindings); hash.AddValue(target.cbvAsStorageBuffer);
+			hash.AddValue(target.fragmentHeapStorageUse);
 		}
 
 		template<class Hasher>
@@ -12140,8 +12155,10 @@ namespace rhi {
 				const bool loweredOk = vulkan_binding::LowerForDescriptorBuffer(input, plan, stage, target, lowered, error, entryPoint);
 				if (!dumpDirectory.empty()) {
 					static std::atomic<uint32_t> dumpIndex{ 0 };
-					std::string fileStem = std::format("{}/{:05}_{}_{:x}", dumpDirectory, dumpIndex.fetch_add(1, std::memory_order_relaxed), name,
-						static_cast<uint32_t>(stage));
+					// The pipeline's label too, when the module has its own name: a shader is found by the pipeline that uses it.
+					const char* label = name != t_pipelineStatisticsLabel && t_pipelineStatisticsLabel ? t_pipelineStatisticsLabel : "";
+					std::string fileStem = std::format("{}/{:05}_{}_{:x}{}{}", dumpDirectory, dumpIndex.fetch_add(1, std::memory_order_relaxed), name,
+						static_cast<uint32_t>(stage), *label ? "_" : "", label);
 					for (size_t c = dumpDirectory.size() + 1; c < fileStem.size(); ++c) {
 						if (!std::isalnum(static_cast<unsigned char>(fileStem[c])) && fileStem[c] != '_') fileStem[c] = '_';
 					}
@@ -14717,7 +14734,9 @@ namespace rhi {
 				for (const VkPipelineShaderStageCreateInfo& stage : shaderStages) {
 					graphicsPipelineState.shaderStages |= stage.stage;
 				}
-				const PipelineHandle handle = impl->pipelines.alloc(graphicsPipelineState);
+				if (impl->crashMarkers.enabled && t_pipelineStatisticsLabel)
+					graphicsPipelineState.crashMarkerName = std::string("bind: ") + t_pipelineStatisticsLabel;
+				const PipelineHandle handle = impl->pipelines.alloc(std::move(graphicsPipelineState));
 				Pipeline pipelineObject(handle);
 				pipelineObject.impl = impl;
 				pipelineObject.vt = &g_vkpsovt;
@@ -19440,6 +19459,7 @@ namespace rhi {
 		vulkan::BindingModelReport report;
 		bool uniformBuffers = false;          // uniform buffers in the resource heap's mutable list (else CBVs are storage buffers)
 		bool accelerationStructures = false;  // acceleration structures in it
+		bool fragmentHeapStorageUse = false;  // LoweringTarget::fragmentHeapStorageUse, for the driver
 		// The device's descriptor counts for the descriptor-buffer model (every listed type's limits, the ranges), before the
 		// preferred capacities: the post-device check measures the real stride against them, the sampler tail fits in the rest.
 		uint32_t bufferResourceLimit = 0;
@@ -19625,6 +19645,20 @@ namespace rhi {
 				if (evaluation.uniformBuffers) {
 					resourceLimit = (std::min)(resourceLimit, uniformLimit);
 				}
+			}
+			// AMD's proprietary driver before 2.0.353 (the GCN legacy branch that Vega and Polaris stay on; 2.0.279 seen) fails
+			// vkCreateGraphicsPipelines with VK_ERROR_UNKNOWN when the vertex stage reads the mutable resource heap as storage buffers
+			// and the fragment stage reads the heap, but never as a storage buffer (only uniform buffers or images). 2.0.353 builds the
+			// same modules. The lowering gives such fragment modules a dead storage buffer read (LoweringTarget::fragmentHeapStorageUse).
+			// BASICRHI_VK_FRAGMENT_HEAP_STORAGE_USE=1 or 0 forces it on or off.
+			{
+				const char* forced = std::getenv("BASICRHI_VK_FRAGMENT_HEAP_STORAGE_USE");
+				const bool affected = vulkan12 && properties12.driverID == VK_DRIVER_ID_AMD_PROPRIETARY &&
+				                      properties.driverVersion < VK_MAKE_API_VERSION(0, 2, 0, 353);
+				evaluation.fragmentHeapStorageUse = forced && *forced ? std::strcmp(forced, "0") != 0 : affected;
+				checks.push_back(std::format("{}: fragment stages read the heap as a storage buffer: {} (driver {}.{}.{}{})", kBuffer,
+					evaluation.fragmentHeapStorageUse ? "yes" : "no", VK_API_VERSION_MAJOR(properties.driverVersion), VK_API_VERSION_MINOR(properties.driverVersion),
+					VK_API_VERSION_PATCH(properties.driverVersion), forced && *forced ? ", BASICRHI_VK_FRAGMENT_HEAP_STORAGE_USE" : affected ? ", AMD before 2.0.353" : ""));
 			}
 
 			// Descriptor buffer ranges and address spaces, estimating a mutable element as the largest listed type (the device's
@@ -19915,6 +19949,7 @@ namespace rhi {
 		}
 		model.uniformBuffers = evaluation.uniformBuffers;
 		model.accelerationStructures = evaluation.accelerationStructures && impl->accelerationStructureEnabled;
+		model.fragmentHeapStorageUse = evaluation.fragmentHeapStorageUse;
 		std::vector<VkDescriptorType> mutableTypes = {
 			VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
 			VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER };

@@ -50,6 +50,11 @@ namespace rhi::vulkan_binding {
 		// offsets and strides), for a heap whose model has no uniform buffers: the per-type layout, or a device whose uniform
 		// buffer limits are below the heap's capacity. Register-bound cbuffers keep their push or device-address paths.
 		bool cbvAsStorageBuffer = false;
+		// A fragment module that reads the mutable heap binding (not perType) but never as a storage buffer gets a NonWritable
+		// storage buffer alias of the binding and one load through it whose result is unused. AMD's GCN legacy driver fails a
+		// pipeline whose vertex stage reads the heap as storage buffers and whose fragment stage reads it only as other kinds;
+		// the dead load satisfies it and is dropped when the driver compiles the stage.
+		bool fragmentHeapStorageUse = false;
 	};
 
 	// Lowers one stage's module. False (and a message in a_error) when the module cannot be lowered: a binding the plan does not
