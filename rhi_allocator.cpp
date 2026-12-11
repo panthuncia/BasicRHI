@@ -5503,6 +5503,10 @@ Synchronized internally with a mutex.
             Allocation** pAllocations);
 
         void Free(Allocation* hAllocation);
+        // Adds this vector's blocks to the census.
+        void AddBlockCensus(BlockCensus& inoutCensus);
+        // Frees every block with no allocation, the hysteresis block included, down to the minimum block count.
+        ReleasedBlocks ReleaseEmptyBlocks();
 
         Result CreateResource(
             UINT64 size,
@@ -5920,6 +5924,23 @@ Synchronized internally with a mutex.
             return SupportsResourceHeapTier2() ? 4 : 12;
         }
         BlockVector** GetDefaultPools() { return m_BlockVectors; }
+        // Calls f(BlockVector&, UINT memorySegmentGroup) for every default and custom pool's block vector. Holds each heap type's
+        // pool list lock while it walks that list.
+        template <class F>
+        void ForEachBlockVector(F&& f)
+        {
+            for (UINT i = 0; i < GetDefaultPoolCount(); ++i)
+                if (BlockVector* const pBlockVector = m_BlockVectors[i])
+                    f(*pBlockVector, HeapPropertiesToMemorySegmentGroup(pBlockVector->GetHeapProperties()));
+            for (size_t heapTypeIndex = 0; heapTypeIndex < HEAP_TYPE_COUNT; ++heapTypeIndex)
+            {
+                MutexLockRead lock(m_PoolsMutex[heapTypeIndex], m_UseMutex);
+                PoolList& poolList = m_Pools[heapTypeIndex];
+                for (PoolPimpl* pool = poolList.Front(); pool != NULL; pool = poolList.GetNext(pool))
+                    if (BlockVector* const pBlockVector = pool->GetBlockVector())
+                        f(*pBlockVector, HeapPropertiesToMemorySegmentGroup(HeapProperties{ pool->GetDesc().heapType }));
+            }
+        }
 
         Result Init(const AllocatorDesc& desc);
         bool HeapFlagsFulfillResourceHeapTier(HeapFlags flags) const;
@@ -8087,6 +8108,55 @@ Synchronized internally with a mutex.
         }
     }
 
+    void BlockVector::AddBlockCensus(BlockCensus& inoutCensus)
+    {
+        MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+        for (const NormalBlock* const pBlock : m_Blocks)
+        {
+            const UINT64 size = pBlock->m_pMetadata->GetSize();
+            const UINT64 freeSize = pBlock->m_pMetadata->GetSumFreeSize();
+            ++inoutCensus.blocks;
+            inoutCensus.blockBytes += size;
+            inoutCensus.usedBytes += size - freeSize;
+            if (pBlock->m_pMetadata->IsEmpty())
+            {
+                ++inoutCensus.emptyBlocks;
+                inoutCensus.emptyBytes += size;
+            }
+            DetailedStatistics stats{};
+            pBlock->m_pMetadata->AddDetailedStatistics(stats);
+            inoutCensus.largestFreeRange = D3D12MA_MAX(inoutCensus.largestFreeRange, stats.unusedRangeSizeMax);
+        }
+    }
+
+    ReleasedBlocks BlockVector::ReleaseEmptyBlocks()
+    {
+        ReleasedBlocks released{};
+        Vector<NormalBlock*> toDelete(m_hAllocator->GetAllocs());
+        {
+            MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+            // The blocks are sorted by free space, so the empty ones are at the end.
+            for (size_t i = m_Blocks.size(); i-- > 0 && m_Blocks.size() > m_MinBlockCount;)
+            {
+                NormalBlock* const pBlock = m_Blocks[i];
+                if (!pBlock->m_pMetadata->IsEmpty())
+                    continue;
+                released.bytes += pBlock->m_pMetadata->GetSize();
+                ++released.blocks;
+                toDelete.push_back(pBlock);
+                m_Blocks.remove(i);
+            }
+            m_HasEmptyBlock = false;
+            for (const NormalBlock* const pBlock : m_Blocks)
+                if (pBlock->m_pMetadata->IsEmpty())
+                    m_HasEmptyBlock = true;
+        }
+        // Outside the lock, as Free does.
+        for (NormalBlock* const pBlock : toDelete)
+            D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+        return released;
+    }
+
     Result BlockVector::CreateResource(
         UINT64 size,
         UINT64 alignment,
@@ -9683,6 +9753,35 @@ Synchronized internally with a mutex.
     void Allocator::SetBudgetLimit(MemorySegmentGroup segmentGroup, uint64_t bytes) noexcept
     {
         m_Pimpl->m_Budget.SetBudgetLimit(segmentGroup, bytes);
+    }
+
+    void Allocator::RefreshBudget() noexcept
+    {
+        (void)m_Pimpl->UpdateD3D12Budget();
+    }
+
+    void Allocator::GetBlockCensus(BlockCensus census[2]) noexcept
+    {
+        census[0] = {};
+        census[1] = {};
+        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, UINT group) {
+            if (group < 2)
+                vector.AddBlockCensus(census[group]);
+        });
+    }
+
+    ReleasedBlocks Allocator::ReleaseEmptyBlocks(MemorySegmentGroup segmentGroup) noexcept
+    {
+        ReleasedBlocks released{};
+        const UINT wanted = static_cast<UINT>(segmentGroup);
+        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, UINT group) {
+            if (group != wanted)
+                return;
+            const ReleasedBlocks freed = vector.ReleaseEmptyBlocks();
+            released.blocks += freed.blocks;
+            released.bytes += freed.bytes;
+        });
+        return released;
     }
 
     Result Allocator::CreateAliasingResource(

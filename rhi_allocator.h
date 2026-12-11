@@ -154,6 +154,25 @@ namespace rhi::ma
         uint64_t budgetBytes = 0;
     };
 
+    /** \brief The blocks of one memory segment group, default and custom pools together. Dedicated (committed) allocations
+    are not blocks and are not counted. */
+    struct BlockCensus
+    {
+        uint32_t blocks = 0;
+        uint64_t blockBytes = 0;
+        uint64_t usedBytes = 0;        // what the blocks' allocations take
+        uint32_t emptyBlocks = 0;      // blocks with no allocation
+        uint64_t emptyBytes = 0;
+        uint64_t largestFreeRange = 0; // the largest free range in any block
+    };
+
+    /** \brief Blocks freed by Allocator::ReleaseEmptyBlocks. */
+    struct ReleasedBlocks
+    {
+        uint32_t blocks = 0;
+        uint64_t bytes = 0;
+    };
+
     // ---------------- Forward declarations ----------------
     class Allocator; struct AllocatorVTable;
     class Pool;      struct PoolVTable;
@@ -799,6 +818,16 @@ namespace rhi::ma
         /** \brief For testing: caps the budget the allocator sees for a segment group (0 removes the cap), so the
         WithinBudget and spillable decisions behave as on a smaller GPU. */
         void SetBudgetLimit(MemorySegmentGroup segmentGroup, uint64_t bytes) noexcept;
+        /** \brief Fetches the device's usage and budget now. GetBudget otherwise reuses the last fetch until 30 allocator
+        operations have passed, so with no allocations it does not see a budget that changed. */
+        void RefreshBudget() noexcept;
+        /** \brief The blocks of each segment group (index 0 local, 1 non-local), default and custom pools. Any thread. */
+        void GetBlockCensus(BlockCensus census[2]) noexcept;
+        /** \brief Frees every block of the segment group that has no allocation, in the default and custom pools, including
+        the empty block each keeps to avoid freeing and creating blocks in turn, down to each pool's minimum block count. An
+        empty block holds nothing the GPU can use. The caller makes sure no defragmentation context is open (its passes keep
+        block indices). Any thread. */
+        ReleasedBlocks ReleaseEmptyBlocks(MemorySegmentGroup segmentGroup) noexcept;
 
         AllocatorPimpl* m_Pimpl{};
 
