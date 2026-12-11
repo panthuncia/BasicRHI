@@ -406,14 +406,20 @@ namespace rhi::ma
         CopyRetain = 3
     };
 
-    /** heapsFreed and bytesFreed count only the blocks EndPass frees itself. A block emptied by CopyRetain is freed
-    later, when its last retained allocation goes, and is not counted here. */
+    /** heapsFreed and bytesFreed count only the blocks EndPass and FinishMove free themselves. A block emptied by
+    CopyRetain is freed later, when its last retained allocation goes, and is not counted here.
+
+    The planning figures time BeginPass's hold of each block vector's write lock, which blocks every allocation and
+    free in that vector: the longest single hold and the sum, over planningPasses BeginPass calls. */
     struct DefragmentationStats
     {
         uint64_t bytesMoved = 0;
         uint64_t bytesFreed = 0;
         uint32_t allocationsMoved = 0;
         uint32_t heapsFreed = 0;
+        uint64_t planningLockMaxMicros = 0;
+        uint64_t planningLockTotalMicros = 0;
+        uint32_t planningPasses = 0;
     };
 
     // ---------------- Virtual allocator ----------------
@@ -690,7 +696,8 @@ namespace rhi::ma
         DefragmentationMove* pMoves;
         /** rief Caller-owned array of at least `moveCount` elements, set before DefragmentationContext::EndPass().
 
-        Needed when any move uses DefragmentationMoveOperation::CopyRetain; EndPass fails with InvalidArgument and
+        Needed when any move EndPass finishes uses DefragmentationMoveOperation::CopyRetain (a move FinishMove finished
+        does not count); EndPass fails with InvalidArgument and
         changes nothing otherwise. For a CopyRetain move at index i, EndPass stores the old resource and range in
         element i. Other elements are left as they are. Dropping an element frees its range, and its block when the
         block is empty then, by the block vector's usual empty-block rule. BeginPass does not touch it.
@@ -723,6 +730,14 @@ namespace rhi::ma
         ~DefragmentationContext();
 
         rhi::Result BeginPass(DefragmentationPassMoveInfo* outInfo) noexcept;
+        /** Finishes the pass's move at index now, with operation, instead of at EndPass, so a caller can finish moves
+        one at a time as each is ready. The operations mean what they mean at EndPass. With CopyRetain, retained receives
+        the old resource and range (required then; ignored otherwise). The move then counts as finished: EndPass skips
+        it and its pRetained element, and a second FinishMove of it fails. InvalidArgument, changing nothing, for an
+        index outside the pass, a finished move, or CopyRetain without retained. */
+        rhi::Result FinishMove(DefragmentationPassMoveInfo* inOutInfo, uint32_t index, DefragmentationMoveOperation operation,
+            AllocationPtr* retained = nullptr) noexcept;
+        /** Finishes every move FinishMove has not, each with its operation, and ends the pass. */
         rhi::Result EndPass(DefragmentationPassMoveInfo* inOutInfo) noexcept;
 
         void GetStats(DefragmentationStats* s) noexcept;

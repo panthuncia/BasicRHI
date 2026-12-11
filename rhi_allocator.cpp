@@ -30,6 +30,7 @@
 #include <combaseapi.h>
 #endif
 #include <cstring>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -5301,6 +5302,10 @@ namespace rhi::ma {
     {
     public:
         BlockMetadata* m_pMetadata;
+        // Open defragmentation moves with their source or destination in this block: counted from BeginPass until
+        // the move finishes (FinishMove or EndPass). Under the block vector's mutex. A block with open moves is
+        // never freed, so a pass's allocation pointers stay valid while other blocks come and go.
+        UINT32 m_OpenMoves = 0;
 
         NormalBlock(
             AllocatorPimpl* allocator,
@@ -5489,6 +5494,9 @@ Synchronized internally with a mutex.
         [[nodiscard]] size_t GetBlockCount() const { return m_Blocks.size(); }
         // To be used only while the m_Mutex is locked. Used during defragmentation.
         [[nodiscard]] NormalBlock* GetBlock(size_t index) const { return m_Blocks[index]; }
+        // To be used only while the m_Mutex is locked. Changes whenever a block is added or removed, so a
+        // defragmentation context can tell its block positions went stale.
+        [[nodiscard]] UINT64 GetBlockSetGeneration() const { return m_BlockSetGeneration; }
         D3D12MA_RW_MUTEX& GetMutex() { return m_Mutex; }
 
         Result CreateMinBlocks();
@@ -5542,6 +5550,7 @@ Synchronized internally with a mutex.
         D3D12MA_RW_MUTEX m_Mutex;
         // Incrementally sorted by sumFreeSize, ascending.
         Vector<NormalBlock*> m_Blocks;
+        UINT64 m_BlockSetGeneration = 0;
         UINT m_NextBlockId;
         bool m_IncrementalSort = true;
 
@@ -5760,6 +5769,8 @@ Synchronized internally with a mutex.
         const AllocationCallbacks& GetAllocs() const { return m_Moves.GetAllocs(); }
 
         Result DefragmentPassBegin(DefragmentationPassMoveInfo& moveInfo);
+        Result FinishMove(DefragmentationPassMoveInfo& moveInfo, UINT32 index, DefragmentationMoveOperation operation,
+            AllocationPtr* retained);
         Result DefragmentPassEnd(DefragmentationPassMoveInfo& moveInfo);
 
     private:
@@ -5790,12 +5801,28 @@ Synchronized internally with a mutex.
 
         Vector<DefragmentationMove> m_Moves;
 
+        // Where a vector's planning starts: its immovable blocks are at the front, and the generation is the vector's
+        // block-set generation they were put there at.
+        struct Cursor
+        {
+            UINT64 generation = UINT64_MAX;
+            size_t immovableCount = 0;
+        };
+
         UINT8 m_IgnoredAllocs = 0;
         UINT32 m_Algorithm;
         UINT32 m_BlockVectorCount;
         BlockVector* m_PoolBlockVector;
         BlockVector** m_pBlockVectors;
+        // The planned vector's immovable block count, from its cursor (RefreshCursor).
         size_t m_ImmovableBlockCount = 0;
+        Cursor* m_Cursors = NULL;
+        // Blocks holding allocations a move ignored, by vector index: every vector's, for the context's life.
+        Vector<FragmentedBlock> m_ImmovableBlocks;
+        // The ones found in the current pass, added to m_ImmovableBlocks at EndPass.
+        Vector<FragmentedBlock> m_PassImmovable;
+        // Per move of the current pass: finished by FinishMove or EndPass.
+        Vector<UINT8> m_Finished;
         DefragmentationStats m_GlobalStats = { 0 };
         DefragmentationStats m_PassStats = { 0 };
         void* m_AlgorithmState = NULL;
@@ -5808,6 +5835,12 @@ Synchronized internally with a mutex.
         }
         CounterStatus CheckCounters(UINT64 bytes);
         bool IncrementCounters(UINT64 bytes);
+        // Under the vector's write lock.
+        void RefreshCursor(BlockVector& vector, UINT32 index);
+        // Under the vector's write lock: counts the moves from firstMove on as open in their blocks.
+        void OpenMoves(size_t firstMove, UINT32 vectorIndex);
+        // Finishes one move with operation. True when it moved or destroyed the allocation.
+        bool FinishOne(UINT32 index, DefragmentationMoveOperation operation, AllocationPtr* retained);
         bool ReallocWithinBlock(BlockVector& vector, NormalBlock* block);
         bool AllocInOtherBlock(size_t start, size_t end, MoveAllocationData& data, BlockVector& vector);
 
@@ -8073,7 +8106,7 @@ Synchronized internally with a mutex.
             {
                 // Already has empty Allocation. We don't want to have two, so delete this one.
                 if ((m_HasEmptyBlock || budgetExceeded) &&
-                    blockCount > m_MinBlockCount)
+                    blockCount > m_MinBlockCount && pBlock->m_OpenMoves == 0)
                 {
                     pBlockToDelete = pBlock;
                     Remove(pBlock);
@@ -8089,10 +8122,11 @@ Synchronized internally with a mutex.
             else if (m_HasEmptyBlock && blockCount > m_MinBlockCount)
             {
                 NormalBlock* pLastBlock = m_Blocks.back();
-                if (pLastBlock->m_pMetadata->IsEmpty())
+                if (pLastBlock->m_pMetadata->IsEmpty() && pLastBlock->m_OpenMoves == 0)
                 {
                     pBlockToDelete = pLastBlock;
                     m_Blocks.pop_back();
+                    ++m_BlockSetGeneration;
                     m_HasEmptyBlock = false;
                 }
             }
@@ -8139,12 +8173,13 @@ Synchronized internally with a mutex.
             for (size_t i = m_Blocks.size(); i-- > 0 && m_Blocks.size() > m_MinBlockCount;)
             {
                 NormalBlock* const pBlock = m_Blocks[i];
-                if (!pBlock->m_pMetadata->IsEmpty())
+                if (!pBlock->m_pMetadata->IsEmpty() || pBlock->m_OpenMoves > 0)
                     continue;
                 released.bytes += pBlock->m_pMetadata->GetSize();
                 ++released.blocks;
                 toDelete.push_back(pBlock);
                 m_Blocks.remove(i);
+                ++m_BlockSetGeneration;
             }
             m_HasEmptyBlock = false;
             for (const NormalBlock* const pBlock : m_Blocks)
@@ -8267,6 +8302,7 @@ Synchronized internally with a mutex.
             if (m_Blocks[blockIndex] == pBlock)
             {
                 m_Blocks.remove(blockIndex);
+                ++m_BlockSetGeneration;
                 return;
             }
         }
@@ -8506,6 +8542,7 @@ Synchronized internally with a mutex.
         m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
 
         m_Blocks.push_back(pBlock);
+        ++m_BlockSetGeneration;
         if (pNewBlockIndex != NULL)
         {
             *pNewBlockIndex = m_Blocks.size() - 1;
@@ -8522,7 +8559,10 @@ Synchronized internally with a mutex.
         BlockVector* poolVector)
         : m_MaxPassBytes(desc.maxBytesPerPass == 0 ? UINT64_MAX : desc.maxBytesPerPass),
         m_MaxPassAllocations(desc.maxAllocationsPerPass == 0 ? UINT32_MAX : desc.maxAllocationsPerPass),
-        m_Moves(hAllocator->GetAllocs())
+        m_Moves(hAllocator->GetAllocs()),
+        m_ImmovableBlocks(hAllocator->GetAllocs()),
+        m_PassImmovable(hAllocator->GetAllocs()),
+        m_Finished(hAllocator->GetAllocs())
     {
         m_Algorithm = desc.flags & DefragmentationFlagsAlgorithmMask;
 
@@ -8550,6 +8590,11 @@ Synchronized internally with a mutex.
             }
         }
 
+        // D3D12MA_NEW_ARRAY constructs only the first element.
+        m_Cursors = D3D12MA_NEW_ARRAY(hAllocator->GetAllocs(), Cursor, m_BlockVectorCount);
+        for (UINT32 i = 0; i < m_BlockVectorCount; ++i)
+            m_Cursors[i] = Cursor{};
+
         switch (m_Algorithm)
         {
         case 0: // Default algorithm
@@ -8576,6 +8621,8 @@ Synchronized internally with a mutex.
             }
         }
 
+        D3D12MA_DELETE_ARRAY(m_Moves.GetAllocs(), m_Cursors, m_BlockVectorCount);
+
         if (m_AlgorithmState)
         {
             switch (m_Algorithm)
@@ -8589,50 +8636,93 @@ Synchronized internally with a mutex.
         }
     }
 
+    void DefragmentationContextPimpl::RefreshCursor(BlockVector& vector, UINT32 index)
+    {
+        // Block positions are what the algorithms walk, and blocks come and go between passes (frees, ReleaseEmptyBlocks).
+        // When the vector's block set changed, put the immovable blocks still present at the front again and drop the
+        // ones that are gone. A freed block's address reused by a new block reads as immovable: it is skipped as a move
+        // source until the context ends, which costs moves, never correctness.
+        Cursor& cursor = m_Cursors[index];
+        if (cursor.generation != vector.GetBlockSetGeneration())
+        {
+            size_t count = 0;
+            for (size_t k = 0; k < m_ImmovableBlocks.size();)
+            {
+                if (m_ImmovableBlocks[k].data != index)
+                {
+                    ++k;
+                    continue;
+                }
+                bool present = false;
+                for (size_t b = count; b < vector.GetBlockCount(); ++b)
+                {
+                    if (vector.m_Blocks[b] == m_ImmovableBlocks[k].block)
+                    {
+                        D3D12MA_SWAP(vector.m_Blocks[b], vector.m_Blocks[count++]);
+                        present = true;
+                        break;
+                    }
+                }
+                if (present)
+                    ++k;
+                else
+                    m_ImmovableBlocks.remove(k);
+            }
+            cursor.immovableCount = count;
+            cursor.generation = vector.GetBlockSetGeneration();
+        }
+        m_ImmovableBlockCount = cursor.immovableCount;
+    }
+
+    void DefragmentationContextPimpl::OpenMoves(size_t firstMove, UINT32 vectorIndex)
+    {
+        for (size_t i = firstMove; i < m_Moves.size(); ++i)
+        {
+            // The destination's private data names its vector until the move finishes.
+            m_Moves[i].pDstTmpAllocation->SetPrivateData(reinterpret_cast<void*>(static_cast<uintptr_t>(vectorIndex)));
+            ++m_Moves[i].pSrcAllocation->GetBlock()->m_OpenMoves;
+            ++m_Moves[i].pDstTmpAllocation->GetBlock()->m_OpenMoves;
+        }
+    }
+
     Result DefragmentationContextPimpl::DefragmentPassBegin(DefragmentationPassMoveInfo& moveInfo)
     {
+        D3D12MA_ASSERT(m_Moves.empty() && "BeginPass before the previous pass ended");
+        const auto plan = [&](BlockVector& vector, UINT32 index) -> bool {
+            const auto start = std::chrono::steady_clock::now();
+            bool end = false;
+            {
+                MutexLockWrite lock(vector.GetMutex(), vector.m_hAllocator->UseMutex());
+                RefreshCursor(vector, index);
+                const size_t movesOffset = m_Moves.size();
+                if (vector.GetBlockCount() > 1)
+                    end = ComputeDefragmentation(vector, index);
+                else if (vector.GetBlockCount() == 1)
+                    end = ReallocWithinBlock(vector, vector.GetBlock(0));
+                OpenMoves(movesOffset, index);
+            }
+            const auto held = static_cast<UINT64>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+            m_GlobalStats.planningLockMaxMicros = D3D12MA_MAX(m_GlobalStats.planningLockMaxMicros, held);
+            m_GlobalStats.planningLockTotalMicros += held;
+            return end;
+        };
+
         if (m_PoolBlockVector != NULL)
-        {
-            MutexLockWrite lock(m_PoolBlockVector->GetMutex(), m_PoolBlockVector->m_hAllocator->UseMutex());
-
-            if (m_PoolBlockVector->GetBlockCount() > 1)
-                ComputeDefragmentation(*m_PoolBlockVector, 0);
-            else if (m_PoolBlockVector->GetBlockCount() == 1)
-                ReallocWithinBlock(*m_PoolBlockVector, m_PoolBlockVector->GetBlock(0));
-
-            // Setup index into block vector
-            for (size_t i = 0; i < m_Moves.size(); ++i)
-                m_Moves[i].pDstTmpAllocation->SetPrivateData(0);
-        }
+            plan(*m_PoolBlockVector, 0);
         else
         {
             for (UINT32 i = 0; i < m_BlockVectorCount; ++i)
             {
-                if (m_pBlockVectors[i] != NULL)
-                {
-                    MutexLockWrite lock(m_pBlockVectors[i]->GetMutex(), m_pBlockVectors[i]->m_hAllocator->UseMutex());
-
-                    bool end = false;
-                    size_t movesOffset = m_Moves.size();
-                    if (m_pBlockVectors[i]->GetBlockCount() > 1)
-                    {
-                        end = ComputeDefragmentation(*m_pBlockVectors[i], i);
-                    }
-                    else if (m_pBlockVectors[i]->GetBlockCount() == 1)
-                    {
-                        end = ReallocWithinBlock(*m_pBlockVectors[i], m_pBlockVectors[i]->GetBlock(0));
-                    }
-
-                    // Setup index into block vector
-                    for (; movesOffset < m_Moves.size(); ++movesOffset)
-                        m_Moves[movesOffset].pDstTmpAllocation->SetPrivateData(reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
-
-                    if (end)
-                        break;
-                }
+                if (m_pBlockVectors[i] != NULL && plan(*m_pBlockVectors[i], i))
+                    break;
             }
         }
+        ++m_GlobalStats.planningPasses;
 
+        m_Finished.resize(m_Moves.size());
+        for (size_t i = 0; i < m_Finished.size(); ++i)
+            m_Finished[i] = 0;
         moveInfo.moveCount = static_cast<UINT32>(m_Moves.size());
         if (moveInfo.moveCount > 0)
         {
@@ -8644,6 +8734,136 @@ Synchronized internally with a mutex.
         return Result::Ok;
     }
 
+    bool DefragmentationContextPimpl::FinishOne(UINT32 index, DefragmentationMoveOperation operation, AllocationPtr* retained)
+    {
+        DefragmentationMove& move = m_Moves[index];
+        size_t prevCount = 0, currentCount = 0;
+        UINT64 freedBlockSize = 0;
+        bool moved = false;
+
+        const UINT32 vectorIndex = m_PoolBlockVector != nullptr
+            ? 0
+            : static_cast<UINT32>(reinterpret_cast<uintptr_t>(move.pDstTmpAllocation->GetPrivateData()));
+        BlockVector* const vector = m_pBlockVectors[vectorIndex];
+        D3D12MA_ASSERT(vector != NULL);
+
+        // Close the move before anything is freed, so its blocks follow the vector's usual empty-block rule again.
+        {
+            MutexLockWrite lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
+            --move.pSrcAllocation->GetBlock()->m_OpenMoves;
+            --move.pDstTmpAllocation->GetBlock()->m_OpenMoves;
+        }
+
+        switch (operation)
+        {
+        case DefragmentationMoveOperation::Copy:
+        {
+            move.pSrcAllocation->SwapBlockAllocation(move.pDstTmpAllocation);
+
+            // Scope for locks, Free have it's own lock
+            {
+                MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
+                prevCount = vector->GetBlockCount();
+                freedBlockSize = move.pDstTmpAllocation->GetBlock()->m_pMetadata->GetSize();
+            }
+            move.pDstTmpAllocation->ReleaseThis();
+            {
+                MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
+                currentCount = vector->GetBlockCount();
+            }
+            moved = true;
+            break;
+        }
+        case DefragmentationMoveOperation::CopyRetain:
+        {
+            // The swap gives the source the new range and resource. The temporary allocation keeps the old ones
+            // and stays allocated in its block, so the block cannot be freed or the range reused until the caller
+            // drops it. No block is freed here, so the pass stats count none.
+            move.pSrcAllocation->SwapBlockAllocation(move.pDstTmpAllocation);
+            Allocation* const old = move.pDstTmpAllocation;
+            // BeginPass stored the vector index here. The caller gets a clean allocation.
+            old->SetPrivateData(nullptr);
+            old->m_defragRetained = true;
+            *retained = AllocationPtr(old);
+            moved = true;
+            break;
+        }
+        case DefragmentationMoveOperation::Ignore:
+        {
+            m_PassStats.bytesMoved -= move.pSrcAllocation->GetSize();
+            --m_PassStats.allocationsMoved;
+            move.pDstTmpAllocation->ReleaseThis();
+
+            NormalBlock* newBlock = move.pSrcAllocation->GetBlock();
+            bool notPresent = true;
+            for (const FragmentedBlock& block : m_PassImmovable)
+            {
+                if (block.block == newBlock)
+                {
+                    notPresent = false;
+                    break;
+                }
+            }
+            if (notPresent)
+                m_PassImmovable.push_back({ vectorIndex, newBlock });
+            break;
+        }
+        case DefragmentationMoveOperation::Destroy:
+        {
+            m_PassStats.bytesMoved -= move.pSrcAllocation->GetSize();
+            --m_PassStats.allocationsMoved;
+            // Scope for locks, Free have it's own lock
+            {
+                MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
+                prevCount = vector->GetBlockCount();
+                freedBlockSize = move.pSrcAllocation->GetBlock()->m_pMetadata->GetSize();
+            }
+            move.pSrcAllocation->ReleaseThis();
+            {
+                MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
+                currentCount = vector->GetBlockCount();
+            }
+            freedBlockSize *= prevCount - currentCount;
+
+            UINT64 dstBlockSize;
+            {
+                MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
+                dstBlockSize = move.pDstTmpAllocation->GetBlock()->m_pMetadata->GetSize();
+            }
+            move.pDstTmpAllocation->ReleaseThis();
+            {
+                MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
+                freedBlockSize += dstBlockSize * (currentCount - vector->GetBlockCount());
+                currentCount = vector->GetBlockCount();
+            }
+            moved = true;
+            break;
+        }
+        default:
+            D3D12MA_ASSERT(0);
+        }
+
+        if (prevCount > currentCount)
+        {
+            size_t freedBlocks = prevCount - currentCount;
+            m_PassStats.heapsFreed += static_cast<UINT32>(freedBlocks);
+            m_PassStats.bytesFreed += freedBlockSize;
+        }
+        m_Finished[index] = 1;
+        return moved;
+    }
+
+    Result DefragmentationContextPimpl::FinishMove(DefragmentationPassMoveInfo& moveInfo, UINT32 index,
+        DefragmentationMoveOperation operation, AllocationPtr* retained)
+    {
+        if (moveInfo.pMoves != m_Moves.data() || index >= m_Moves.size() || index >= moveInfo.moveCount || m_Finished[index])
+            return Result::InvalidArgument;
+        if (operation == DefragmentationMoveOperation::CopyRetain && !retained)
+            return Result::InvalidArgument;
+        moveInfo.pMoves[index].operation = operation;
+        return FinishOne(index, operation, retained) ? Result::False : Result::Ok;
+    }
+
     Result DefragmentationContextPimpl::DefragmentPassEnd(DefragmentationPassMoveInfo& moveInfo)
     {
         D3D12MA_ASSERT(moveInfo.moveCount > 0 ? moveInfo.pMoves != NULL : true);
@@ -8653,7 +8873,7 @@ Synchronized internally with a mutex.
         {
             for (uint32_t i = 0; i < moveInfo.moveCount; ++i)
             {
-                if (moveInfo.pMoves[i].operation == DefragmentationMoveOperation::CopyRetain)
+                if (!m_Finished[i] && moveInfo.pMoves[i].operation == DefragmentationMoveOperation::CopyRetain)
                 {
                     return Result::InvalidArgument;
                 }
@@ -8661,130 +8881,22 @@ Synchronized internally with a mutex.
         }
 
         Result result = Result::Ok;
-        Vector<FragmentedBlock> immovableBlocks(m_Moves.GetAllocs());
-
         for (uint32_t i = 0; i < moveInfo.moveCount; ++i)
         {
-            DefragmentationMove& move = moveInfo.pMoves[i];
-            size_t prevCount = 0, currentCount = 0;
-            UINT64 freedBlockSize = 0;
-
-            UINT32 vectorIndex;
-            BlockVector* vector;
-            if (m_PoolBlockVector != nullptr)
+            if (m_Finished[i])
             {
-                vectorIndex = 0;
-                vector = m_PoolBlockVector;
+                if (moveInfo.pMoves[i].operation != DefragmentationMoveOperation::Ignore)
+                    result = Result::False;
+                continue;
             }
-            else
-            {
-                vectorIndex = static_cast<UINT32>(reinterpret_cast<uintptr_t>(move.pDstTmpAllocation->GetPrivateData()));
-                vector = m_pBlockVectors[vectorIndex];
-                D3D12MA_ASSERT(vector != NULL);
-            }
-
-            switch (move.operation)
-            {
-            case DefragmentationMoveOperation::Copy:
-            {
-                move.pSrcAllocation->SwapBlockAllocation(move.pDstTmpAllocation);
-
-                // Scope for locks, Free have it's own lock
-                {
-                    MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
-                    prevCount = vector->GetBlockCount();
-                    freedBlockSize = move.pDstTmpAllocation->GetBlock()->m_pMetadata->GetSize();
-                }
-                move.pDstTmpAllocation->ReleaseThis(); // TODO: Are these ReleaseThis calls acceptable? Original uses refcounted ptrs.
-                {
-                    MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
-                    currentCount = vector->GetBlockCount();
-                }
-
+            const DefragmentationMoveOperation operation = moveInfo.pMoves[i].operation;
+            if (FinishOne(i, operation, operation == DefragmentationMoveOperation::CopyRetain ? &moveInfo.pRetained[i] : nullptr))
                 result = Result::False;
-                break;
-            }
-            case DefragmentationMoveOperation::CopyRetain:
-            {
-                // The swap gives the source the new range and resource. The temporary allocation keeps the old ones
-                // and stays allocated in its block, so the block cannot be freed or the range reused until the caller
-                // drops it. No block is freed here, so the pass stats count none.
-                move.pSrcAllocation->SwapBlockAllocation(move.pDstTmpAllocation);
-                Allocation* const retained = move.pDstTmpAllocation;
-                // BeginPass stored the vector index here. The caller gets a clean allocation.
-                retained->SetPrivateData(nullptr);
-                retained->m_defragRetained = true;
-                moveInfo.pRetained[i] = AllocationPtr(retained);
-
-                result = Result::False;
-                break;
-            }
-            case DefragmentationMoveOperation::Ignore:
-            {
-                m_PassStats.bytesMoved -= move.pSrcAllocation->GetSize();
-                --m_PassStats.allocationsMoved;
-                move.pDstTmpAllocation->ReleaseThis();
-
-                NormalBlock* newBlock = move.pSrcAllocation->GetBlock();
-                bool notPresent = true;
-                for (const FragmentedBlock& block : immovableBlocks)
-                {
-                    if (block.block == newBlock)
-                    {
-                        notPresent = false;
-                        break;
-                    }
-                }
-                if (notPresent)
-                    immovableBlocks.push_back({ vectorIndex, newBlock });
-                break;
-            }
-            case DefragmentationMoveOperation::Destroy:
-            {
-                m_PassStats.bytesMoved -= move.pSrcAllocation->GetSize();
-                --m_PassStats.allocationsMoved;
-                // Scope for locks, Free have it's own lock
-                {
-                    MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
-                    prevCount = vector->GetBlockCount();
-                    freedBlockSize = move.pSrcAllocation->GetBlock()->m_pMetadata->GetSize();
-                }
-                move.pSrcAllocation->ReleaseThis();
-                {
-                    MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
-                    currentCount = vector->GetBlockCount();
-                }
-                freedBlockSize *= prevCount - currentCount;
-
-                UINT64 dstBlockSize;
-                {
-                    MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
-                    dstBlockSize = move.pDstTmpAllocation->GetBlock()->m_pMetadata->GetSize();
-                }
-                move.pDstTmpAllocation->ReleaseThis();
-                {
-                    MutexLockRead lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
-                    freedBlockSize += dstBlockSize * (currentCount - vector->GetBlockCount());
-                    currentCount = vector->GetBlockCount();
-                }
-
-                result = Result::False;
-                break;
-            }
-            default:
-                D3D12MA_ASSERT(0);
-            }
-
-            if (prevCount > currentCount)
-            {
-                size_t freedBlocks = prevCount - currentCount;
-                m_PassStats.heapsFreed += static_cast<UINT32>(freedBlocks);
-                m_PassStats.bytesFreed += freedBlockSize;
-            }
         }
         moveInfo.moveCount = 0;
         moveInfo.pMoves = nullptr;
         m_Moves.clear();
+        m_Finished.clear();
 
         // Update stats
         m_GlobalStats.allocationsMoved += m_PassStats.allocationsMoved;
@@ -8793,25 +8905,26 @@ Synchronized internally with a mutex.
         m_GlobalStats.heapsFreed += m_PassStats.heapsFreed;
         m_PassStats = { 0 };
 
-        // Move blocks with immovable allocations according to algorithm
-        if (immovableBlocks.size() > 0)
+        // Blocks with immovable allocations go to the front of their vector at the next BeginPass (RefreshCursor), so
+        // later passes do not take moves out of them again.
+        for (const FragmentedBlock& block : m_PassImmovable)
         {
-            // Move to the begining
-            for (const FragmentedBlock& block : immovableBlocks)
+            bool known = false;
+            for (const FragmentedBlock& had : m_ImmovableBlocks)
             {
-                BlockVector* vector = m_pBlockVectors[block.data];
-                MutexLockWrite lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
-
-                for (size_t i = m_ImmovableBlockCount; i < vector->GetBlockCount(); ++i)
+                if (had.block == block.block)
                 {
-                    if (vector->GetBlock(i) == block.block)
-                    {
-                        D3D12MA_SWAP(vector->m_Blocks[i], vector->m_Blocks[m_ImmovableBlockCount++]);
-                        break;
-                    }
+                    known = true;
+                    break;
                 }
             }
+            if (!known)
+            {
+                m_ImmovableBlocks.push_back(block);
+                m_Cursors[block.data].generation = UINT64_MAX;
+            }
         }
+        m_PassImmovable.clear();
         return result;
     }
 
@@ -9517,6 +9630,13 @@ Synchronized internally with a mutex.
     {
         D3D12MA_ASSERT(pPassInfo);
         return m_Pimpl->DefragmentPassBegin(*pPassInfo);
+    }
+
+    Result DefragmentationContext::FinishMove(DefragmentationPassMoveInfo* pPassInfo, uint32_t index,
+        DefragmentationMoveOperation operation, AllocationPtr* retained) noexcept
+    {
+        D3D12MA_ASSERT(pPassInfo);
+        return m_Pimpl->FinishMove(*pPassInfo, index, operation, retained);
     }
 
     Result DefragmentationContext::EndPass(DefragmentationPassMoveInfo* pPassInfo) noexcept
