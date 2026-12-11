@@ -166,6 +166,28 @@ namespace rhi::ma
         uint64_t largestFreeRange = 0; // the largest free range in any block
     };
 
+    class Allocation;
+
+    /** \brief One block, as Allocator::VisitBlocks reports it. */
+    struct BlockVisit
+    {
+        uint32_t vector = 0;    // the block vector's number in this visit. Blocks with the same number share a pool.
+        HeapHandle heap{};      // the block's heap: Allocation::GetHeap of every allocation in it
+        uint64_t size = 0;
+        uint64_t usedBytes = 0; // what its allocations take
+    };
+
+    /** \brief One allocation in a block, as Allocator::VisitBlocks reports it. The pointer is valid only during the call. */
+    struct BlockAllocationVisit
+    {
+        Allocation* allocation = nullptr;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+    };
+
+    /** \brief Allocator::VisitBlocks's callback: one block and its allocations. */
+    using BlockVisitor = void (*)(void* context, const BlockVisit& block, const BlockAllocationVisit* allocations, uint32_t count);
+
     /** \brief Blocks freed by Allocator::ReleaseEmptyBlocks. */
     struct ReleasedBlocks
     {
@@ -838,6 +860,11 @@ namespace rhi::ma
         void RefreshBudget() noexcept;
         /** \brief The blocks of each segment group (index 0 local, 1 non-local), default and custom pools. Any thread. */
         void GetBlockCensus(BlockCensus census[2]) noexcept;
+        /** \brief Calls visit for each block of the segment group, default and custom pools, with the block's allocations.
+        Holds the block's vector's read lock while it lists and visits one block: allocations from the vector wait meanwhile, so
+        the callback must be short, and must not call into the allocator or free an allocation. Blocks freed while the visit runs
+        are skipped. Returns the longest hold, in microseconds. Any thread. */
+        uint64_t VisitBlocks(MemorySegmentGroup segmentGroup, BlockVisitor visit, void* context) noexcept;
         /** \brief Frees every block of the segment group that has no allocation, in the default and custom pools, including
         the empty block each keeps to avoid freeing and creating blocks in turn, down to each pool's minimum block count. An
         empty block holds nothing the GPU can use. The caller makes sure no defragmentation context is open (its passes keep

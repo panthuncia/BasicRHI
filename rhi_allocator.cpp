@@ -5513,6 +5513,8 @@ Synchronized internally with a mutex.
         void Free(Allocation* hAllocation);
         // Adds this vector's blocks to the census.
         void AddBlockCensus(BlockCensus& inoutCensus);
+        // Allocator::VisitBlocks for this vector's blocks, one read-lock window per block. Returns the longest window, in microseconds.
+        uint64_t VisitBlocks(uint32_t vectorNumber, BlockVisitor visit, void* context);
         // Frees every block with no allocation, the hysteresis block included, down to the minimum block count.
         ReleasedBlocks ReleaseEmptyBlocks();
 
@@ -8163,6 +8165,47 @@ Synchronized internally with a mutex.
         }
     }
 
+    uint64_t BlockVector::VisitBlocks(uint32_t vectorNumber, BlockVisitor visit, void* context)
+    {
+        Vector<BlockAllocationVisit> allocations(m_hAllocator->GetAllocs());
+        Vector<NormalBlock*> blocks(m_hAllocator->GetAllocs());
+        {
+            MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+            for (NormalBlock* const pBlock : m_Blocks)
+                blocks.push_back(pBlock);
+        }
+        uint64_t longest = 0;
+        // One read-lock window per block, so an allocation from the vector waits at most for one block's walk. A block freed
+        // between windows is skipped (blocks are freed only under the write lock).
+        for (NormalBlock* const pBlock : blocks)
+        {
+            MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+            const auto start = std::chrono::steady_clock::now();
+            bool present = false;
+            for (const NormalBlock* const pLive : m_Blocks)
+                present = present || pLive == pBlock;
+            if (!present)
+                continue;
+            BlockMetadata* const metadata = pBlock->m_pMetadata;
+            allocations.clear();
+            for (AllocHandle handle = metadata->GetAllocationListBegin(); handle != (AllocHandle)0; handle = metadata->GetNextAllocation(handle))
+            {
+                VirtualAllocationInfo info{};
+                metadata->GetAllocationInfo(handle, info);
+                allocations.push_back({ static_cast<Allocation*>(metadata->GetAllocationPrivateData(handle)), info.offset, info.size });
+            }
+            BlockVisit block{};
+            block.vector = vectorNumber;
+            block.heap = pBlock->GetHeap();
+            block.size = metadata->GetSize();
+            block.usedBytes = block.size - metadata->GetSumFreeSize();
+            visit(context, block, allocations.data(), static_cast<uint32_t>(allocations.size()));
+            longest = D3D12MA_MAX(longest, static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
+        }
+        return longest;
+    }
+
     ReleasedBlocks BlockVector::ReleaseEmptyBlocks()
     {
         ReleasedBlocks released{};
@@ -9890,6 +9933,19 @@ Synchronized internally with a mutex.
             if (group < 2)
                 vector.AddBlockCensus(census[group]);
         });
+    }
+
+    uint64_t Allocator::VisitBlocks(MemorySegmentGroup segmentGroup, BlockVisitor visit, void* context) noexcept
+    {
+        uint64_t longest = 0;
+        uint32_t number = 0;
+        const UINT wanted = static_cast<UINT>(segmentGroup);
+        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, UINT group) {
+            const uint32_t vectorNumber = number++;
+            if (group == wanted)
+                longest = D3D12MA_MAX(longest, vector.VisitBlocks(vectorNumber, visit, context));
+        });
+        return longest;
     }
 
     ReleasedBlocks Allocator::ReleaseEmptyBlocks(MemorySegmentGroup segmentGroup) noexcept
