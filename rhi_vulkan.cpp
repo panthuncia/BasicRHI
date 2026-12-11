@@ -17738,7 +17738,15 @@ namespace rhi {
 			return Result::Ok;
 		}
 
+		// A created resource must state how long its contents live (ResourceDesc::contentLifetime).
+		static bool RequireContentLifetime(const ResourceDesc& desc) noexcept {
+			if (desc.contentLifetime != ContentLifetime::Unspecified) return true;
+			spdlog::error("BasicRHI: '{}' was created without a content lifetime (ResourceDesc::contentLifetime)",
+				desc.debugName ? desc.debugName : "(unnamed)");
+			return false;
+		}
 		static Result d_createCommittedResource(Device* device, const ResourceDesc& desc, ResourcePtr& out) noexcept {
+			if (!RequireContentLifetime(desc)) return Result::InvalidArgument;
 			switch (desc.type) {
 			case ResourceType::Buffer:
 				return d_createCommittedBuffer(device, desc, out);
@@ -18120,6 +18128,7 @@ namespace rhi {
 		}
 
 		static Result d_createPlacedResource(Device* device, HeapHandle heap, uint64_t offset, const ResourceDesc& desc, ResourcePtr& out) noexcept {
+			if (!RequireContentLifetime(desc)) return Result::InvalidArgument;
 			switch (desc.type) {
 			case ResourceType::Buffer:
 				return d_createPlacedBuffer(device, heap, offset, desc, out);

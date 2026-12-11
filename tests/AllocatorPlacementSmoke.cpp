@@ -38,7 +38,7 @@ namespace {
 		desc.flags = flags;
 		desc.heapType = heapType;
 		desc.owner = owner;
-		const auto resourceDesc = rhi::helpers::ResourceDesc::Buffer(kBufferBytes, heapType, resourceFlags, "AllocatorPlacementSmoke buffer");
+		const auto resourceDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBufferBytes, heapType, resourceFlags, "AllocatorPlacementSmoke buffer");
 		return allocator.CreateResource(&desc, &resourceDesc, 0, nullptr, out);
 	}
 
@@ -46,7 +46,7 @@ namespace {
 		rhi::ma::AllocationDesc desc{};
 		desc.flags = flags;
 		desc.owner = owner;
-		const auto resourceDesc = rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, kTextureSize, kTextureSize,
+		const auto resourceDesc = rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, kTextureSize, kTextureSize,
 			1, 1, 1, rhi::ResourceLayout::Undefined, nullptr, rhi::RF_None, "AllocatorPlacementSmoke texture");
 		return allocator.CreateResource(&desc, &resourceDesc, 0, nullptr, out);
 	}

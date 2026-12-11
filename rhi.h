@@ -2315,6 +2315,27 @@ namespace rhi {
 	}
 
 	enum class ResourceType : uint32_t { Unknown, Buffer, Texture1D, Texture2D, Texture3D, AccelerationStructure };
+
+	// How long a resource's contents live. BasicRHI only carries it; the layer above gives it meaning (OpenRenderGraph moves a
+	// resource's memory by it: what a move must copy, and when the switch may happen). Every created resource states one:
+	// creation refuses Unspecified.
+	enum class ContentLifetime : uint8_t {
+		Unspecified,  // refused at creation
+		Transient,    // written before any read each frame, read only within that frame
+		History,      // read in a later frame (ping-pong, temporal accumulation)
+		Persistent,   // written now and then (once, on a settings change, by streaming), read across frames
+		Static,       // written once, then only read (sealed)
+	};
+	constexpr const char* ContentLifetimeName(ContentLifetime value) noexcept {
+		switch (value) {
+		case ContentLifetime::Transient: return "Transient";
+		case ContentLifetime::History: return "History";
+		case ContentLifetime::Persistent: return "Persistent";
+		case ContentLifetime::Static: return "Static";
+		default: return "Unspecified";
+		}
+	}
+
 	struct ResourceDesc {
 		ResourceType type = ResourceType::Unknown;
 		HeapType heapType = HeapType::DeviceLocal;
@@ -2323,6 +2344,8 @@ namespace rhi {
 		const char* debugName = nullptr;
 		Span<Format> castableFormats;
 		QueueSharing queueSharing = QueueSharing::Exclusive;
+		// Required: creation (committed, placed, through the allocator) refuses Unspecified.
+		ContentLifetime contentLifetime = ContentLifetime::Unspecified;
 		union {
 			TextureDesc texture;
 			BufferDesc buffer;

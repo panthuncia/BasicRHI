@@ -403,8 +403,8 @@ namespace rhi {
                 buffer = BufferDesc{};
             }
 
-            // Factories
-            static constexpr ResourceDesc Buffer(uint64_t sizeBytes,
+            // Factories. Each takes the content lifetime first: creation refuses a resource without one (ResourceDesc::contentLifetime).
+            static constexpr ResourceDesc Buffer(ContentLifetime lifetime, uint64_t sizeBytes,
                 HeapType memory = HeapType::DeviceLocal,
                 ResourceFlags flags = {},
                 const char* debugName = nullptr) noexcept
@@ -415,10 +415,12 @@ namespace rhi {
                 d.debugName = debugName;
                 d.buffer = BufferDesc{ sizeBytes };
                 d.heapType = memory;
+                d.contentLifetime = lifetime;
                 return d;
             }
 
             static constexpr ResourceDesc Texture(
+                ContentLifetime lifetime,
                 ResourceType type,
                 Format format,
                 HeapType memory,
@@ -447,6 +449,7 @@ namespace rhi {
                     /*initialLayout*/ initial,
                     /*optimizedClear*/clear
                 };
+                d.contentLifetime = lifetime;
                 return d;
             }
 
@@ -462,28 +465,28 @@ namespace rhi {
             //        fmt, w, 1, array, mips, initial, clear, flags, name);
             //}
 
-            static constexpr ResourceDesc Tex2D(Format fmt, HeapType memory, uint32_t w, uint32_t h,
+            static constexpr ResourceDesc Tex2D(ContentLifetime lifetime, Format fmt, HeapType memory, uint32_t w, uint32_t h,
                 uint16_t mips = 1, uint32_t sampleCount = 1, uint16_t array = 1,
                 ResourceLayout initial = ResourceLayout::Undefined,
                 const ClearValue* clear = nullptr,
                 ResourceFlags flags = {},
                 const char* name = nullptr) noexcept
             {
-                return Texture(ResourceType::Texture2D,
+                return Texture(lifetime, ResourceType::Texture2D,
                     fmt, memory, w, h, array, mips, sampleCount, initial, clear, flags, name);
             }
 
-            static constexpr ResourceDesc Tex3D(Format fmt, HeapType memory, uint32_t w, uint32_t h, uint16_t d,
+            static constexpr ResourceDesc Tex3D(ContentLifetime lifetime, Format fmt, HeapType memory, uint32_t w, uint32_t h, uint16_t d,
                 uint16_t mips = 1, uint32_t sampleCount = 1,
                 ResourceLayout initial = ResourceLayout::Undefined,
                 const ClearValue* clear = nullptr,
                 ResourceFlags flags = {},
                 const char* name = nullptr) noexcept
             {
-                return Texture(ResourceType::Texture3D, fmt, memory, w, h, d, mips, sampleCount, initial, clear, flags, name);
+                return Texture(lifetime, ResourceType::Texture3D, fmt, memory, w, h, d, mips, sampleCount, initial, clear, flags, name);
             }
 
-            static constexpr ResourceDesc TexCube(Format fmt, HeapType memory, uint32_t edge,
+            static constexpr ResourceDesc TexCube(ContentLifetime lifetime, Format fmt, HeapType memory, uint32_t edge,
                 uint16_t mips = 1, uint32_t sampleCount = 1, uint16_t cubes = 1,
                 ResourceLayout initial = ResourceLayout::Undefined,
                 const ClearValue* clear = nullptr,
@@ -491,7 +494,7 @@ namespace rhi {
                 const char* name = nullptr) noexcept
             {
                 const uint16_t totalLayers = static_cast<uint16_t>(6 * cubes);
-                return Texture(ResourceType::Texture2D,
+                return Texture(lifetime, ResourceType::Texture2D,
                     fmt, memory, edge, edge, totalLayers, mips, sampleCount, initial, clear, flags, name);
             }
 

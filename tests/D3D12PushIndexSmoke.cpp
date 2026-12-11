@@ -164,7 +164,7 @@ int main() {
 
 	// The constant buffers: CBV i at heap slot i holds uint4(10 * i + 1).
 	rhi::ResourcePtr constants;
-	if (!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kCbvCount * kCbvStride, rhi::HeapType::Upload, {}, "PushIndexSmokeConstants"),
+	if (!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kCbvCount * kCbvStride, rhi::HeapType::Upload, {}, "PushIndexSmokeConstants"),
 			constants), "CreateCommittedResource constants")) {
 		return 1;
 	}
@@ -179,7 +179,7 @@ int main() {
 	rhi::ClearValue colorClear{};
 	colorClear.format = kColorFormat;
 	rhi::ResourcePtr color, readback;
-	if (!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(kColorFormat, rhi::HeapType::DeviceLocal, kSize, kSize, 1, 1, 1,
+	if (!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, kColorFormat, rhi::HeapType::DeviceLocal, kSize, kSize, 1, 1, 1,
 				rhi::ResourceLayout::Undefined, &colorClear, rhi::RF_AllowRenderTarget, "PushIndexSmokeColor"), color), "CreateCommittedResource color")) {
 		return 1;
 	}
@@ -211,7 +211,7 @@ int main() {
 	rhi::CopyableFootprint footprint{};
 	const rhi::CopyableFootprintsInfo footprintInfo = device.GetCopyableFootprints(rhi::FootprintRangeDesc{ .texture = color->GetHandle() }, &footprint, 1);
 	if (footprintInfo.count != 1 ||
-		!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(footprintInfo.totalBytes, rhi::HeapType::Readback, {}, "PushIndexSmokeReadback"), readback),
+		!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, footprintInfo.totalBytes, rhi::HeapType::Readback, {}, "PushIndexSmokeReadback"), readback),
 			"CreateCommittedResource readback")) {
 		return 1;
 	}

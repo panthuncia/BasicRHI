@@ -91,7 +91,7 @@ int main() {
 		infoQueue->Release();
 	}
 
-	const auto textureDesc = rhi::helpers::ResourceDesc::Tex2D(
+	const auto textureDesc = rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, 
 		rhi::Format::R16G16B16A16_Float,
 		rhi::HeapType::DeviceLocal,
 		256,

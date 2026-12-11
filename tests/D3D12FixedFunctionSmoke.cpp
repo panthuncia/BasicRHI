@@ -165,9 +165,9 @@ int main() {
 	depthClear.format = kDepthFormat;
 	depthClear.depthStencil = { 1.0f, 0 };
 	rhi::ResourcePtr color, depth, readback;
-	if (!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(kColorFormat, rhi::HeapType::DeviceLocal, kSize, kSize, 1, 1, 1,
+	if (!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, kColorFormat, rhi::HeapType::DeviceLocal, kSize, kSize, 1, 1, 1,
 				rhi::ResourceLayout::Undefined, &colorClear, rhi::RF_AllowRenderTarget, "FixedFunctionSmokeColor"), color), "CreateCommittedResource color") ||
-		!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(kDepthFormat, rhi::HeapType::DeviceLocal, kSize, kSize, 1, 1, 1,
+		!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, kDepthFormat, rhi::HeapType::DeviceLocal, kSize, kSize, 1, 1, 1,
 				rhi::ResourceLayout::Undefined, &depthClear, rhi::RF_AllowDepthStencil, "FixedFunctionSmokeDepth"), depth), "CreateCommittedResource depth")) {
 		return 1;
 	}
@@ -197,7 +197,7 @@ int main() {
 	rhi::CopyableFootprint footprint{};
 	const rhi::CopyableFootprintsInfo footprintInfo = device.GetCopyableFootprints(rhi::FootprintRangeDesc{ .texture = color->GetHandle() }, &footprint, 1);
 	if (footprintInfo.count != 1 ||
-		!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(footprintInfo.totalBytes, rhi::HeapType::Readback, {}, "FixedFunctionSmokeReadback"), readback),
+		!Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, footprintInfo.totalBytes, rhi::HeapType::Readback, {}, "FixedFunctionSmokeReadback"), readback),
 			"CreateCommittedResource readback")) {
 		return 1;
 	}

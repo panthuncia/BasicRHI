@@ -124,6 +124,7 @@ int main() {
 			stagingBytes = (stagingBytes + uint64_t{ pitch } * h + 511u) & ~uint64_t{ 511 };
 		}
 		rhi::ResourceDesc desc{};
+		desc.contentLifetime = rhi::ContentLifetime::Transient;
 		desc.type = rhi::ResourceType::Texture2D;
 		desc.heapType = rhi::HeapType::DeviceLocal;
 		desc.resourceFlags = testCase.resourceFlags;
@@ -173,8 +174,8 @@ int main() {
 			continue;
 		}
 		rhi::ResourcePtr upload, readback;
-		if (!Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(stagingBytes * 2, rhi::HeapType::Upload), upload), "Create upload") ||
-			!Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(stagingBytes * 2, rhi::HeapType::Readback), readback), "Create readback")) return 1;
+		if (!Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, stagingBytes * 2, rhi::HeapType::Upload), upload), "Create upload") ||
+			!Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, stagingBytes * 2, rhi::HeapType::Readback), readback), "Create readback")) return 1;
 		void* mapped = nullptr;
 		upload->Map(&mapped, 0, stagingBytes * 2);
 		auto* bytes = static_cast<std::byte*>(mapped);

@@ -5584,7 +5584,15 @@ namespace rhi {
 			return Result::Ok;
 		}
 
+		// A created resource must state how long its contents live (ResourceDesc::contentLifetime).
+		static bool RequireContentLifetime(const ResourceDesc& desc) noexcept {
+			if (desc.contentLifetime != ContentLifetime::Unspecified) return true;
+			spdlog::error("BasicRHI: '{}' was created without a content lifetime (ResourceDesc::contentLifetime)",
+				desc.debugName ? desc.debugName : "(unnamed)");
+			return false;
+		}
 		static Result d_createCommittedResource(Device* d, const ResourceDesc& td, ResourcePtr& out) noexcept {
+			if (!RequireContentLifetime(td)) return Result::InvalidArgument;
 			switch (td.type) {
 			case ResourceType::Buffer:  return d_createCommittedBuffer(d, td, out);
 			case ResourceType::Texture3D:
@@ -5926,6 +5934,7 @@ namespace rhi {
 		}
 
 		static Result d_createPlacedResource(Device* d, const HeapHandle hh, const uint64_t offset, const ResourceDesc& rd, ResourcePtr& out) noexcept {
+			if (!RequireContentLifetime(rd)) return Result::InvalidArgument;
 			auto* impl = static_cast<Dx12Device*>(d->impl);
 			if (!impl) {
 				RHI_FAIL(Result::InvalidArgument);

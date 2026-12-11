@@ -358,14 +358,14 @@ namespace {
 			return rhi::Result::Ok;
 		}
 		constexpr uint64_t kBytes = 256;
-		auto deviceDesc = rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::DeviceLocal, {}, "VulkanSmokeOwnershipDevice");
+		auto deviceDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::DeviceLocal, {}, "VulkanSmokeOwnershipDevice");
 		deviceDesc.queueSharing = sharing;
 		rhi::ResourcePtr deviceBuffer;
 		if (Check(device.CreateCommittedResource(deviceDesc, deviceBuffer), "CreateCommittedResource ownership device buffer") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
 		rhi::ResourcePtr uploadBuffer;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::Upload, {}, "VulkanSmokeOwnershipUpload"), uploadBuffer), "CreateCommittedResource ownership upload") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::Upload, {}, "VulkanSmokeOwnershipUpload"), uploadBuffer), "CreateCommittedResource ownership upload") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
 		rhi::ResourcePtr readbackBuffer;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::Readback, {}, "VulkanSmokeOwnershipReadback"), readbackBuffer), "CreateCommittedResource ownership readback") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::Readback, {}, "VulkanSmokeOwnershipReadback"), readbackBuffer), "CreateCommittedResource ownership readback") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
 
 		std::vector<uint32_t> pattern(kBytes / sizeof(uint32_t));
 		for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = 0xA5000000u ^ static_cast<uint32_t>(i * 2654435761u);
@@ -448,7 +448,7 @@ namespace {
 
 	rhi::Result ValidateUploadBuffer(rhi::Device& device) {
 		rhi::ResourcePtr uploadBuffer;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(sizeof(uint32_t), rhi::HeapType::Upload, {}, "VulkanSmokeUploadBuffer"), uploadBuffer), "CreateCommittedResource upload buffer") != rhi::Result::Ok) {
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, sizeof(uint32_t), rhi::HeapType::Upload, {}, "VulkanSmokeUploadBuffer"), uploadBuffer), "CreateCommittedResource upload buffer") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
 
@@ -500,14 +500,14 @@ namespace {
 
 		rhi::ResourcePtr constantBuffer;
 		if (Check(device.CreateCommittedResource(
-			rhi::helpers::ResourceDesc::Buffer(256, rhi::HeapType::Upload, {}, "VulkanSmokeConstantBuffer"),
+			rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 256, rhi::HeapType::Upload, {}, "VulkanSmokeConstantBuffer"),
 			constantBuffer), "CreateCommittedResource constant buffer") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
 
 		rhi::ResourcePtr sampledStorageTexture;
 		if (Check(device.CreateCommittedResource(
-			rhi::helpers::ResourceDesc::Tex2D(
+			rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, 
 				rhi::Format::R8G8B8A8_UNorm,
 				rhi::HeapType::DeviceLocal,
 				64,
@@ -753,7 +753,7 @@ namespace {
 		}
 
 		auto makeUpload = [&](uint64_t size, const char* name, rhi::ResourcePtr& out) {
-			return Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(size, rhi::HeapType::Upload, {}, name), out), name);
+			return Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, size, rhi::HeapType::Upload, {}, name), out), name);
 		};
 		rhi::ResourcePtr indexBuffer, argumentBuffer, countBuffer, readback;
 		if (makeUpload(16, "VulkanSmokeDgcIndices", indexBuffer) != rhi::Result::Ok ||
@@ -786,7 +786,7 @@ namespace {
 		clear.format = rhi::Format::R32_UInt;
 		clear.rgba[0] = clear.rgba[1] = clear.rgba[2] = clear.rgba[3] = 0.0f;
 		rhi::ResourcePtr target;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R32_UInt, rhi::HeapType::DeviceLocal, kWidth, kHeight, 1, 1, 1,
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R32_UInt, rhi::HeapType::DeviceLocal, kWidth, kHeight, 1, 1, 1,
 				rhi::ResourceLayout::Undefined, &clear, rhi::RF_AllowRenderTarget, "VulkanSmokeDgcTarget"), target), "CreateCommittedResource DGC target") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -803,7 +803,7 @@ namespace {
 
 		rhi::CopyableFootprint footprint{};
 		const rhi::CopyableFootprintsInfo footprintInfo = device.GetCopyableFootprints(rhi::FootprintRangeDesc{ .texture = target->GetHandle() }, &footprint, 1);
-		if (footprintInfo.count != 1 || Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(footprintInfo.totalBytes, rhi::HeapType::Readback, {}, "VulkanSmokeDgcReadback"), readback),
+		if (footprintInfo.count != 1 || Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, footprintInfo.totalBytes, rhi::HeapType::Readback, {}, "VulkanSmokeDgcReadback"), readback),
 				"CreateCommittedResource DGC readback") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -1213,7 +1213,7 @@ namespace {
 
 		// One 1x1 texture holding kTextureValue, in slot 0 of a heap of our own.
 		rhi::ResourcePtr texture, textureUpload;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R32_UInt, rhi::HeapType::DeviceLocal, 1, 1, 1, 1, 1,
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R32_UInt, rhi::HeapType::DeviceLocal, 1, 1, 1, 1, 1,
 				rhi::ResourceLayout::Undefined, nullptr, {}, "VulkanSmokeDgcTexture"), texture), "CreateCommittedResource DGC texture") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -1446,11 +1446,11 @@ namespace {
 		rhi::ResourcePtr output, sentinel, readback;
 
 		rhi::Result Init() {
-			if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kOutputBytes, rhi::HeapType::DeviceLocal, rhi::RF_AllowUnorderedAccess, "VulkanSmokeCaseOutput"),
+			if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kOutputBytes, rhi::HeapType::DeviceLocal, rhi::RF_AllowUnorderedAccess, "VulkanSmokeCaseOutput"),
 					output), "CreateCommittedResource case output") != rhi::Result::Ok ||
-				Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kOutputBytes, rhi::HeapType::Upload, {}, "VulkanSmokeCaseSentinel"),
+				Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kOutputBytes, rhi::HeapType::Upload, {}, "VulkanSmokeCaseSentinel"),
 					sentinel), "CreateCommittedResource case sentinel") != rhi::Result::Ok ||
-				Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kOutputBytes, rhi::HeapType::Readback, {}, "VulkanSmokeCaseReadback"),
+				Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kOutputBytes, rhi::HeapType::Readback, {}, "VulkanSmokeCaseReadback"),
 					readback), "CreateCommittedResource case readback") != rhi::Result::Ok) {
 				return rhi::Result::InvalidArgument;
 			}
@@ -2454,7 +2454,7 @@ namespace {
 		constexpr uint64_t kCaseDataBytes = 2048;
 		constexpr uint32_t kSourceA = 0xA0000001u, kSourceB = 0xB0000002u;
 		rhi::ResourcePtr caseData;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kCaseDataBytes, rhi::HeapType::Upload, {}, "VulkanSmokeCaseData"), caseData),
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kCaseDataBytes, rhi::HeapType::Upload, {}, "VulkanSmokeCaseData"), caseData),
 				"CreateCommittedResource case data") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -2519,13 +2519,13 @@ namespace {
 		// The ramp: a 2x1 RGBA8 texture whose red channel is 0 then 1, uploaded once and left in ShaderResource. Sampled at
 		// u = 0.5 a linear filter gives 0.5; outside [0, 1] clamp and wrap pick different texels.
 		rhi::ResourcePtr ramp, rampUpload;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, 2, 1, 1, 1, 1,
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, 2, 1, 1, 1, 1,
 				rhi::ResourceLayout::Undefined, nullptr, {}, "VulkanSmokeCaseRamp"), ramp), "CreateCommittedResource case ramp") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
 		rhi::CopyableFootprint rampFootprint{};
 		const rhi::CopyableFootprintsInfo rampFootprintInfo = device.GetCopyableFootprints(rhi::FootprintRangeDesc{ .texture = ramp->GetHandle() }, &rampFootprint, 1);
-		if (rampFootprintInfo.count != 1 || Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rampFootprintInfo.totalBytes, rhi::HeapType::Upload, {},
+		if (rampFootprintInfo.count != 1 || Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, rampFootprintInfo.totalBytes, rhi::HeapType::Upload, {},
 				"VulkanSmokeCaseRampUpload"), rampUpload), "CreateCommittedResource case ramp upload") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -3402,7 +3402,7 @@ int main() {
 
 		rhi::ResourcePtr depthTexture;
 		if (Check(device->CreateCommittedResource(
-			rhi::helpers::ResourceDesc::Tex2D(
+			rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, 
 				rhi::Format::D32_Float,
 				rhi::HeapType::DeviceLocal,
 				renderWidth,

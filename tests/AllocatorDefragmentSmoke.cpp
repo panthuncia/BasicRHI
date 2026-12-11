@@ -59,7 +59,7 @@ namespace {
 		return stats.blockCount;
 	}
 
-	const auto kPoolBufferDesc = rhi::helpers::ResourceDesc::Buffer(kBufferBytes, rhi::HeapType::DeviceLocal, rhi::RF_None,
+	const auto kPoolBufferDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBufferBytes, rhi::HeapType::DeviceLocal, rhi::RF_None,
 		"AllocatorDefragmentSmoke buffer");
 
 	void CopyBarrier(rhi::CommandListPtr& list, rhi::ResourceHandle buffer, rhi::ResourceAccessType after) {
@@ -91,7 +91,7 @@ namespace {
 		rhi::ma::AllocationDesc desc{};
 		desc.heapType = heapType;
 		desc.owner = "Smoke::Staging";
-		const auto resourceDesc = rhi::helpers::ResourceDesc::Buffer(bytes, heapType, rhi::RF_None, "AllocatorDefragmentSmoke staging");
+		const auto resourceDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, bytes, heapType, rhi::RF_None, "AllocatorDefragmentSmoke staging");
 		return allocator.CreateResource(&desc, &resourceDesc, 0, nullptr, out);
 	}
 

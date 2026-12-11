@@ -105,9 +105,9 @@ int main() {
 
 	// The reported placement: a small buffer at 512 bytes, a large one and an own-resource one at 64 KiB.
 	{
-		const auto smallDesc = rhi::helpers::ResourceDesc::Buffer(1000, rhi::HeapType::DeviceLocal, rhi::RF_AllowUnorderedAccess);
-		const auto ownDesc = rhi::helpers::ResourceDesc::Buffer(1000, rhi::HeapType::DeviceLocal, rhi::RF_OwnResource);
-		const auto large = rhi::helpers::ResourceDesc::Buffer(1024 * 1024, rhi::HeapType::DeviceLocal);
+		const auto smallDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 1000, rhi::HeapType::DeviceLocal, rhi::RF_AllowUnorderedAccess);
+		const auto ownDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 1000, rhi::HeapType::DeviceLocal, rhi::RF_OwnResource);
+		const auto large = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 1024 * 1024, rhi::HeapType::DeviceLocal);
 		rhi::ResourceAllocationInfo info[3]{};
 		device->GetResourceAllocationInfo(&smallDesc, 1, &info[0]);
 		device->GetResourceAllocationInfo(&ownDesc, 1, &info[1]);
@@ -129,11 +129,11 @@ int main() {
 
 	// Two device buffers in one heap at 512-byte starts, an upload and a readback buffer, and an own-resource buffer at 64 KiB.
 	rhi::ResourcePtr a, b, upload, readback, own;
-	if (!Check(device->CreatePlacedResource(deviceHeap->GetHandle(), 512, rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::DeviceLocal, rhi::RF_AllowUnorderedAccess, "packed A"), a), "place A") ||
-		!Check(device->CreatePlacedResource(deviceHeap->GetHandle(), 1024 + kBytes, rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::DeviceLocal, {}, "packed B"), b), "place B") ||
-		!Check(device->CreatePlacedResource(uploadHeap->GetHandle(), 1024, rhi::helpers::ResourceDesc::Buffer(2 * kBytes, rhi::HeapType::Upload, {}, "packed upload"), upload), "place upload") ||
-		!Check(device->CreatePlacedResource(readbackHeap->GetHandle(), 1536, rhi::helpers::ResourceDesc::Buffer(2 * kBytes, rhi::HeapType::Readback, {}, "packed readback"), readback), "place readback") ||
-		!Check(device->CreatePlacedResource(deviceHeap->GetHandle(), 65536, rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::DeviceLocal, rhi::RF_OwnResource, "own"), own), "place own"))
+	if (!Check(device->CreatePlacedResource(deviceHeap->GetHandle(), 512, rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::DeviceLocal, rhi::RF_AllowUnorderedAccess, "packed A"), a), "place A") ||
+		!Check(device->CreatePlacedResource(deviceHeap->GetHandle(), 1024 + kBytes, rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::DeviceLocal, {}, "packed B"), b), "place B") ||
+		!Check(device->CreatePlacedResource(uploadHeap->GetHandle(), 1024, rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 2 * kBytes, rhi::HeapType::Upload, {}, "packed upload"), upload), "place upload") ||
+		!Check(device->CreatePlacedResource(readbackHeap->GetHandle(), 1536, rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 2 * kBytes, rhi::HeapType::Readback, {}, "packed readback"), readback), "place readback") ||
+		!Check(device->CreatePlacedResource(deviceHeap->GetHandle(), 65536, rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::DeviceLocal, rhi::RF_OwnResource, "own"), own), "place own"))
 		return 1;
 
 	// Addresses: the buffers of one heap are their offsets apart.
@@ -194,7 +194,7 @@ int main() {
 
 	// A texture to copy through, from a packed upload buffer and back into a packed readback buffer.
 	rhi::ResourcePtr texture;
-	if (!Check(device->CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, 16, 16, 1, 1, 1,
+	if (!Check(device->CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, 16, 16, 1, 1, 1,
 		rhi::ResourceLayout::Undefined, nullptr, {}, "packed smoke texture"), texture), "CreateCommittedResource texture"))
 		return 1;
 	rhi::CopyableFootprint footprint{};
