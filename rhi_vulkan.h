@@ -243,6 +243,9 @@ namespace rhi {
 		uint64_t progressSubmitted = 0;
 		uint64_t progressCompleted = 0;  // the last completed value read (VkCheckListIdleLocked)
 		VulkanSubmitLog submitLog;
+		// Waits of wait-only submissions, carried into the queue's next submission with work or signals. A semaphore wait
+		// orders only its own batch, so a batch with nothing in it would order nothing after it. Under submitMutex.
+		std::vector<TimelinePoint> carriedWaits;
 	};
 
 	struct VulkanImageViewSlot;

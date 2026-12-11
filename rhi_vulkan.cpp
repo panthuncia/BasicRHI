@@ -7690,7 +7690,8 @@ namespace rhi {
 			return progress;
 		}
 
-		static Result q_submit(Queue* queue, Span<CommandList> lists, const SubmitDesc& submit) noexcept {
+		static Result q_submit(Queue* queue, Span<CommandList> lists, const SubmitDesc& submitIn) noexcept {
+			SubmitDesc submit = submitIn;
 			ZoneScopedN("RHI.Vulkan.Submit");
 			auto* impl = queue ? static_cast<VulkanDevice*>(queue->impl) : nullptr;
 			if (!impl || impl->device == VK_NULL_HANDLE) {
@@ -7718,6 +7719,27 @@ namespace rhi {
 
 			if (lists.size == 0 && submit.waits.size == 0 && submit.signals.size == 0) {
 				return Result::Ok;
+			}
+			// A wait-only submission orders nothing after its own batch on Vulkan (unlike a D3D12 queue wait), so its waits go into
+			// the queue's next submission that has work or signals, which they then order.
+			if (lists.size == 0 && submit.signals.size == 0) {
+				try {
+					queueState->carriedWaits.insert(queueState->carriedWaits.end(), submit.waits.data, submit.waits.data + submit.waits.size);
+				} catch (...) {
+					RHI_FAIL(Result::OutOfMemory);
+				}
+				return Result::Ok;
+			}
+			std::vector<TimelinePoint> carried;
+			if (!queueState->carriedWaits.empty()) {
+				carried.swap(queueState->carriedWaits);
+				// A carried wait whose timeline was destroyed since is dropped: its owner waited for its work before destroying it.
+				std::erase_if(carried, [&](const TimelinePoint& wait) {
+					const VulkanTimeline* timeline = VkTimelineState(impl, wait.t);
+					return !timeline || timeline->semaphore == VK_NULL_HANDLE;
+				});
+				carried.insert(carried.end(), submit.waits.data, submit.waits.data + submit.waits.size);
+				submit.waits = Span<TimelinePoint>(carried.data(), static_cast<uint32_t>(carried.size()));
 			}
 			// First: making it can move the timeline pool.
 			const bool signalProgress = impl->timelineSemaphoreEnabled && VkQueueProgressTimeline(impl, *queueState) != nullptr;
