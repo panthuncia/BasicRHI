@@ -166,6 +166,30 @@ namespace rhi::ma
         uint64_t largestFreeRange = 0; // the largest free range in any block
     };
 
+    /** \brief Allocator::PlanSpillDrain's rule for choosing the spill pool's blocks to empty. */
+    struct DrainPolicy
+    {
+        /// A block drains only while its allocations take at most this share of it.
+        float maxFill = 0.5f;
+        /// The blocks that stay keep this share of the draining blocks' bytes free beyond them.
+        float spare = 0.25f;
+        /// Nothing drains while the pool's free space is below this.
+        uint64_t minFreeBytes = 0;
+    };
+
+    /** \brief The spill pool after Allocator::PlanSpillDrain. */
+    struct DrainReport
+    {
+        uint32_t blocks = 0;
+        uint64_t blockBytes = 0;
+        uint64_t usedBytes = 0;
+        uint32_t draining = 0;          // blocks new allocations avoid
+        uint64_t drainingBytes = 0;     // their size
+        uint64_t drainingUsedBytes = 0; // what their allocations take
+        uint64_t drainedBlocks = 0;     // draining blocks freed once empty, since the pool was made
+        uint64_t drainedBytes = 0;
+    };
+
     class Allocation;
 
     /** \brief One block, as Allocator::VisitBlocks reports it. */
@@ -217,6 +241,10 @@ namespace rhi::ma
         over budget. Only for allocations of heap type DeviceLocal without a custom pool. Allocation::GetPlacement
         says where it landed. */
         AllocationFlagSpillable = 0x20,
+        /** A move out of a draining block (Allocator::PlanSpillDrain): its owner makes a copy and lets the old one go.
+        Only blocks that are not draining take it. With AllocationFlagSpillable it fails rather than open a block or go to
+        system memory. */
+        AllocationFlagCompaction = 0x40,
 
         AllocationFlagStrategyMinMemory = 0x00010000,
         AllocationFlagStrategyMinTime = 0x00020000,
@@ -563,6 +591,9 @@ namespace rhi::ma
         const char* GetOwner() const noexcept;
         /// Where the memory is.
         AllocationPlacement GetPlacement() const noexcept { return m_placement; }
+        /// True while the allocation's block is draining (Allocator::PlanSpillDrain): its owner may move it out with
+        /// AllocationFlagCompaction. Any thread; the answer can change at the next plan.
+        bool InDrainingBlock() const noexcept;
     protected:
         void ReleaseThis();
     private:
@@ -870,6 +901,14 @@ namespace rhi::ma
         empty block holds nothing the GPU can use. The caller makes sure no defragmentation context is open (its passes keep
         block indices). Any thread. */
         ReleasedBlocks ReleaseEmptyBlocks(MemorySegmentGroup segmentGroup) noexcept;
+        /** \brief Chooses the spill pool's blocks to empty, so they are freed as their allocations go. The sparsest blocks
+        drain, as many as the other blocks' free space takes with policy.spare to spare. New allocations avoid draining
+        blocks and take them only when no other block fits, before a new block is made; a draining block is freed as soon as
+        it is empty. Owners that can rebuild an allocation move it out with AllocationFlagCompaction
+        (Allocation::InDrainingBlock). A block stays draining while the rule holds; when it no longer does, every block stops
+        draining. Holds the pool's write lock for one pass over its blocks. False, with an empty report, before the spill pool
+        exists. Any thread. */
+        bool PlanSpillDrain(const DrainPolicy& policy, DrainReport& report) noexcept;
 
         AllocatorPimpl* m_Pimpl{};
 

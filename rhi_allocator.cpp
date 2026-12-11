@@ -43,6 +43,7 @@
 
 #ifndef _WIN32
 #include <shared_mutex>
+#include <atomic>
 #endif
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -5306,6 +5307,9 @@ namespace rhi::ma {
         // the move finishes (FinishMove or EndPass). Under the block vector's mutex. A block with open moves is
         // never freed, so a pass's allocation pointers stay valid while other blocks come and go.
         UINT32 m_OpenMoves = 0;
+        // Chosen to empty (BlockVector::PlanDrain): allocations avoid it, and it is freed once empty. Written under the block
+        // vector's write lock; Allocation::InDrainingBlock reads it without one.
+        std::atomic<bool> m_Draining{ false };
 
         NormalBlock(
             AllocatorPimpl* allocator,
@@ -5517,6 +5521,8 @@ Synchronized internally with a mutex.
         uint64_t VisitBlocks(uint32_t vectorNumber, BlockVisitor visit, void* context);
         // Frees every block with no allocation, the hysteresis block included, down to the minimum block count.
         ReleasedBlocks ReleaseEmptyBlocks();
+        // Allocator::PlanSpillDrain for this vector.
+        void PlanDrain(const DrainPolicy& policy, DrainReport& report);
 
         Result CreateResource(
             UINT64 size,
@@ -5553,6 +5559,9 @@ Synchronized internally with a mutex.
         // Incrementally sorted by sumFreeSize, ascending.
         Vector<NormalBlock*> m_Blocks;
         UINT64 m_BlockSetGeneration = 0;
+        // Draining blocks freed once empty (PlanDrain). Under m_Mutex.
+        UINT64 m_DrainedBlocks = 0;
+        UINT64 m_DrainedBytes = 0;
         UINT m_NextBlockId;
         bool m_IncrementalSort = true;
 
@@ -8106,10 +8115,17 @@ Synchronized internally with a mutex.
             // pBlock became empty after this deallocation.
             if (pBlock->m_pMetadata->IsEmpty())
             {
-                // Already has empty Allocation. We don't want to have two, so delete this one.
-                if ((m_HasEmptyBlock || budgetExceeded) &&
+                // Already has empty Allocation. We don't want to have two, so delete this one. A draining block was
+                // chosen to go, so it goes as soon as it is empty.
+                const bool draining = pBlock->m_Draining.load(std::memory_order_relaxed);
+                if ((m_HasEmptyBlock || budgetExceeded || draining) &&
                     blockCount > m_MinBlockCount && pBlock->m_OpenMoves == 0)
                 {
+                    if (draining)
+                    {
+                        ++m_DrainedBlocks;
+                        m_DrainedBytes += pBlock->m_pMetadata->GetSize();
+                    }
                     pBlockToDelete = pBlock;
                     Remove(pBlock);
                 }
@@ -8233,6 +8249,66 @@ Synchronized internally with a mutex.
         for (NormalBlock* const pBlock : toDelete)
             D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
         return released;
+    }
+
+    void BlockVector::PlanDrain(const DrainPolicy& policy, DrainReport& report)
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        report = {};
+        UINT64 freeBytes = 0;
+        for (const NormalBlock* const pBlock : m_Blocks)
+        {
+            const UINT64 size = pBlock->m_pMetadata->GetSize();
+            const UINT64 used = size - pBlock->m_pMetadata->GetSumFreeSize();
+            ++report.blocks;
+            report.blockBytes += size;
+            report.usedBytes += used;
+            freeBytes += size - used;
+        }
+        report.drainedBlocks = m_DrainedBlocks;
+        report.drainedBytes = m_DrainedBytes;
+
+        // Blocks that may drain: at most maxFill used, emptiest first, those already draining first among equals so a plan keeps
+        // its blocks. Each one taken adds its allocations to what the others must take and removes its free space from theirs.
+        Vector<NormalBlock*> candidates(m_hAllocator->GetAllocs());
+        const auto usedOf = [](const NormalBlock* pBlock) { return pBlock->m_pMetadata->GetSize() - pBlock->m_pMetadata->GetSumFreeSize(); };
+        if (freeBytes >= policy.minFreeBytes && m_Blocks.size() > D3D12MA_MAX(m_MinBlockCount, size_t(1)))
+        {
+            for (NormalBlock* const pBlock : m_Blocks)
+                if (static_cast<double>(usedOf(pBlock)) <= static_cast<double>(policy.maxFill) * static_cast<double>(pBlock->m_pMetadata->GetSize()))
+                    candidates.push_back(pBlock);
+            const auto emptierFirst = [&](const NormalBlock* a, const NormalBlock* b) {
+                const UINT64 ua = usedOf(a);
+                const UINT64 ub = usedOf(b);
+                if (ua != ub)
+                    return ua < ub;
+                return a->m_Draining.load(std::memory_order_relaxed) && !b->m_Draining.load(std::memory_order_relaxed);
+            };
+            D3D12MA_SORT(candidates.begin(), candidates.end(), emptierFirst);
+        }
+        UINT64 drainingUsed = 0, otherFree = freeBytes;
+        size_t chosen = 0;
+        for (; chosen < candidates.size() && m_Blocks.size() - chosen > D3D12MA_MAX(m_MinBlockCount, size_t(1)); ++chosen)
+        {
+            const NormalBlock* const pBlock = candidates[chosen];
+            const UINT64 used = usedOf(pBlock);
+            const UINT64 nextUsed = drainingUsed + used;
+            const UINT64 nextFree = otherFree - (pBlock->m_pMetadata->GetSize() - used);
+            if (static_cast<double>(nextUsed) * (1.0 + static_cast<double>(policy.spare)) > static_cast<double>(nextFree))
+                break;
+            drainingUsed = nextUsed;
+            otherFree = nextFree;
+        }
+        for (NormalBlock* const pBlock : m_Blocks)
+            pBlock->m_Draining.store(false, std::memory_order_relaxed);
+        for (size_t i = 0; i < chosen; ++i)
+        {
+            NormalBlock* const pBlock = candidates[i];
+            pBlock->m_Draining.store(true, std::memory_order_relaxed);
+            ++report.draining;
+            report.drainingBytes += pBlock->m_pMetadata->GetSize();
+            report.drainingUsedBytes += usedOf(pBlock);
+        }
     }
 
     Result BlockVector::CreateResource(
@@ -8416,22 +8492,29 @@ Synchronized internally with a mutex.
 
         // 1. Search existing allocations
         {
-            // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
-            for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
+            // Forward order in m_Blocks - prefer blocks with smallest amount of free space. Draining blocks (PlanDrain)
+            // come after every other block, and a compaction move never goes into one.
+            const bool compaction = (allocDesc.flags & AllocationFlagCompaction) != 0;
+            for (int pass = 0; pass < (compaction ? 1 : 2); ++pass)
             {
-                NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
-                D3D12MA_ASSERT(pCurrBlock);
-                auto hr = AllocateFromBlock(
-                    pCurrBlock,
-                    size,
-                    alignment,
-                    allocDesc.flags,
-                    allocDesc.privateData,
-                    allocDesc.flags & AllocationFlagStrategyMask,
-                    pAllocation);
-                if (IsOk(hr))
+                for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
                 {
-                    return hr;
+                    NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
+                    D3D12MA_ASSERT(pCurrBlock);
+                    if (pCurrBlock->m_Draining.load(std::memory_order_relaxed) != (pass == 1))
+                        continue;
+                    auto hr = AllocateFromBlock(
+                        pCurrBlock,
+                        size,
+                        alignment,
+                        allocDesc.flags,
+                        allocDesc.privateData,
+                        allocDesc.flags & AllocationFlagStrategyMask,
+                        pAllocation);
+                    if (IsOk(hr))
+                    {
+                        return hr;
+                    }
                 }
             }
         }
@@ -9503,6 +9586,11 @@ Synchronized internally with a mutex.
 		m_resource = std::move(pResource);
     }
 
+    bool Allocation::InDrainingBlock() const noexcept
+    {
+        return m_PackedData.GetType() == TYPE_PLACED && m_Placed.block && m_Placed.block->m_Draining.load(std::memory_order_relaxed);
+    }
+
     HeapHandle Allocation::GetHeap() const noexcept
     {
         switch (m_PackedData.GetType())
@@ -9833,15 +9921,24 @@ Synchronized internally with a mutex.
             }
             Pool* spillPool = nullptr;
             Result hr = pimpl->GetPlacementPool(allocator, HeapType::DeviceLocal, spillPool);
+            // A compaction move only goes into a spill-pool block that is not draining: no new block, no committed memory, and
+            // no system memory, since it moves an allocation that already has its place.
+            const bool compaction = (desc.flags & AllocationFlagCompaction) != 0;
             if (IsOk(hr))
             {
                 AllocationDesc spillDesc = desc;
                 spillDesc.customPool = spillPool;
                 if (forced != PlacementOverride::DeviceLocal)
                     spillDesc.flags |= AllocationFlagWithinBudget;
+                if (compaction)
+                    spillDesc.flags |= AllocationFlagNeverAllocate;
                 hr = allocate(spillDesc, false);
-                if (IsOk(hr) || forced == PlacementOverride::DeviceLocal)
+                if (IsOk(hr) || forced == PlacementOverride::DeviceLocal || compaction)
                     return finish(hr, HeapType::DeviceLocal, false);
+            }
+            else if (compaction)
+            {
+                return hr;
             }
         }
 
@@ -9946,6 +10043,21 @@ Synchronized internally with a mutex.
                 longest = D3D12MA_MAX(longest, vector.VisitBlocks(vectorNumber, visit, context));
         });
         return longest;
+    }
+
+    bool Allocator::PlanSpillDrain(const DrainPolicy& policy, DrainReport& report) noexcept
+    {
+        report = {};
+        Pool* pool = nullptr;
+        {
+            const std::lock_guard lock(m_Pimpl->m_PlacementPoolsMutex);
+            pool = m_Pimpl->m_SpillPool;
+        }
+        // The spill pool lives as long as the allocator once made.
+        if (!pool)
+            return false;
+        pool->m_Pimpl->GetBlockVector()->PlanDrain(policy, report);
+        return true;
     }
 
     ReleasedBlocks Allocator::ReleaseEmptyBlocks(MemorySegmentGroup segmentGroup) noexcept
