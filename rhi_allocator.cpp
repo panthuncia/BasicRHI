@@ -8697,7 +8697,9 @@ Synchronized internally with a mutex.
                 const size_t movesOffset = m_Moves.size();
                 if (vector.GetBlockCount() > 1)
                     end = ComputeDefragmentation(vector, index);
-                else if (vector.GetBlockCount() == 1)
+                // A lone block that held a move the caller left in place is immovable: planning it again would propose
+                // the same moves every pass.
+                else if (vector.GetBlockCount() == 1 && m_ImmovableBlockCount == 0)
                     end = ReallocWithinBlock(vector, vector.GetBlock(0));
                 OpenMoves(movesOffset, index);
             }
