@@ -1082,6 +1082,9 @@ namespace rhi {
 		// VK_EXT_debug_utils was enabled on the instance: object names and command buffer labels may
 		// be issued. volk resolves the entry points whether or not it was, so a null check is not enough.
 		bool debugUtilsEnabled = false;
+		// The validation layer was enabled on the instance (DeviceCreateInfo::enableDebug). Pipelines then skip the binary and module
+		// identifier stores: the layer only checks, and GPU-assisted validation only instruments, the SPIR-V it is given.
+		bool validationLayerEnabled = false;
 		// A labelled pipeline's modules get the label as entry point and source file name (SpirvWithCaptureNames). Only with debug
 		// utils and a capture tool in the process (VkCaptureToolLoaded): the names make each pipeline's SPIR-V unique, so pipelines
 		// that would share stages stop sharing binary store entries and the driver's compiled stages. DXVK's crash-diagnostics

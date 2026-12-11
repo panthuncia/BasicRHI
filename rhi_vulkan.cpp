@@ -12599,9 +12599,9 @@ namespace rhi {
 		}
 
 		// Whether pipelines of this device go through the store now. Diagnostics that read the compile (pipeline statistics, ISA
-		// dumps, lowering dumps) skip it.
+		// dumps, lowering dumps) and the validation layer, which needs the SPIR-V, skip it.
 		static bool VkPipelineBinaryStoreUsable(VulkanDevice* impl) noexcept {
-			if (!impl->pipelineBinaryEnabled || VkLoweringDiagnosticsRequested() || PipelineStatisticsRequested(impl) || IsaDumpRequested(impl)) {
+			if (!impl->pipelineBinaryEnabled || impl->validationLayerEnabled || VkLoweringDiagnosticsRequested() || PipelineStatisticsRequested(impl) || IsaDumpRequested(impl)) {
 				return false;
 			}
 			const std::shared_lock lock(impl->pipelineBinaries.mutex);
@@ -13192,9 +13192,10 @@ namespace rhi {
 		}
 
 		// Whether lowered pipelines try the module identifier store first: it is open, and no diagnostic needs every module lowered
-		// or the compile's statistics or ISA.
+		// or the compile's statistics or ISA. The validation layer does: it can't check or
+		// instrument a pipeline made from identifiers, and the NVIDIA driver crashed building one under GPU-assisted validation.
 		static bool VkModuleIdentifierStoreUsable(VulkanDevice* impl) noexcept {
-			if (!impl->shaderModuleIdentifierEnabled || !vkGetShaderModuleIdentifierEXT || VkLoweringDiagnosticsRequested() || PipelineStatisticsRequested(impl) ||
+			if (!impl->shaderModuleIdentifierEnabled || !vkGetShaderModuleIdentifierEXT || impl->validationLayerEnabled || VkLoweringDiagnosticsRequested() || PipelineStatisticsRequested(impl) ||
 				IsaDumpRequested(impl)) {
 				return false;
 			}
@@ -21618,6 +21619,7 @@ namespace rhi {
 		auto impl = std::make_shared<VulkanDevice>();
 		impl->selfWeak = impl;
 		impl->instance = instance;
+		impl->validationLayerEnabled = vulkan::VkNameListContains(enabledLayers.data(), static_cast<uint32_t>(enabledLayers.size()), "VK_LAYER_KHRONOS_validation");
 		impl->debugUtilsEnabled = instanceExtensionEnabled(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) && !debugUtilsOnlyForAddresses;
 		impl->captureNames = impl->debugUtilsEnabled && VkCaptureToolLoaded();
 		if (enabledAddressBindingFeatures.reportAddressBinding == VK_TRUE && vkCreateDebugUtilsMessengerEXT) {
