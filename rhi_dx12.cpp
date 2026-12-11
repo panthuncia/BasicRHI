@@ -12099,13 +12099,17 @@ namespace rhi {
 
 			Dx12NoteCommand(rec, "CopyTextureRegion(dst subresource, src subresource, width << 32 | height)", dxDst.SubresourceIndex, dxSrc.SubresourceIndex,
 				(uint64_t(srcW) << 32) | srcH);
-			// Perform the copy
+			// A whole subresource (no offset, zero extent; a depth of 1 is the whole of a 2D one) is copied with no box: D3D12 then
+			// copies the subresource as stored, which for a block-compressed mip smaller than a block (2x2, 1x1) is the whole block.
+			// A box of the mip's own size is not a multiple of the block there, and the copy is invalid.
+			const bool whole = !src.x && !src.y && !src.z && !src.width && !src.height &&
+				(!src.depth || (src.depth == 1 && SrcT->dim != D3D12_RESOURCE_DIMENSION_TEXTURE3D));
 			// NOTE: Resources must already be in COPY_SOURCE / COPY_DEST layouts respectively.
 			rec->cl->CopyTextureRegion(
 				&dxDst,
 				dst.x, dst.y, dst.z,   // destination offsets
 				&dxSrc,
-				&srcBox);
+				whole ? nullptr : &srcBox);
 		}
 
 		static void cl_copyBufferRegion(CommandList* cl,
