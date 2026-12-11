@@ -5518,7 +5518,7 @@ Synchronized internally with a mutex.
         // Adds this vector's blocks to the census.
         void AddBlockCensus(BlockCensus& inoutCensus);
         // Allocator::VisitBlocks for this vector's blocks, one read-lock window per block. Returns the longest window, in microseconds.
-        uint64_t VisitBlocks(uint32_t vectorNumber, BlockVisitor visit, void* context);
+        uint64_t VisitBlocks(uint32_t vectorNumber, bool spillPool, BlockVisitor visit, void* context);
         // Frees every block with no allocation, the hysteresis block included, down to the minimum block count.
         ReleasedBlocks ReleaseEmptyBlocks();
         // Allocator::PlanSpillDrain for this vector.
@@ -8181,7 +8181,7 @@ Synchronized internally with a mutex.
         }
     }
 
-    uint64_t BlockVector::VisitBlocks(uint32_t vectorNumber, BlockVisitor visit, void* context)
+    uint64_t BlockVector::VisitBlocks(uint32_t vectorNumber, bool spillPool, BlockVisitor visit, void* context)
     {
         Vector<BlockAllocationVisit> allocations(m_hAllocator->GetAllocs());
         Vector<NormalBlock*> blocks(m_hAllocator->GetAllocs());
@@ -8215,6 +8215,8 @@ Synchronized internally with a mutex.
             block.heap = pBlock->GetHeap();
             block.size = metadata->GetSize();
             block.usedBytes = block.size - metadata->GetSumFreeSize();
+            block.spillPool = spillPool;
+            block.draining = pBlock->m_Draining.load(std::memory_order_relaxed);
             visit(context, block, allocations.data(), static_cast<uint32_t>(allocations.size()));
             longest = D3D12MA_MAX(longest, static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
@@ -10037,10 +10039,16 @@ Synchronized internally with a mutex.
         uint64_t longest = 0;
         uint32_t number = 0;
         const UINT wanted = static_cast<UINT>(segmentGroup);
+        const BlockVector* spill = nullptr;
+        {
+            const std::lock_guard lock(m_Pimpl->m_PlacementPoolsMutex);
+            if (m_Pimpl->m_SpillPool)
+                spill = m_Pimpl->m_SpillPool->m_Pimpl->GetBlockVector();
+        }
         m_Pimpl->ForEachBlockVector([&](BlockVector& vector, UINT group) {
             const uint32_t vectorNumber = number++;
             if (group == wanted)
-                longest = D3D12MA_MAX(longest, vector.VisitBlocks(vectorNumber, visit, context));
+                longest = D3D12MA_MAX(longest, vector.VisitBlocks(vectorNumber, &vector == spill, visit, context));
         });
         return longest;
     }

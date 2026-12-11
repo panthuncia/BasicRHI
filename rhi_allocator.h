@@ -199,6 +199,8 @@ namespace rhi::ma
         HeapHandle heap{};      // the block's heap: Allocation::GetHeap of every allocation in it
         uint64_t size = 0;
         uint64_t usedBytes = 0; // what its allocations take
+        bool spillPool = false; // the block is the spill pool's (AllocationFlagSpillable)
+        bool draining = false;  // Allocator::PlanSpillDrain chose it: new allocations avoid it, and it is freed once empty
     };
 
     /** \brief One allocation in a block, as Allocator::VisitBlocks reports it. The pointer is valid only during the call. */
