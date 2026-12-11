@@ -1184,10 +1184,12 @@ namespace rhi {
 		VulkanRegistry<VulkanTimeline> timelines;
 		// Timeline completion is polled from retirement/streaming threads while the
 		// render threads submit and deferred deletion can recycle registry slots.
-		// Keep registry lookup and the Vulkan operation using the returned object in
-		// one critical section so a slot cannot be destroyed or reused underneath it.
+		// Registry lookups hold timelinesMutex. A semaphore call made without it pins
+		// the timeline (activeHostWaits), and d_destroyTimeline waits on
+		// timelinesCondition until no pin is left.
 		mutable std::mutex timelinesMutex;
 		std::condition_variable timelinesCondition;
+		uint32_t timelineDestroyWaiters = 0;  // d_destroyTimeline calls waiting on timelinesCondition (under timelinesMutex)
 		// Semaphores of destroyed timelines that a submission still pending on a queue names (d_destroyTimeline): each goes once
 		// that queue's progress reaches the submission. An adopted device's host may still hold such a submission in its own
 		// stream (DXVK's), where it is handed to the driver later. Under timelinesMutex.

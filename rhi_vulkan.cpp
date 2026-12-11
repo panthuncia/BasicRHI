@@ -7227,34 +7227,81 @@ namespace rhi {
 			VkIgnoreUnused(sampler, name);
 		}
 
+		// A timeline's semaphore, pinned for a driver call made without timelinesMutex: activeHostWaits keeps d_destroyTimeline from
+		// destroying it meanwhile. A layer or driver may block in a semaphore call (GPU-assisted validation waits there for its queue
+		// thread), and a thread holding timelinesMutex across it would stop every other timeline call. timelinesMutex must be held.
+		static VkSemaphore VkPinTimelineLocked(VulkanDevice* impl, TimelineHandle handle) noexcept {
+			VulkanTimeline* timelineState = VkTimelineState(impl, handle);
+			if (!timelineState || timelineState->semaphore == VK_NULL_HANDLE) {
+				return VK_NULL_HANDLE;
+			}
+			++timelineState->activeHostWaits;
+			return timelineState->semaphore;
+		}
+
+		// Ends VkPinTimelineLocked's pin. timelinesMutex must be held. a_notify: a d_destroyTimeline waits for the last pin to end, so
+		// timelinesCondition is to be notified after releasing the mutex.
+		static VulkanTimeline* VkUnpinTimelineLocked(VulkanDevice* impl, TimelineHandle handle, bool& a_notify) noexcept {
+			VulkanTimeline* timelineState = VkTimelineState(impl, handle);
+			if (timelineState && timelineState->activeHostWaits != 0) {
+				--timelineState->activeHostWaits;
+			}
+			a_notify = impl->timelineDestroyWaiters != 0 && (!timelineState || timelineState->activeHostWaits == 0);
+			return timelineState;
+		}
+
 		static uint64_t tl_timelineCompletedValue(Timeline* timeline) noexcept {
 			auto* impl = timeline ? static_cast<VulkanDevice*>(timeline->impl) : nullptr;
 			if (!impl) {
 				return 0;
 			}
-			const std::lock_guard lock(impl->timelinesMutex);
-			VulkanTimeline* timelineState = VkTimelineState(impl, timeline ? timeline->GetHandle() : TimelineHandle{});
-			if (!timelineState || timelineState->semaphore == VK_NULL_HANDLE) {
-				return 0;
-			}
-			if (timelineState->integrityCookie != 0x564B54494D454C4Eull) {
-				spdlog::critical("Vulkan timeline registry integrity cookie was overwritten before completion polling.");
-				return 0;
+			const TimelineHandle handle = timeline->GetHandle();
+			VkSemaphore semaphore = VK_NULL_HANDLE;
+			{
+				const std::lock_guard lock(impl->timelinesMutex);
+				VulkanTimeline* timelineState = VkTimelineState(impl, handle);
+				if (!timelineState || timelineState->semaphore == VK_NULL_HANDLE) {
+					return 0;
+				}
+				if (timelineState->integrityCookie != 0x564B54494D454C4Eull) {
+					spdlog::critical("Vulkan timeline registry integrity cookie was overwritten before completion polling.");
+					return 0;
+				}
+				// Pinned as VkPinTimelineLocked does, from the lookup the cookie check made.
+				++timelineState->activeHostWaits;
+				semaphore = timelineState->semaphore;
 			}
 
 			uint64_t value = 0;
-			if (vkGetSemaphoreCounterValue(impl->device, timelineState->semaphore, &value) != VK_SUCCESS) {
+			const VkResult result = vkGetSemaphoreCounterValue(impl->device, semaphore, &value);
+			bool poisoned = false;
+			uint64_t lastSubmitted = 0;
+			bool importedD3D12Fence = false;
+			bool notify = false;
+			{
+				const std::lock_guard lock(impl->timelinesMutex);
+				VulkanTimeline* timelineState = VkUnpinTimelineLocked(impl, handle, notify);
+				if (result == VK_SUCCESS && value == UINT64_MAX && timelineState && timelineState->lastSubmittedSignalValue != UINT64_MAX &&
+					!std::atomic_ref<bool>(timelineState->poisonReported).exchange(true)) {
+					poisoned = true;
+					lastSubmitted = timelineState->lastSubmittedSignalValue;
+					importedD3D12Fence = timelineState->importedD3D12Fence;
+				}
+			}
+			if (notify) {
+				impl->timelinesCondition.notify_all();
+			}
+			if (result != VK_SUCCESS) {
 				return 0;
 			}
-			if (value == UINT64_MAX && timelineState->lastSubmittedSignalValue != UINT64_MAX && !std::atomic_ref<bool>(timelineState->poisonReported).exchange(true)) {
-				const TimelineHandle handle = timeline->GetHandle();
+			if (poisoned) {
 				spdlog::critical(
 					"Vulkan timeline(idx={}, gen={}) reports completed UINT64_MAX, but BasicRHI highest submitted signal is {}. Raw semaphore={}, suggesting an external signal path or semaphore object corruption.",
 					handle.index,
 					handle.generation,
-					timelineState->lastSubmittedSignalValue,
-					reinterpret_cast<uint64_t>(timelineState->semaphore));
-				spdlog::critical("Vulkan poisoned timeline kind={}", timelineState->importedD3D12Fence ? "imported-d3d12-fence" : "native-vulkan");
+					lastSubmitted,
+					reinterpret_cast<uint64_t>(semaphore));
+				spdlog::critical("Vulkan poisoned timeline kind={}", importedD3D12Fence ? "imported-d3d12-fence" : "native-vulkan");
 				// Windows sets a removed device's fences to UINT64_MAX: on an adopted device this is often the first sign of a lost
 				// device BasicRHI sees, since the host submits. The crash markers say which of BasicRHI's lists were still running.
 				const std::string where = std::format("Vulkan timeline(idx={})", handle.index);
@@ -7269,18 +7316,33 @@ namespace rhi {
 			if (!impl) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
-			const std::lock_guard lock(impl->timelinesMutex);
-			VulkanTimeline* timelineState = VkTimelineState(impl, timeline->GetHandle());
-			if (!timelineState || timelineState->semaphore == VK_NULL_HANDLE) {
+			const TimelineHandle handle = timeline->GetHandle();
+			VkSemaphore semaphore = VK_NULL_HANDLE;
+			{
+				const std::lock_guard lock(impl->timelinesMutex);
+				semaphore = VkPinTimelineLocked(impl, handle);
+			}
+			if (semaphore == VK_NULL_HANDLE) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			VkSemaphoreSignalInfo signal{ VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
-			signal.semaphore = timelineState->semaphore;
+			signal.semaphore = semaphore;
 			signal.value = value;
-			if (const VkResult result = vkSignalSemaphore(impl->device, &signal); result != VK_SUCCESS) {
+			const VkResult result = vkSignalSemaphore(impl->device, &signal);
+			bool notify = false;
+			{
+				const std::lock_guard lock(impl->timelinesMutex);
+				VulkanTimeline* timelineState = VkUnpinTimelineLocked(impl, handle, notify);
+				if (result == VK_SUCCESS && timelineState) {
+					timelineState->lastSubmittedSignalValue = (std::max)(timelineState->lastSubmittedSignalValue, value);
+				}
+			}
+			if (notify) {
+				impl->timelinesCondition.notify_all();
+			}
+			if (result != VK_SUCCESS) {
 				RHI_FAIL(ToRHI(result));
 			}
-			timelineState->lastSubmittedSignalValue = (std::max)(timelineState->lastSubmittedSignalValue, value);
 			return Result::Ok;
 		}
 
@@ -17882,10 +17944,12 @@ namespace rhi {
 			if (!timeline) {
 				return;
 			}
+			++impl->timelineDestroyWaiters;
 			impl->timelinesCondition.wait(lock, [&] {
 				VulkanTimeline* current = VkTimelineState(impl, handle);
 				return !current || current->activeHostWaits == 0;
 			});
+			--impl->timelineDestroyWaiters;
 			timeline = VkTimelineState(impl, handle);
 			if (!timeline) {
 				return;
