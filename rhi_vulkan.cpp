@@ -17826,6 +17826,54 @@ namespace rhi {
 			return Result::Ok;
 		}
 
+		// Destroys the parked semaphores whose queue reached the submission that named them, or whose queue went (its progress
+		// timeline with it, after a wait for what it ran). timelinesMutex must be held.
+		static void VkReapParkedSemaphoresLocked(VulkanDevice* impl) noexcept {
+			if (impl->parkedSemaphores.empty()) return;
+			std::erase_if(impl->parkedSemaphores, [&](const VulkanDevice::ParkedSemaphore& parked) {
+				const VulkanTimeline* progress = VkTimelineState(impl, parked.progress);
+				uint64_t completed = 0;
+				if (progress && progress->semaphore != VK_NULL_HANDLE &&
+					(vkGetSemaphoreCounterValue(impl->device, progress->semaphore, &completed) != VK_SUCCESS || completed < parked.value))
+					return false;
+				vkDestroySemaphore(impl->device, parked.semaphore, nullptr);
+				CountDriverCall(g_driverCalls.semaphoresDestroyed);
+				return true;
+			});
+		}
+
+		// The highest progress value of a submission still pending on a queue that waits for or signals the timeline, by the queue
+		// submission log (its last kEntries submissions, the first six waits and signals of each). False when none. timelinesMutex must
+		// be held.
+		static bool VkPendingUseLocked(VulkanDevice* impl, TimelineHandle handle, TimelineHandle& progressOut, uint64_t& valueOut) noexcept {
+			bool found = false;
+			for (auto& slot : impl->queues.slots) {
+				if (!slot.alive || !slot.obj.hasProgress) continue;
+				const VulkanTimeline* progress = VkTimelineState(impl, slot.obj.progress);
+				uint64_t completed = 0;
+				if (!progress || vkGetSemaphoreCounterValue(impl->device, progress->semaphore, &completed) != VK_SUCCESS) continue;
+				const auto& log = slot.obj.submitLog;
+				for (uint64_t index = log.count > VulkanSubmitLog::kEntries ? log.count - VulkanSubmitLog::kEntries : 0; index < log.count; ++index) {
+					const auto& entry = log.entries[index % VulkanSubmitLog::kEntries];
+					if (entry.progress <= completed) continue;
+					bool named = false;
+					for (uint8_t w = 0; w < entry.waitCount; ++w)
+						named = named || (entry.waits[w].t.index == handle.index && entry.waits[w].t.generation == handle.generation);
+					for (uint8_t i = 0; i < entry.signalCount; ++i)
+						named = named || (entry.signals[i].t.index == handle.index && entry.signals[i].t.generation == handle.generation);
+					if (!named) continue;
+					// One queue per timeline is enough in practice; the latest pending use on the first queue that has one.
+					if (!found || entry.progress > valueOut) {
+						progressOut = slot.obj.progress;
+						valueOut = entry.progress;
+					}
+					found = true;
+				}
+				if (found) break;
+			}
+			return found;
+		}
+
 		static void d_destroyTimeline(DeviceDeletionContext* context, TimelineHandle handle) noexcept {
 			auto* impl = context ? static_cast<VulkanDevice*>(context->impl) : nullptr;
 			if (!impl) return;
@@ -17843,9 +17891,26 @@ namespace rhi {
 				return;
 			}
 			VkCheckTimelineDestroyLocked(impl, handle, *timeline);
+			VkReapParkedSemaphoresLocked(impl);
 			if (timeline->semaphore != VK_NULL_HANDLE) {
-				vkDestroySemaphore(impl->device, timeline->semaphore, nullptr);
-				CountDriverCall(g_driverCalls.semaphoresDestroyed);
+				// A submission still pending names it: destroying the semaphore now is invalid, and a host that hands the submission
+				// to the driver later (guest's DXVK stream) would pass a destroyed handle. It is parked until that submission is done.
+				TimelineHandle progress{};
+				uint64_t value = 0;
+				bool parked = false;
+				if (VkPendingUseLocked(impl, handle, progress, value)) {
+					try {
+						impl->parkedSemaphores.push_back({ timeline->semaphore, progress, value });
+						parked = true;
+						spdlog::info("Vulkan timeline t{}: its semaphore is kept until queue progress {}, which a pending submission that names it signals",
+							handle.index, value);
+					} catch (...) {
+					}
+				}
+				if (!parked) {
+					vkDestroySemaphore(impl->device, timeline->semaphore, nullptr);
+					CountDriverCall(g_driverCalls.semaphoresDestroyed);
+				}
 			}
 			impl->timelines.free(handle);
 		}
@@ -18834,6 +18899,9 @@ namespace rhi {
 		VkDestroyPlaceholderInputBuffer(this);
 
 		if (device != VK_NULL_HANDLE) {
+			for (const auto& parked : parkedSemaphores)
+				if (parked.semaphore != VK_NULL_HANDLE) vkDestroySemaphore(device, parked.semaphore, nullptr);
+			parkedSemaphores.clear();
 			for (auto& slot : timelines.slots) {
 				if (slot.alive && slot.obj.semaphore != VK_NULL_HANDLE) {
 					vkDestroySemaphore(device, slot.obj.semaphore, nullptr);

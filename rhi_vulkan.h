@@ -1188,6 +1188,15 @@ namespace rhi {
 		// one critical section so a slot cannot be destroyed or reused underneath it.
 		mutable std::mutex timelinesMutex;
 		std::condition_variable timelinesCondition;
+		// Semaphores of destroyed timelines that a submission still pending on a queue names (d_destroyTimeline): each goes once
+		// that queue's progress reaches the submission. An adopted device's host may still hold such a submission in its own
+		// stream (DXVK's), where it is handed to the driver later. Under timelinesMutex.
+		struct ParkedSemaphore {
+			VkSemaphore semaphore = VK_NULL_HANDLE;
+			TimelineHandle progress{};
+			uint64_t value = 0;
+		};
+		std::vector<ParkedSemaphore> parkedSemaphores;
 		// Serializes BasicRHI's queue operations (submits, presents, idling a queue), which Vulkan requires to be externally
 		// synchronized per queue, and keeps each queue's progress values in submission order. Taken before timelinesMutex. The
 		// queue calls themselves run without timelinesMutex: a capture layer (RenderDoc) can block inside vkQueueSubmit until the
