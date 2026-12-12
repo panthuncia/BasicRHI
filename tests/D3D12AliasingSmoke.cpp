@@ -157,6 +157,42 @@ int main() {
 		return 1;
 	}
 
+	// A render target whose first use is a copy that does not run (a pass a host turned off): its discard into the copy layout
+	// must leave it ready for its next use.
+	auto targetDesc = textureDesc;
+	targetDesc.texture.mipLevels = 1;
+	targetDesc.resourceFlags = rhi::RF_AllowRenderTarget;
+	targetDesc.debugName = "D3D12 alias smoke target";
+	rhi::HeapPtr targetHeap;
+	rhi::ResourcePtr target;
+	rhi::ResourcePtr copy;
+	if (!Check(device->CreateHeap(rhi::HeapDesc{
+			.sizeBytes = 4ull * 1024ull * 1024ull,
+			.alignment = 0,
+			.memory = rhi::HeapType::DeviceLocal,
+			.flags = rhi::HeapFlags::AllowOnlyRtDsTextures,
+			.debugName = "D3D12 alias smoke target heap",
+		}, targetHeap), "CreateHeap for targets")
+		|| !Check(device->CreatePlacedResource(targetHeap->GetHandle(), 0, targetDesc, target), "CreatePlacedResource target")
+		|| !Check(device->CreatePlacedResource(targetHeap->GetHandle(), 2ull * 1024ull * 1024ull, targetDesc, copy), "CreatePlacedResource copy")) {
+		return 1;
+	}
+	commandList->Recycle(allocator.Get());
+	const rhi::TextureSubresourceRange first{ 0, 1, 0, 1, 0, 1 };
+	for (const auto& texture : { target->GetHandle(), copy->GetHandle() })
+		TextureBarrier(commandList.Get(), texture, first,
+			rhi::ResourceAccessType::None, rhi::ResourceAccessType::CopyDest,
+			rhi::ResourceLayout::Undefined, rhi::ResourceLayout::CopyDest, true);
+	TextureBarrier(commandList.Get(), target->GetHandle(), first,
+		rhi::ResourceAccessType::CopyDest, rhi::ResourceAccessType::CopySource,
+		rhi::ResourceLayout::CopyDest, rhi::ResourceLayout::CopySource, false);
+	commandList->CopyTextureRegion({ .texture = copy->GetHandle(), .width = 128, .height = 128 },
+		{ .texture = target->GetHandle(), .width = 128, .height = 128 });
+	commandList->End();
+	if (!SubmitAndWait(device.Get(), graphicsQueue, commandList.Get())) {
+		return 1;
+	}
+
 	if (HasDebugLayerErrors(nativeDevice, firstMessage)) {
 		return 1;
 	}

@@ -11606,9 +11606,11 @@ namespace rhi {
 			// storage so parallel recording does not allocate and free several small
 			// vectors for every barrier call through the process heap.
 			static thread_local std::vector<D3D12_TEXTURE_BARRIER> tex;
+			static thread_local std::vector<D3D12_TEXTURE_BARRIER> initialise;
 			static thread_local std::vector<D3D12_BUFFER_BARRIER>  buf;
 			static thread_local std::vector<D3D12_GLOBAL_BARRIER>  glob;
 			tex.clear();
+			initialise.clear();
 			buf.clear();
 			glob.clear();
 
@@ -11732,6 +11734,23 @@ namespace rhi {
 					commonAccess(tb.LayoutBefore, tb.AccessBefore, "before");
 					commonAccess(tb.LayoutAfter, tb.AccessAfter, "after");
 				}
+				// A discard initialises a render or depth target only in a layout that writes it. Into any other layout (a first use
+				// that copies, and may not run) the target would stay uninitialised, and D3D12 allows no other use of it then. It is
+				// discarded as an attachment first and moved to its layout by a second barrier call.
+				const auto targetFlags = T->res->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+				if (nativeDiscard && targetFlags && l->type == D3D12_COMMAND_LIST_TYPE_DIRECT && tb.LayoutAfter != D3D12_BARRIER_LAYOUT_RENDER_TARGET &&
+					tb.LayoutAfter != D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE && tb.LayoutAfter != D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS) {
+					const bool depth = (targetFlags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+					auto discard = tb;
+					discard.SyncAfter = depth ? D3D12_BARRIER_SYNC_DEPTH_STENCIL : D3D12_BARRIER_SYNC_RENDER_TARGET;
+					discard.AccessAfter = depth ? D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE : D3D12_BARRIER_ACCESS_RENDER_TARGET;
+					discard.LayoutAfter = depth ? D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE : D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+					initialise.push_back(discard);
+					tb.SyncBefore = discard.SyncAfter;
+					tb.AccessBefore = discard.AccessAfter;
+					tb.LayoutBefore = discard.LayoutAfter;
+					tb.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
+				}
 				tex.push_back(tb);
 			}
 
@@ -11823,6 +11842,15 @@ namespace rhi {
 				globalAccess(gb.AccessAfter);
 				listTypeScope(gb);
 				glob.push_back(gb);
+			}
+
+			if (!initialise.empty()) {
+				D3D12_BARRIER_GROUP g{};
+				g.Type = D3D12_BARRIER_TYPE_TEXTURE;
+				g.NumBarriers = (UINT)initialise.size();
+				g.pTextureBarriers = initialise.data();
+				Dx12NoteCommand(l, "Barrier(discards)", initialise.size());
+				l->cl->Barrier(1, &g);
 			}
 
 			// There can be at most one group of each barrier kind. Keep this on the
