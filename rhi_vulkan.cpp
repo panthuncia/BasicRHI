@@ -6804,6 +6804,11 @@ namespace rhi {
 			compatibility.pPresentModes = modes.data();
 			if (!query(presentMode, &compatibility, capabilities)) return;
 			modes.resize(compatibility.presentModeCount);
+			// Only the modes VkPresentModeForVsync picks. The surface also lists modes that need a feature this device does not enable
+			// (FIFO_LATEST_READY), which a swapchain may not name.
+			std::erase_if(modes, [](VkPresentModeKHR mode) {
+				return mode != VK_PRESENT_MODE_FIFO_KHR && mode != VK_PRESENT_MODE_IMMEDIATE_KHR && mode != VK_PRESENT_MODE_MAILBOX_KHR;
+			});
 			if (modes.size() < 2) return;
 			for (VkPresentModeKHR mode : modes) {
 				if (query(mode, nullptr, capabilities)) minImageCount = (std::max)(minImageCount, capabilities.minImageCount);
