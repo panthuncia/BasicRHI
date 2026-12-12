@@ -11266,10 +11266,14 @@ namespace rhi {
 			if (!VkLeavePass(commandList, *commandListState)) {
 				return;
 			}
-			// Occlusion and pipeline statistics queries are begun on graphics or compute lists only, so their reset is a command:
-			// it runs again each time a kept recording is submitted, before the queries it begins. A host reset runs once, at
-			// record time, so a replayed begin would find its query still in use and the driver returns garbage.
-			if (queryPoolState->type == QueryType::Occlusion || queryPoolState->type == QueryType::PipelineStatistics) {
+			// The reset is a command: it runs again each time a kept recording is submitted, before the queries it begins or the
+			// timestamps it writes. A host reset runs once, at record time, so a replay would find its queries still available: a
+			// begin returns garbage, and a resolve can copy the last submission's timestamps. Only a transfer-only family, which has
+			// no reset command, resets its timestamps from the host; a list replayed there is not reset again.
+			const VulkanQueueState* queue = VkPrimaryQueueStateForKind(impl, commandListState->kind);
+			const bool transferOnly = queue && queue->familyIndex < impl->queueFamilyProperties.size() &&
+				(impl->queueFamilyProperties[queue->familyIndex].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0;
+			if (!transferOnly) {
 				vkCmdResetQueryPool(commandListState->commandBuffer, queryPoolState->pool, firstQuery, queryCount);
 				return;
 			}
