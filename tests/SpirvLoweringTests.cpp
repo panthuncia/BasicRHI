@@ -512,6 +512,7 @@ namespace {
 				a_checks.BoundAt(a_text, "accelerationStructureNV", 0, 16);
 				a_checks.BoundAt(a_text, "type_sampler", 1, 0);
 				a_checks.Count(a_text, "= OpVariable %\\S+ Uniform$", 1, "uniform variables (the constant buffer)");
+				a_checks.Count(a_text, "OpDecorate %\\S+ NonWritable$", 1, "NonWritable variables (the ByteAddressBuffer)");
 			};
 			cases.push_back(std::move(c));
 		}
@@ -528,7 +529,7 @@ namespace {
 				a_checks.Count(a_text, "= OpVariable %\\S+ Uniform$", 0, "uniform variables");
 				a_checks.HasNo(a_text, "OpTypePointer Uniform ", "Uniform pointers left");
 				a_checks.HasNo(a_text, "Binding 15$", "something on the uniform buffer binding");
-				a_checks.Count(a_text, "OpDecorate %\\S+ NonWritable$", 1, "NonWritable variables (the constant buffer)");
+				a_checks.Count(a_text, "OpDecorate %\\S+ NonWritable$", 2, "NonWritable variables (the constant buffer, the ByteAddressBuffer)");
 			};
 			cases.push_back(std::move(c));
 		}
@@ -742,7 +743,7 @@ namespace {
 
 		// The descriptor-sets model with bound uniform buffers (VkPlanBoundUniforms): push_index's space 9 blocks are uniform buffers of
 		// the push descriptor set 2. FrameC is the layout's first range (binding 0), FrameA and FrameB the next (bindings 1 and 2).
-		const auto boundUniformPlan = [](Case& a_case) {
+		const auto boundUniformPlan = [&](Case& a_case) {
 			AddAbiHeaps(a_case.plan);
 			a_case.plan.mappings.push_back(PushData(0, 0, 0, 16));
 			a_case.plan.mappings.push_back(BoundUniform(9, 0, 2, 1));

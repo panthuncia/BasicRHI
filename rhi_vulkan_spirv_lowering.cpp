@@ -1698,6 +1698,49 @@ namespace rhi::vulkan_binding {
 			}
 		};
 
+		// DXC marks a read-only buffer by its block's members (OpMemberDecorate NonWritable). AMD's driver looks only at the variable's
+		// own decoration: without it a fragment stage that loads from the buffer counts as one that may write memory, and one that may
+		// also discard is depth tested after shading, so it shades every hidden fragment. Puts the decoration on each storage buffer
+		// variable whose block's members all have it.
+		class ReadOnlyBufferVariablesPass final : public opt::Pass {
+		public:
+			const char* name() const override { return "basicrhi-read-only-buffer-variables"; }
+
+			Status Process() override {
+				std::set<uint32_t> readOnlyVariables;
+				std::map<uint32_t, std::set<uint32_t>> readOnlyMembers;
+				for (const Instruction& annotation : get_module()->annotations()) {
+					if (annotation.opcode() == spv::Op::OpDecorate && annotation.GetSingleWordInOperand(1) == uint32_t(spv::Decoration::NonWritable)) {
+						readOnlyVariables.insert(annotation.GetSingleWordInOperand(0));
+					}
+					else if (annotation.opcode() == spv::Op::OpMemberDecorate && annotation.GetSingleWordInOperand(2) == uint32_t(spv::Decoration::NonWritable)) {
+						readOnlyMembers[annotation.GetSingleWordInOperand(0)].insert(annotation.GetSingleWordInOperand(1));
+					}
+				}
+				std::vector<uint32_t> found;
+				for (const Instruction& inst : get_module()->types_values()) {
+					if (inst.opcode() != spv::Op::OpVariable || inst.GetSingleWordInOperand(0) != uint32_t(spv::StorageClass::StorageBuffer) ||
+						readOnlyVariables.contains(inst.result_id())) {
+						continue;
+					}
+					const Instruction* type = get_def_use_mgr()->GetDef(get_def_use_mgr()->GetDef(inst.type_id())->GetSingleWordInOperand(1));
+					while (type->opcode() == spv::Op::OpTypeArray || type->opcode() == spv::Op::OpTypeRuntimeArray) {
+						type = get_def_use_mgr()->GetDef(type->GetSingleWordInOperand(0));
+					}
+					const auto members = readOnlyMembers.find(type->result_id());
+					if (type->opcode() == spv::Op::OpTypeStruct && members != readOnlyMembers.end() && members->second.size() == type->NumInOperands()) {
+						found.push_back(inst.result_id());
+					}
+				}
+				for (const uint32_t variable : found) {
+					context()->AddAnnotationInst(std::make_unique<Instruction>(context(), spv::Op::OpDecorate, 0u, 0u,
+						opt::Instruction::OperandList{ { SPV_OPERAND_TYPE_ID, { variable } },
+							{ SPV_OPERAND_TYPE_DECORATION, { uint32_t(spv::Decoration::NonWritable) } } }));
+				}
+				return found.empty() ? Status::SuccessWithoutChange : Status::SuccessWithChange;
+			}
+		};
+
 		// LoweringTarget::fragmentHeapStorageUse: a fragment module that reads the mutable heap binding, but never as a storage buffer,
 		// gets a NonWritable storage buffer alias of the binding (a runtime array of { uint[] } blocks) and, at the start of the entry
 		// point, one load of element 0's first word whose result is unused. Runs after the cleanup passes, which would remove the load.
@@ -2013,6 +2056,8 @@ namespace rhi::vulkan_binding {
 			if (a_target.fragmentHeapStorageUse && !a_target.perType && a_stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
 				optimizer.RegisterPass(spvtools::Optimizer::PassToken(std::unique_ptr<spvtools::opt::Pass>(new FragmentHeapStorageUsePass(a_target))));
 			}
+
+			optimizer.RegisterPass(spvtools::Optimizer::PassToken(std::unique_ptr<spvtools::opt::Pass>(new ReadOnlyBufferVariablesPass())));
 
 			spvtools::OptimizerOptions options;
 			options.set_run_validator(false);  // DXC validated its output; ValidateLoweredModule checks ours in diagnostic mode
