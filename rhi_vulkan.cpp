@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <span>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <format>
@@ -1580,6 +1581,11 @@ namespace rhi {
 			a_robustness = impl->pipelineRobustness;
 			a_robustness.pNext = a_next;
 			return &a_robustness;
+		}
+
+		// The subgroup size a stage's SubobjShader::preferredWaveSize asks for; 0 when there is none or the device cannot honour it.
+		static uint32_t VkRequiredWaveSize(const VulkanDevice* impl, VkShaderStageFlagBits stage, uint32_t preferred) noexcept {
+			return (impl->waveSizeStages & stage) != 0 && std::has_single_bit(preferred) && preferred >= impl->minWaveSize && preferred <= impl->maxWaveSize ? preferred : 0;
 		}
 
 		// The robustness part of a pipeline store key. The chained struct changes the compiled code. Nothing is hashed when
@@ -14704,6 +14710,16 @@ namespace rhi {
 				pipelineInfo.pDynamicState = &dynamicState;
 				pipelineInfo.layout = bufferModel ? VkModelPipelineLayout(impl, *layoutState) : nativeLayout;
 
+				VkPipelineShaderStageRequiredSubgroupSizeCreateInfo pixelWave{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO };
+				if (pixelShader) {
+					pixelWave.requiredSubgroupSize = VkRequiredWaveSize(impl, VK_SHADER_STAGE_FRAGMENT_BIT, pixelShader->preferredWaveSize);
+				}
+				if (pixelWave.requiredSubgroupSize != 0) {
+					VkPipelineShaderStageCreateInfo& stage = shaderStages.back();  // the pixel stage is added last
+					pixelWave.pNext = const_cast<void*>(stage.pNext);
+					stage.pNext = &pixelWave;
+				}
+
 				VkPipeline nativePipeline = VK_NULL_HANDLE;
 				// A labelled pipeline (set_pipeline_statistics_label) and its stages carry the label for debuggers (Nsight Graphics, RenderDoc):
 				// the modules before the pipeline is created, which is when a capture tool records its stages.
@@ -14751,6 +14767,7 @@ namespace rhi {
 						}
 						VkHashGraphicsState(hash, pipelineInfo, rendering);
 						VkHashPipelineRobustness(hash, impl);
+						if (pixelWave.requiredSubgroupSize != 0) hash.AddValue(pixelWave.requiredSubgroupSize);
 						storeKey = hash.Value();
 					} catch (...) {
 					}
@@ -14921,6 +14938,12 @@ namespace rhi {
 				vkDestroyShaderModule(impl->device, shaderModule, nullptr);
 				RHI_FAIL(Result::Unsupported);
 			}
+			VkPipelineShaderStageRequiredSubgroupSizeCreateInfo computeWave{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO };
+			computeWave.requiredSubgroupSize = VkRequiredWaveSize(impl, VK_SHADER_STAGE_COMPUTE_BIT, computeShader->preferredWaveSize);
+			if (computeWave.requiredSubgroupSize != 0) {
+				computeWave.pNext = const_cast<void*>(stageInfo.pNext);
+				stageInfo.pNext = &computeWave;
+			}
 			pipelineInfo.stage = stageInfo;
 			pipelineInfo.layout = bufferModel ? VkModelPipelineLayout(impl, *layoutState) : nativeLayout;
 
@@ -14940,6 +14963,7 @@ namespace rhi {
 					VkHashStoreStage(hash, impl, *layoutState, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_COMPUTE_BIT, shaderModuleInfo.pCode, shaderModuleInfo.codeSize,
 						computeShader->entryPoint, entryPoint);
 					VkHashPipelineRobustness(hash, impl);
+					if (computeWave.requiredSubgroupSize != 0) hash.AddValue(computeWave.requiredSubgroupSize);
 					storeKey = hash.Value();
 				} catch (...) {
 				}
@@ -19603,6 +19627,14 @@ namespace rhi {
 		impl->dynamicGeneratedPipelineLayoutEnabled = e.deviceGeneratedCommands.dynamicGeneratedPipelineLayout == VK_TRUE;
 		impl->dynamicRenderingEnabled = e.vulkan13.dynamicRendering == VK_TRUE;
 		impl->shaderDemoteToHelperInvocationEnabled = e.vulkan13.shaderDemoteToHelperInvocation == VK_TRUE;
+		if (e.vulkan13.subgroupSizeControl == VK_TRUE) {
+			VkPhysicalDeviceSubgroupSizeControlProperties waveSizes{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES };
+			VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &waveSizes };
+			vkGetPhysicalDeviceProperties2(impl->physicalDevice, &properties);
+			impl->minWaveSize = waveSizes.minSubgroupSize;
+			impl->maxWaveSize = waveSizes.maxSubgroupSize;
+			impl->waveSizeStages = waveSizes.minSubgroupSize != waveSizes.maxSubgroupSize ? waveSizes.requiredSubgroupSizeStages : 0;
+		}
 		impl->computeDerivativeGroupQuadsEnabled = e.computeShaderDerivatives.computeDerivativeGroupQuads == VK_TRUE;
 		impl->computeDerivativeGroupLinearEnabled = e.computeShaderDerivatives.computeDerivativeGroupLinear == VK_TRUE;
 		impl->shaderImageInt64AtomicsEnabled = e.shaderImageAtomicInt64.shaderImageInt64Atomics == VK_TRUE;
@@ -21117,6 +21149,7 @@ namespace rhi {
 		if (supportedVulkan13Features.shaderDemoteToHelperInvocation == VK_TRUE) {
 			enabledVulkan13Features.shaderDemoteToHelperInvocation = VK_TRUE;
 		}
+		enabledVulkan13Features.subgroupSizeControl = supportedVulkan13Features.subgroupSizeControl;
 		if (supportedVulkan12Features.timelineSemaphore == VK_TRUE) {
 			enabledVulkan12Features.timelineSemaphore = VK_TRUE;
 		}
@@ -21977,6 +22010,9 @@ namespace rhi {
 						break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
 						e.vulkan13.dynamicRendering |= reinterpret_cast<const VkPhysicalDeviceDynamicRenderingFeatures*>(node)->dynamicRendering;
+						break;
+					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES:
+						e.vulkan13.subgroupSizeControl |= reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures*>(node)->subgroupSizeControl;
 						break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES:
 						e.vulkan13.shaderDemoteToHelperInvocation |= reinterpret_cast<const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*>(node)->shaderDemoteToHelperInvocation;

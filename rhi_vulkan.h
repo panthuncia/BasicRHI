@@ -1062,6 +1062,10 @@ namespace rhi {
 		bool pipelineRobustnessEnabled = false;
 		bool chainPipelineRobustness = false;
 		VkPipelineRobustnessCreateInfoEXT pipelineRobustness{ VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT };
+		// The stages whose SubobjShader::preferredWaveSize is honoured, as a required subgroup size from minWaveSize to maxWaveSize. None
+		// where the device has one size or no subgroupSizeControl.
+		VkShaderStageFlags waveSizeStages = 0;
+		uint32_t minWaveSize = 0, maxWaveSize = 0;
 		// VK_KHR_pipeline_executable_properties' pipelineExecutableInfo: the debugging switches' (DXVK_PIPELINE_STATS, BASICRHI_VK_DUMP_ISA).
 		bool pipelineExecutableInfoEnabled = false;
 		bool shaderDemoteToHelperInvocationEnabled = false;

@@ -2028,7 +2028,14 @@ namespace rhi {
 	struct RayTracingPipelineConfigDesc { uint32_t maxTraceRecursionDepth{ 1 }; };
 
 	struct SubobjLayout { PipelineLayoutHandle layout{}; };
-	struct SubobjShader { ShaderStage stage{}; ShaderBinary bytecode{}; std::string entryPoint{}; };
+	struct SubobjShader {
+		ShaderStage stage{};
+		ShaderBinary bytecode{};
+		std::string entryPoint{};
+		// Lanes per wave the shader should run with; 0 leaves it to the driver. Vulkan honours it for a pixel or compute stage on a device
+		// with several sizes (AMD: 32 and 64) that supports it. Others ignore it, so it must not change what the shader computes.
+		uint32_t preferredWaveSize{};
+	};
 	struct SubobjRaster { RasterState rs{}; };
 	struct SubobjBlend { BlendState bs{}; };
 	struct SubobjDepth { DepthStencilState ds{}; };
