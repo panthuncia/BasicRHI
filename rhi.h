@@ -2829,7 +2829,7 @@ namespace rhi {
 	};
 
 	// A queue's progress (Queue::Progress): the timeline every submission on the queue signals, and the value of the last
-	// one. Everything submitted so far has completed once the timeline reaches `submitted`.
+	// one. Everything submitted so far, a submission under way included, has completed once the timeline reaches `submitted`.
 	struct QueueProgress {
 		Timeline timeline;
 		uint64_t submitted = 0;
@@ -2898,7 +2898,7 @@ namespace rhi {
 			if (vt->abi_version >= 3 && vt->tracyGpuFrameBegin) vt->tracyGpuFrameBegin(this, &firstCommandList);
 		}
 		// What has been submitted to this queue, by any caller: an invalid timeline when nothing has been yet (or the backend has
-		// no timelines).
+		// no timelines). It doesn't wait for a submission another thread is making.
 		QueueProgress Progress() const noexcept {
 			return vt->abi_version >= 4 && vt->progress ? vt->progress(this) : QueueProgress{};
 		}

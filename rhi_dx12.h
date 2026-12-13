@@ -575,12 +575,19 @@ namespace rhi {
 #endif
 		Dx12Device* dev = nullptr;
 		void* tracyGpuContext = nullptr;
-		// Queue::Progress: a timeline every submission signals, made at the first; the last value submitted. Under progressMutex,
+		// A timeline every submission signals, made at the first; the last value submitted. Under progressMutex,
 		// which also orders the queue's submissions (shared by the state's copies).
 		TimelineHandle progress{};
 		bool hasProgress = false;
 		uint64_t progressSubmitted = 0;
 		std::shared_ptr<std::mutex> progressMutex = std::make_shared<std::mutex>();
+		// What Queue::Progress reads, without progressMutex: a submission holds that through the driver's call. A submission under way
+		// counts from before it reaches the driver, so a reader can't miss work that may be running.
+		struct ProgressSeen {
+			std::atomic<bool> made{ false };  // `progress` is set, and stays
+			std::atomic<uint64_t> submitted{ 0 };
+		};
+		std::shared_ptr<ProgressSeen> progressSeen = std::make_shared<ProgressSeen>();
 		std::shared_ptr<Dx12SubmitLog> submitLog = std::make_shared<Dx12SubmitLog>();
 	};
 

@@ -7211,13 +7211,12 @@ namespace rhi {
 		static QueueProgress q_progress(const Queue* q) noexcept {
 			auto* qs = dx12_detail::QState(const_cast<Queue*>(q));
 			if (!qs || !qs->dev) return {};
-			std::lock_guard lock(*qs->progressMutex);
-			if (!qs->hasProgress) return {};
+			if (!qs->progressSeen->made.load(std::memory_order_acquire)) return {};
 			QueueProgress progress{};
 			progress.timeline = Timeline{ qs->progress };
 			progress.timeline.impl = qs->dev;
 			progress.timeline.vt = &g_tlvt;
-			progress.submitted = qs->progressSubmitted;
+			progress.submitted = qs->progressSeen->submitted.load(std::memory_order_acquire);
 			return progress;
 		}
 
@@ -7430,6 +7429,7 @@ namespace rhi {
 					timeline.debugName = "BasicRHI.QueueProgress";
 					qs->progress = dev->timelines.alloc(timeline);
 					qs->hasProgress = true;
+					qs->progressSeen->made.store(true, std::memory_order_release);
 				}
 			}
 			for (auto& list : lists) {
@@ -7501,6 +7501,15 @@ namespace rhi {
 						Dx12KeptLearnThread(list->recordThread);
 				}
 			}
+
+			// Queue::Progress counts this submission from here on. One that ends without its signal is taken back.
+			struct UnderWay {
+				Dx12QueueState& queue;
+				explicit UnderWay(Dx12QueueState& state) noexcept : queue(state) {
+					if (queue.hasProgress) queue.progressSeen->submitted.store(queue.progressSubmitted + 1, std::memory_order_release);
+				}
+				~UnderWay() { queue.progressSeen->submitted.store(queue.progressSubmitted, std::memory_order_release); }
+			} underWay(*qs);
 
 			// Execute command lists
 			std::vector<ID3D12CommandList*> native; native.reserve(lists.size);

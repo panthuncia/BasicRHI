@@ -7759,7 +7759,7 @@ namespace rhi {
 			progress.timeline = Timeline{ queueState->progress };
 			progress.timeline.impl = impl;
 			progress.timeline.vt = &g_vktlvt;
-			progress.submitted = queueState->progressSubmitted;
+			progress.submitted = queueState->progressSubmitted + (queueState->progressUnderWay ? 1 : 0);
 			return progress;
 		}
 
@@ -7959,6 +7959,7 @@ namespace rhi {
 			if (signalProgress) {
 				signalSemaphores.push_back(VkTimelineState(impl, queueState->progress)->semaphore);
 				signalValues.push_back(queueState->progressSubmitted + 1);
+				queueState->progressUnderWay = true;
 			}
 
 			VkTimelineSemaphoreSubmitInfo timelineInfo{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
@@ -8051,6 +8052,7 @@ namespace rhi {
 				}
 				timelineLock.lock();
 			}
+			queueState->progressUnderWay = false;
 			if (submitResult == Result::Ok) queueState->carriedWaits.clear();
 			if (traced && submitResult == Result::Ok) {
 				submittrace::Record record;
@@ -11804,9 +11806,11 @@ namespace rhi {
 				{
 					ZoneScopedN("RHI.Vulkan.PresentRelaySubmit");
 					const int64_t tracedBegin = submittrace::Enabled() ? VkTraceNow() : 0;
+					signalQueueState->progressUnderWay = hasProgress;
 					timelineLock.unlock();
 					relayResult = vkQueueSubmit(signalQueueState->queue, 1, &relayInfo, VK_NULL_HANDLE);
 					timelineLock.lock();
+					signalQueueState->progressUnderWay = false;
 					if (tracedBegin && relayResult == VK_SUCCESS) {
 						submittrace::Record record;
 						record.cpuBegin = tracedBegin;

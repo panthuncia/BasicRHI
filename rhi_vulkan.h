@@ -241,6 +241,8 @@ namespace rhi {
 		TimelineHandle progress{};
 		bool hasProgress = false;
 		uint64_t progressSubmitted = 0;
+		// A submission is in the driver, with timelinesMutex released: it signals the value after progressSubmitted.
+		bool progressUnderWay = false;
 		uint64_t progressCompleted = 0;  // the last completed value read (VkCheckListIdleLocked)
 		VulkanSubmitLog submitLog;
 		// Waits of wait-only submissions, carried into the queue's next submission with work or signals. A semaphore wait
