@@ -14,8 +14,9 @@
 namespace {
 	using rhi::ma::AllocationPtr;
 
-	constexpr uint64_t kBufferBytes = 1ull << 20;
-	constexpr uint32_t kTextureSize = 512; // RGBA8: 1 MiB
+	// Over 1 MiB: up to that size an allocation may open a block over budget, so it never spills.
+	constexpr uint64_t kBufferBytes = 2ull << 20;
+	constexpr uint32_t kTextureSize = 1024; // RGBA8: 4 MiB
 
 	bool Check(rhi::Result result, const char* operation) {
 		if (rhi::IsOk(result)) {
