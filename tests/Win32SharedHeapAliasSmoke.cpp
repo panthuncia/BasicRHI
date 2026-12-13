@@ -111,6 +111,7 @@ int main() {
 			rhi::ResourceFlags::RF_AllowUnorderedAccess, 256, 256, 9 },
 	};
 	int failures = 0;
+	int skipped = 0;
 	for (const auto& testCase : cases) {
 		const uint32_t width = testCase.width, height = testCase.height;
 		g_mips = testCase.mips;
@@ -134,9 +135,16 @@ int main() {
 		desc.texture.depthOrLayers = desc.texture.sampleCount = 1;
 		desc.texture.mipLevels = static_cast<uint16_t>(testCase.mips);
 		desc.texture.initialLayout = rhi::ResourceLayout::Undefined;
-		if (!rhi::vulkan::query_d3d12_heap_texture_support(vk.Get(), desc).supported) {
-			std::fprintf(stderr, "[%s] query_d3d12_heap_texture_support reports the texture cannot be placed in an imported heap\n", testCase.name);
-			++failures;
+		const auto support = rhi::vulkan::query_d3d12_heap_texture_support(vk.Get(), desc);
+		if (!support.supported) {
+			// The same texture must import with a resource of its own: then the query works here, and it is the driver that refuses
+			// the heap.
+			const bool refused = !support.importable && rhi::vulkan::query_d3d12_texture_support(vk.Get(), desc).importable;
+			std::fprintf(stderr, "[%s] %s (importable %d, dedicated only %d)\n", testCase.name,
+				refused ? "skipped: the driver imports this UAV texture only from a D3D12 resource, not from a heap" :
+				          "query_d3d12_heap_texture_support reports the texture cannot be placed in an imported heap",
+				support.importable, support.dedicatedOnly);
+			++(refused ? skipped : failures);
 			continue;
 		}
 		rhi::ResourceAllocationInfo d3dInfoSize{}, vkInfoSize{};
@@ -274,6 +282,10 @@ int main() {
 		std::fprintf(stderr, "BasicRHIWin32SharedHeapAliasSmoke: %d case(s) failed\n", failures);
 		return 1;
 	}
-	std::puts("BasicRHIWin32SharedHeapAliasSmoke: success");
+	if (skipped == static_cast<int>(std::size(cases))) {
+		std::puts("BasicRHIWin32SharedHeapAliasSmoke: skipped, the driver refuses every case's UAV texture in an imported D3D12 heap");
+		return 77;
+	}
+	std::printf("BasicRHIWin32SharedHeapAliasSmoke: success, %d case(s) skipped\n", skipped);
 	return 0;
 }

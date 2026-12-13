@@ -556,6 +556,7 @@ if(BASICRHI_BUILD_TESTS)
             target_link_libraries(BasicRHIWin32SharedHeapAliasSmoke PRIVATE Streamline::headers)
         endif()
         add_test(NAME BasicRHIWin32SharedHeapAliasSmoke COMMAND BasicRHIWin32SharedHeapAliasSmoke)
+        set_tests_properties(BasicRHIWin32SharedHeapAliasSmoke PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     if(WIN32 AND (BASICRHI_ENABLE_VULKAN OR BASICRHI_ENABLE_D3D12))
         # The on-disk pipeline cache, and the allocator's owner labels and spillable placement; the backend is the argument.
