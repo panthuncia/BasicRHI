@@ -5310,6 +5310,8 @@ namespace rhi::ma {
         // Chosen to empty (BlockVector::PlanDrain): allocations avoid it, and it is freed once empty. Written under the block
         // vector's write lock; Allocation::InDrainingBlock reads it without one.
         std::atomic<bool> m_Draining{ false };
+        // When it started, while it drains. Under the vector's lock.
+        std::chrono::steady_clock::time_point m_DrainingSince{};
 
         NormalBlock(
             AllocatorPimpl* allocator,
@@ -8217,6 +8219,8 @@ Synchronized internally with a mutex.
             block.usedBytes = block.size - metadata->GetSumFreeSize();
             block.spillPool = spillPool;
             block.draining = pBlock->m_Draining.load(std::memory_order_relaxed);
+            if (block.draining)
+                block.drainingSeconds = std::chrono::duration<double>(start - pBlock->m_DrainingSince).count();
             visit(context, block, allocations.data(), static_cast<uint32_t>(allocations.size()));
             longest = D3D12MA_MAX(longest, static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
@@ -8301,6 +8305,10 @@ Synchronized internally with a mutex.
             drainingUsed = nextUsed;
             otherFree = nextFree;
         }
+        const auto now = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < chosen; ++i)
+            if (!candidates[i]->m_Draining.load(std::memory_order_relaxed))
+                candidates[i]->m_DrainingSince = now;
         for (NormalBlock* const pBlock : m_Blocks)
             pBlock->m_Draining.store(false, std::memory_order_relaxed);
         for (size_t i = 0; i < chosen; ++i)

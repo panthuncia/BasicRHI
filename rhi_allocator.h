@@ -201,6 +201,7 @@ namespace rhi::ma
         uint64_t usedBytes = 0; // what its allocations take
         bool spillPool = false; // the block is the spill pool's (AllocationFlagSpillable)
         bool draining = false;  // Allocator::PlanSpillDrain chose it: new allocations avoid it, and it is freed once empty
+        double drainingSeconds = 0; // how long it has been draining without a break
     };
 
     /** \brief One allocation in a block, as Allocator::VisitBlocks reports it. The pointer is valid only during the call. */
