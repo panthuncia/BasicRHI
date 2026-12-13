@@ -5307,7 +5307,7 @@ namespace rhi::ma {
         // the move finishes (FinishMove or EndPass). Under the block vector's mutex. A block with open moves is
         // never freed, so a pass's allocation pointers stay valid while other blocks come and go.
         UINT32 m_OpenMoves = 0;
-        // Chosen to empty (BlockVector::PlanDrain): allocations avoid it, and it is freed once empty. Written under the block
+        // Chosen to empty (BlockVector::SetDraining): allocations avoid it, and it is freed once empty. Written under the block
         // vector's write lock; Allocation::InDrainingBlock reads it without one.
         std::atomic<bool> m_Draining{ false };
         // When it started, while it drains. Under the vector's lock.
@@ -5520,11 +5520,11 @@ Synchronized internally with a mutex.
         // Adds this vector's blocks to the census.
         void AddBlockCensus(BlockCensus& inoutCensus);
         // Allocator::VisitBlocks for this vector's blocks, one read-lock window per block. Returns the longest window, in microseconds.
-        uint64_t VisitBlocks(uint32_t vectorNumber, bool spillPool, BlockVisitor visit, void* context);
+        uint64_t VisitBlocks(uint32_t vectorNumber, const Pool* pool, bool spillPool, BlockVisitor visit, void* context);
         // Frees every block with no allocation, the hysteresis block included, down to the minimum block count.
         ReleasedBlocks ReleaseEmptyBlocks();
-        // Allocator::PlanSpillDrain for this vector.
-        void PlanDrain(const DrainPolicy& policy, DrainReport& report);
+        // Allocator::SetDrainingBlocks for this vector.
+        void SetDraining(const HeapHandle* heaps, uint32_t count);
 
         Result CreateResource(
             UINT64 size,
@@ -5561,9 +5561,6 @@ Synchronized internally with a mutex.
         // Incrementally sorted by sumFreeSize, ascending.
         Vector<NormalBlock*> m_Blocks;
         UINT64 m_BlockSetGeneration = 0;
-        // Draining blocks freed once empty (PlanDrain). Under m_Mutex.
-        UINT64 m_DrainedBlocks = 0;
-        UINT64 m_DrainedBytes = 0;
         UINT m_NextBlockId;
         bool m_IncrementalSort = true;
 
@@ -5880,6 +5877,7 @@ Synchronized internally with a mutex.
         [[nodiscard]] bool SupportsCommittedAllocations() const { return m_Desc.blockSize == 0; }
         [[nodiscard]] const char* GetName() const { return m_Name; }
 
+        const Pool* m_Public = nullptr; // the object its users name it by
         BlockVector* GetBlockVector() { return m_BlockVector; }
         CommittedAllocationList* GetCommittedAllocationList() { return SupportsCommittedAllocations() ? &m_CommittedAllocations : nullptr; }
 
@@ -5977,14 +5975,14 @@ Synchronized internally with a mutex.
         {
             for (UINT i = 0; i < GetDefaultPoolCount(); ++i)
                 if (BlockVector* const pBlockVector = m_BlockVectors[i])
-                    f(*pBlockVector, HeapPropertiesToMemorySegmentGroup(pBlockVector->GetHeapProperties()));
+                    f(*pBlockVector, static_cast<const Pool*>(nullptr), HeapPropertiesToMemorySegmentGroup(pBlockVector->GetHeapProperties()));
             for (size_t heapTypeIndex = 0; heapTypeIndex < HEAP_TYPE_COUNT; ++heapTypeIndex)
             {
                 MutexLockRead lock(m_PoolsMutex[heapTypeIndex], m_UseMutex);
                 PoolList& poolList = m_Pools[heapTypeIndex];
                 for (PoolPimpl* pool = poolList.Front(); pool != NULL; pool = poolList.GetNext(pool))
                     if (BlockVector* const pBlockVector = pool->GetBlockVector())
-                        f(*pBlockVector, HeapPropertiesToMemorySegmentGroup(HeapProperties{ pool->GetDesc().heapType }));
+                        f(*pBlockVector, pool->m_Public, HeapPropertiesToMemorySegmentGroup(HeapProperties{ pool->GetDesc().heapType }));
             }
         }
 
@@ -8123,11 +8121,6 @@ Synchronized internally with a mutex.
                 if ((m_HasEmptyBlock || budgetExceeded || draining) &&
                     blockCount > m_MinBlockCount && pBlock->m_OpenMoves == 0)
                 {
-                    if (draining)
-                    {
-                        ++m_DrainedBlocks;
-                        m_DrainedBytes += pBlock->m_pMetadata->GetSize();
-                    }
                     pBlockToDelete = pBlock;
                     Remove(pBlock);
                 }
@@ -8183,7 +8176,7 @@ Synchronized internally with a mutex.
         }
     }
 
-    uint64_t BlockVector::VisitBlocks(uint32_t vectorNumber, bool spillPool, BlockVisitor visit, void* context)
+    uint64_t BlockVector::VisitBlocks(uint32_t vectorNumber, const Pool* pool, bool spillPool, BlockVisitor visit, void* context)
     {
         Vector<BlockAllocationVisit> allocations(m_hAllocator->GetAllocs());
         Vector<NormalBlock*> blocks(m_hAllocator->GetAllocs());
@@ -8217,6 +8210,7 @@ Synchronized internally with a mutex.
             block.heap = pBlock->GetHeap();
             block.size = metadata->GetSize();
             block.usedBytes = block.size - metadata->GetSumFreeSize();
+            block.pool = pool;
             block.spillPool = spillPool;
             block.draining = pBlock->m_Draining.load(std::memory_order_relaxed);
             if (block.draining)
@@ -8257,67 +8251,19 @@ Synchronized internally with a mutex.
         return released;
     }
 
-    void BlockVector::PlanDrain(const DrainPolicy& policy, DrainReport& report)
+    void BlockVector::SetDraining(const HeapHandle* heaps, uint32_t count)
     {
         MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
-        report = {};
-        UINT64 freeBytes = 0;
-        for (const NormalBlock* const pBlock : m_Blocks)
-        {
-            const UINT64 size = pBlock->m_pMetadata->GetSize();
-            const UINT64 used = size - pBlock->m_pMetadata->GetSumFreeSize();
-            ++report.blocks;
-            report.blockBytes += size;
-            report.usedBytes += used;
-            freeBytes += size - used;
-        }
-        report.drainedBlocks = m_DrainedBlocks;
-        report.drainedBytes = m_DrainedBytes;
-
-        // Blocks that may drain: at most maxFill used, emptiest first, those already draining first among equals so a plan keeps
-        // its blocks. Each one taken adds its allocations to what the others must take and removes its free space from theirs.
-        Vector<NormalBlock*> candidates(m_hAllocator->GetAllocs());
-        const auto usedOf = [](const NormalBlock* pBlock) { return pBlock->m_pMetadata->GetSize() - pBlock->m_pMetadata->GetSumFreeSize(); };
-        if (freeBytes >= policy.minFreeBytes && m_Blocks.size() > D3D12MA_MAX(m_MinBlockCount, size_t(1)))
-        {
-            for (NormalBlock* const pBlock : m_Blocks)
-                if (static_cast<double>(usedOf(pBlock)) <= static_cast<double>(policy.maxFill) * static_cast<double>(pBlock->m_pMetadata->GetSize()))
-                    candidates.push_back(pBlock);
-            const auto emptierFirst = [&](const NormalBlock* a, const NormalBlock* b) {
-                const UINT64 ua = usedOf(a);
-                const UINT64 ub = usedOf(b);
-                if (ua != ub)
-                    return ua < ub;
-                return a->m_Draining.load(std::memory_order_relaxed) && !b->m_Draining.load(std::memory_order_relaxed);
-            };
-            D3D12MA_SORT(candidates.begin(), candidates.end(), emptierFirst);
-        }
-        UINT64 drainingUsed = 0, otherFree = freeBytes;
-        size_t chosen = 0;
-        for (; chosen < candidates.size() && m_Blocks.size() - chosen > D3D12MA_MAX(m_MinBlockCount, size_t(1)); ++chosen)
-        {
-            const NormalBlock* const pBlock = candidates[chosen];
-            const UINT64 used = usedOf(pBlock);
-            const UINT64 nextUsed = drainingUsed + used;
-            const UINT64 nextFree = otherFree - (pBlock->m_pMetadata->GetSize() - used);
-            if (static_cast<double>(nextUsed) * (1.0 + static_cast<double>(policy.spare)) > static_cast<double>(nextFree))
-                break;
-            drainingUsed = nextUsed;
-            otherFree = nextFree;
-        }
         const auto now = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < chosen; ++i)
-            if (!candidates[i]->m_Draining.load(std::memory_order_relaxed))
-                candidates[i]->m_DrainingSince = now;
         for (NormalBlock* const pBlock : m_Blocks)
-            pBlock->m_Draining.store(false, std::memory_order_relaxed);
-        for (size_t i = 0; i < chosen; ++i)
         {
-            NormalBlock* const pBlock = candidates[i];
-            pBlock->m_Draining.store(true, std::memory_order_relaxed);
-            ++report.draining;
-            report.drainingBytes += pBlock->m_pMetadata->GetSize();
-            report.drainingUsedBytes += usedOf(pBlock);
+            const HeapHandle heap = pBlock->GetHeap();
+            bool named = false;
+            for (uint32_t i = 0; i < count && !named; ++i)
+                named = heaps[i].index == heap.index && heaps[i].generation == heap.generation;
+            if (named && !pBlock->m_Draining.load(std::memory_order_relaxed))
+                pBlock->m_DrainingSince = now;
+            pBlock->m_Draining.store(named, std::memory_order_relaxed);
         }
     }
 
@@ -8502,8 +8448,9 @@ Synchronized internally with a mutex.
 
         // 1. Search existing allocations
         {
-            // Forward order in m_Blocks - prefer blocks with smallest amount of free space. Draining blocks (PlanDrain)
-            // come after every other block, and a compaction move never goes into one.
+            // Forward order in m_Blocks - prefer blocks with smallest amount of free space. Draining blocks (SetDraining)
+            // come after every other block, and a compaction move never goes into one. Nor does it fill an empty block, which
+            // could be freed instead.
             const bool compaction = (allocDesc.flags & AllocationFlagCompaction) != 0;
             for (int pass = 0; pass < (compaction ? 1 : 2); ++pass)
             {
@@ -8512,6 +8459,8 @@ Synchronized internally with a mutex.
                     NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
                     D3D12MA_ASSERT(pCurrBlock);
                     if (pCurrBlock->m_Draining.load(std::memory_order_relaxed) != (pass == 1))
+                        continue;
+                    if (compaction && pCurrBlock->m_pMetadata->IsEmpty())
                         continue;
                     auto hr = AllocateFromBlock(
                         pCurrBlock,
@@ -9864,6 +9813,7 @@ Synchronized internally with a mutex.
 
     Pool::Pool(Allocator* allocator, const PoolDesc& desc)
         : m_Pimpl(D3D12MA_NEW(allocator->m_Pimpl->GetAllocs(), PoolPimpl)(allocator->m_Pimpl, desc)) {
+        m_Pimpl->m_Public = this;
     }
 
     Pool::~Pool()
@@ -9909,9 +9859,14 @@ Synchronized internally with a mutex.
     // Makes an allocation with its owner label and placement. `allocate(desc, systemMemory)` makes it from `desc`;
     // systemMemory says the resource itself must be created in HeapType::SystemMemory.
     template<class AllocateFn>
-    static Result AllocateWithPlacement(Allocator* allocator, AllocatorPimpl* pimpl, const AllocationDesc& desc,
+    static Result AllocateWithPlacement(Allocator* allocator, AllocatorPimpl* pimpl, const AllocationDesc& wanted,
         Allocation** ppAllocation, AllocateFn&& allocate)
     {
+        // A compaction move has its place already. It opens no block, and takes neither committed nor system memory.
+        AllocationDesc desc = wanted;
+        const bool compaction = (desc.flags & AllocationFlagCompaction) != 0;
+        if (compaction)
+            desc.flags |= AllocationFlagNeverAllocate;
         OwnerMemoryReport* const owner = pimpl->AcquireOwner(desc.owner ? desc.owner : CurrentAllocationOwner());
         const bool placeable = desc.customPool == nullptr && desc.heapType == HeapType::DeviceLocal;
         const bool spillable = placeable && (desc.flags & AllocationFlagSpillable) != 0;
@@ -9931,17 +9886,12 @@ Synchronized internally with a mutex.
             }
             Pool* spillPool = nullptr;
             Result hr = pimpl->GetPlacementPool(allocator, HeapType::DeviceLocal, spillPool);
-            // A compaction move only goes into a spill-pool block that is not draining: no new block, no committed memory, and
-            // no system memory, since it moves an allocation that already has its place.
-            const bool compaction = (desc.flags & AllocationFlagCompaction) != 0;
             if (IsOk(hr))
             {
                 AllocationDesc spillDesc = desc;
                 spillDesc.customPool = spillPool;
                 if (forced != PlacementOverride::DeviceLocal)
                     spillDesc.flags |= AllocationFlagWithinBudget;
-                if (compaction)
-                    spillDesc.flags |= AllocationFlagNeverAllocate;
                 hr = allocate(spillDesc, false);
                 if (IsOk(hr) || forced == PlacementOverride::DeviceLocal || compaction)
                     return finish(hr, HeapType::DeviceLocal, false);
@@ -9950,6 +9900,10 @@ Synchronized internally with a mutex.
             {
                 return hr;
             }
+        }
+        else if (compaction)
+        {
+            return Result::OutOfMemory;
         }
 
         // Over budget, out of video memory, or forced: system memory.
@@ -10036,7 +9990,7 @@ Synchronized internally with a mutex.
     {
         census[0] = {};
         census[1] = {};
-        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, UINT group) {
+        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, const Pool*, UINT group) {
             if (group < 2)
                 vector.AddBlockCensus(census[group]);
         });
@@ -10053,34 +10007,24 @@ Synchronized internally with a mutex.
             if (m_Pimpl->m_SpillPool)
                 spill = m_Pimpl->m_SpillPool->m_Pimpl->GetBlockVector();
         }
-        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, UINT group) {
+        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, const Pool* pool, UINT group) {
             const uint32_t vectorNumber = number++;
             if (group == wanted)
-                longest = D3D12MA_MAX(longest, vector.VisitBlocks(vectorNumber, &vector == spill, visit, context));
+                longest = D3D12MA_MAX(longest, vector.VisitBlocks(vectorNumber, pool, &vector == spill, visit, context));
         });
         return longest;
     }
 
-    bool Allocator::PlanSpillDrain(const DrainPolicy& policy, DrainReport& report) noexcept
+    void Allocator::SetDrainingBlocks(const HeapHandle* heaps, uint32_t count) noexcept
     {
-        report = {};
-        Pool* pool = nullptr;
-        {
-            const std::lock_guard lock(m_Pimpl->m_PlacementPoolsMutex);
-            pool = m_Pimpl->m_SpillPool;
-        }
-        // The spill pool lives as long as the allocator once made.
-        if (!pool)
-            return false;
-        pool->m_Pimpl->GetBlockVector()->PlanDrain(policy, report);
-        return true;
+        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, const Pool*, UINT) { vector.SetDraining(heaps, count); });
     }
 
     ReleasedBlocks Allocator::ReleaseEmptyBlocks(MemorySegmentGroup segmentGroup) noexcept
     {
         ReleasedBlocks released{};
         const UINT wanted = static_cast<UINT>(segmentGroup);
-        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, UINT group) {
+        m_Pimpl->ForEachBlockVector([&](BlockVector& vector, const Pool*, UINT group) {
             if (group != wanted)
                 return;
             const ReleasedBlocks freed = vector.ReleaseEmptyBlocks();
