@@ -7793,6 +7793,20 @@ namespace rhi {
 			if (lists.size == 0 && submit.waits.size == 0 && submit.signals.size == 0) {
 				return Result::Ok;
 			}
+			for (const TimelinePoint& wait : submit.waits) {
+				const VulkanTimeline* timeline = VkTimelineState(impl, wait.t);
+				if (!timeline || timeline->semaphore == VK_NULL_HANDLE || wait.value == UINT64_MAX) {
+					if (wait.value == UINT64_MAX) {
+						spdlog::error(
+							"Vulkan queue submit rejected timeline wait on terminal value UINT64_MAX (timeline idx={}, gen={})",
+							wait.t.index,
+							wait.t.generation);
+					} else {
+						spdlog::error("Vulkan queue submit rejected a wait on a timeline this device does not own (timeline idx={}, gen={}, value={})", wait.t.index, wait.t.generation, wait.value);
+					}
+					RHI_FAIL(Result::InvalidArgument);
+				}
+			}
 			// A wait-only submission orders nothing after its own batch on Vulkan (unlike a D3D12 queue wait), so its waits go into
 			// the queue's next submission that has work or signals, which they then order.
 			if (lists.size == 0 && submit.signals.size == 0) {
@@ -7805,7 +7819,8 @@ namespace rhi {
 			}
 			std::vector<TimelinePoint> carried;
 			if (!queueState->carriedWaits.empty()) {
-				carried.swap(queueState->carriedWaits);
+				// They leave the queue's list once a submission took them: one that fails leaves them to the next.
+				carried = queueState->carriedWaits;
 				// A carried wait whose timeline was destroyed since is dropped: its owner waited for its work before destroying it.
 				std::erase_if(carried, [&](const TimelinePoint& wait) {
 					const VulkanTimeline* timeline = VkTimelineState(impl, wait.t);
@@ -7914,17 +7929,6 @@ namespace rhi {
 
 			for (const TimelinePoint& wait : submit.waits) {
 				VulkanTimeline* timeline = VkTimelineState(impl, wait.t);
-				if (!timeline || timeline->semaphore == VK_NULL_HANDLE || wait.value == UINT64_MAX) {
-					if (wait.value == UINT64_MAX) {
-						spdlog::error(
-							"Vulkan queue submit rejected timeline wait on terminal value UINT64_MAX (timeline idx={}, gen={})",
-							wait.t.index,
-							wait.t.generation);
-					} else {
-						spdlog::error("Vulkan queue submit rejected a wait on a timeline this device does not own (timeline idx={}, gen={}, value={})", wait.t.index, wait.t.generation, wait.value);
-					}
-					RHI_FAIL(Result::InvalidArgument);
-				}
 				waitSemaphores.push_back(timeline->semaphore);
 				waitValues.push_back(wait.value);
 			}
@@ -8047,6 +8051,7 @@ namespace rhi {
 				}
 				timelineLock.lock();
 			}
+			if (submitResult == Result::Ok) queueState->carriedWaits.clear();
 			if (traced && submitResult == Result::Ok) {
 				submittrace::Record record;
 				record.cpuBegin = tracedBegin;

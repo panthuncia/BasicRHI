@@ -2977,6 +2977,33 @@ namespace {
 		return rhi::Result::Ok;
 	}
 
+	// A wait-only submission holds the queue's next one, also when a submission in between is refused.
+	rhi::Result ValidateCarriedWaits(rhi::Device& device, rhi::Queue& queue) {
+		rhi::CommandAllocatorPtr allocator;
+		rhi::CommandListPtr open;
+		rhi::TimelinePtr gate, done;
+		if (Check(device.CreateCommandAllocator(rhi::QueueKind::Graphics, allocator), "CreateCommandAllocator (carried waits)") != rhi::Result::Ok ||
+			Check(device.CreateCommandList(rhi::QueueKind::Graphics, allocator.Get(), open), "CreateCommandList (carried waits)") != rhi::Result::Ok ||
+			Check(device.CreateTimeline(gate, 0, "CarriedWaitGate"), "CreateTimeline (carried waits)") != rhi::Result::Ok ||
+			Check(device.CreateTimeline(done, 0, "CarriedWaitDone"), "CreateTimeline (carried waits)") != rhi::Result::Ok) {
+			return rhi::Result::Failed;
+		}
+		const rhi::TimelinePoint wait{ gate->GetHandle(), 1 }, signal{ done->GetHandle(), 1 };
+		const rhi::CommandList lists[] = { open.Get() };
+		const bool carried = queue.Submit({}, { .waits = { &wait, 1 } }) == rhi::Result::Ok;
+		const bool refused = queue.Submit(lists, {}) != rhi::Result::Ok;
+		const bool submitted = queue.Submit({}, { .signals = { &signal, 1 } }) == rhi::Result::Ok;
+		const bool held = done->HostWait(1, 50) != rhi::Result::Ok && done->GetCompletedValue() == 0;
+		open->End();
+		if (Check(gate->HostSignal(1), "Timeline::HostSignal (carried waits)") != rhi::Result::Ok ||
+			Check(done->HostWait(1), "Timeline::HostWait (carried waits)") != rhi::Result::Ok || !carried || !refused || !submitted || !held) {
+			std::fprintf(stderr, "carried waits: carried %d, refused %d, submitted %d, held %d\n", carried, refused, submitted, held);
+			return rhi::Result::Failed;
+		}
+		std::puts("BasicRHIVulkanSmoke: carried waits OK");
+		return Check(device.WaitIdle(), "Device::WaitIdle (carried waits)");
+	}
+
 	// Memory budget: QueryVideoMemoryInfo per segment group and QueryMemoryHeapBudgets per heap. The local budget must be
 	// non-zero, and with VK_EXT_memory_budget the local usage too (the smoke has allocated by now). The segment sums must
 	// match the heaps they group.
@@ -3332,6 +3359,9 @@ int main() {
 	}
 
 	if (ValidateCrashMarkers(device.Get(), graphicsQueue) != rhi::Result::Ok) {
+		return 1;
+	}
+	if (ValidateCarriedWaits(device.Get(), graphicsQueue) != rhi::Result::Ok) {
 		return 1;
 	}
 
