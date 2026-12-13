@@ -4669,16 +4669,16 @@ namespace rhi::ma {
             return CheckBlock(*m_NullBlock, m_ListsCount, allocSize, allocAlignment, pAllocationRequest);
 
         // Round up to the next block
-        UINT64 sizeForNextList = allocSize;
-        UINT16 smallSizeStep = SMALL_BUFFER_SIZE / (IsVirtual() ? 1 << SECOND_LEVEL_INDEX : 4);
-        if (allocSize > SMALL_BUFFER_SIZE)
+        const auto nextListSize = [this](UINT64 size)
         {
-            sizeForNextList += (1ULL << (BitScanMSB(allocSize) - SECOND_LEVEL_INDEX));
-        }
-        else if (allocSize > SMALL_BUFFER_SIZE - smallSizeStep)
-            sizeForNextList = SMALL_BUFFER_SIZE + 1;
-        else
-            sizeForNextList += smallSizeStep;
+            const UINT16 smallSizeStep = SMALL_BUFFER_SIZE / (IsVirtual() ? 1 << SECOND_LEVEL_INDEX : 4);
+            if (size > SMALL_BUFFER_SIZE)
+                return size + (1ULL << (BitScanMSB(size) - SECOND_LEVEL_INDEX));
+            if (size > static_cast<UINT64>(SMALL_BUFFER_SIZE - smallSizeStep))
+                return static_cast<UINT64>(SMALL_BUFFER_SIZE) + 1;
+            return size + smallSizeStep;
+        };
+        const UINT64 sizeForNextList = nextListSize(allocSize);
 
         UINT32 nextListIndex = 0;
         UINT32 prevListIndex = 0;
@@ -4764,7 +4764,7 @@ namespace rhi::ma {
             // Whole range searched, no more memory
             return false;
         }
-        else
+        else if (IsVirtual())
         {
             // Check larger bucket
             nextListBlock = FindFreeBlock(sizeForNextList, nextListIndex);
@@ -4787,6 +4787,40 @@ namespace rhi::ma {
                     return true;
                 prevListBlock = prevListBlock->NextFree();
             }
+        }
+        else
+        {
+            // A piece can be large enough and still not fit at its offset's alignment. Where small sizes meet a larger alignment
+            // there are thousands of these, so only the first few of a list are tried. BlockVector::AllocatePage searches
+            // every piece before it opens a block.
+            constexpr UINT32 MAX_TRIES = 16;
+            const auto tryList = [&](Block* block, UINT32 listIndex)
+            {
+                for (UINT32 tries = 0; block && tries < MAX_TRIES; ++tries, block = block->NextFree())
+                {
+                    if (CheckBlock(*block, listIndex, allocSize, allocAlignment, pAllocationRequest))
+                        return true;
+                }
+                return false;
+            };
+
+            // Check larger bucket
+            nextListBlock = FindFreeBlock(sizeForNextList, nextListIndex);
+            if (tryList(nextListBlock, nextListIndex))
+                return true;
+
+            // If failed check null block
+            if (CheckBlock(*m_NullBlock, m_ListsCount, allocSize, allocAlignment, pAllocationRequest))
+                return true;
+
+            // Check best fit bucket
+            prevListBlock = FindFreeBlock(allocSize, prevListIndex);
+            if (tryList(prevListBlock, prevListIndex))
+                return true;
+
+            // Any piece of these lists holds the request with the most padding its alignment can ask for
+            nextListBlock = FindFreeBlock(nextListSize(allocSize + allocAlignment - 1), nextListIndex);
+            return nextListBlock && CheckBlock(*nextListBlock, nextListIndex, allocSize, allocAlignment, pAllocationRequest);
         }
 
         // Worst case, full search has to be done
@@ -8452,8 +8486,12 @@ Synchronized internally with a mutex.
             // come after every other block, and a compaction move never goes into one. Nor does it fill an empty block, which
             // could be freed instead.
             const bool compaction = (allocDesc.flags & AllocationFlagCompaction) != 0;
-            for (int pass = 0; pass < (compaction ? 1 : 2); ++pass)
+            // Without a strategy the first search tries only some of the pieces that may not fit, and the second one all.
+            const UINT32 strategy = allocDesc.flags & AllocationFlagStrategyMask;
+            const int searches = strategy ? 1 : 2;
+            for (int search = 0; search < (compaction ? 1 : 2) * searches; ++search)
             {
+                const int pass = search / searches;
                 for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
                 {
                     NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
@@ -8468,7 +8506,7 @@ Synchronized internally with a mutex.
                         alignment,
                         allocDesc.flags,
                         allocDesc.privateData,
-                        allocDesc.flags & AllocationFlagStrategyMask,
+                        search % searches ? static_cast<UINT32>(AllocationFlagStrategyMinMemory) : strategy,
                         pAllocation);
                     if (IsOk(hr))
                     {

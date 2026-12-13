@@ -308,6 +308,40 @@ namespace {
 		desc.flags = rhi::ma::AllocationFlagCompaction;
 		return ok && Expect(rhi::Failed(allocator.CreateResource(&desc, &large, 0, nullptr, alone)), "a move makes no committed memory");
 	}
+
+	// Small buffers of uneven sizes leave many free pieces that fit no request at its alignment. A hole that does fit is found
+	// behind them, in a full pool that can't grow.
+	bool RunUnevenSizes(rhi::ma::Allocator& allocator) {
+		rhi::ma::PoolDesc poolDesc{};
+		poolDesc.heapType = rhi::HeapType::DeviceLocal;
+		poolDesc.blockSize = 1ull << 20;
+		poolDesc.minBlockCount = poolDesc.maxBlockCount = 1;
+		poolDesc.heapFlags = rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
+		rhi::ma::Pool* pool = nullptr;
+		if (!Check(allocator.CreatePool(&poolDesc, &pool), "CreatePool")) return false;
+		bool ok = true;
+		{
+			const auto make = [&](uint64_t bytes, AllocationPtr& out) {
+				rhi::ma::AllocationDesc desc{};
+				desc.customPool = pool;
+				desc.flags = rhi::ma::AllocationFlagNeverAllocate;
+				const auto resourceDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, bytes, rhi::HeapType::DeviceLocal, rhi::RF_None, "AllocatorPlacementSmoke uneven");
+				return allocator.CreateResource(&desc, &resourceDesc, 0, nullptr, out);
+			};
+			std::vector<AllocationPtr> buffers;
+			for (AllocationPtr buffer; rhi::IsOk(make(buffers.size() < 2 ? 256 : 100, buffer));) buffers.push_back(std::move(buffer));
+			ok = Expect(buffers.size() > 2, "the pool takes small buffers");
+			if (ok) {
+				// The first two leave nothing beside them, so the second one's hole is as small as the next request can use.
+				AllocationPtr again;
+				const auto offset = buffers[1]->GetOffset();
+				buffers[1].Reset();
+				ok = Check(make(100, again), "a small buffer into the one hole") && Expect(again->GetOffset() == offset, "it takes the hole");
+			}
+		}
+		pool->ReleaseThis();
+		return ok;
+	}
 }
 
 int main(int argc, char** argv) {
@@ -330,7 +364,8 @@ int main(int argc, char** argv) {
 	const bool drained = RunDrain(*allocator);
 	std::printf(" draining blocks: %s\n", drained ? "ok" : "FAILED");
 	std::fflush(stdout);
-	const bool ok = Run(device.Get(), *allocator) && drained;
+	const bool uneven = RunUnevenSizes(*allocator);
+	const bool ok = Run(device.Get(), *allocator) && drained && uneven;
 	allocator->ReleaseThis();
 	device->CheckDebugMessages();
 	if (!ok) {
