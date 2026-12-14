@@ -2021,14 +2021,15 @@ namespace rhi {
 			vkFreeMemory(device, memory, nullptr);
 			CountDriverCall(g_driverCalls.memoryFreed);
 		}
-		// BASICRHI_DEVICE_MEMORY_REPORT=1: the driver's own device memory by object type (VK_EXT_device_memory_report), logged with
-		// the live memory. It covers what no vkAllocateMemory shows: command pools, pipelines, query pools, the swap chain.
-		static bool DeviceMemoryReportRequested() noexcept {
-			static const bool requested = [] {
+		// The driver's own device memory by object type (VK_EXT_device_memory_report), logged with the live memory. It covers what
+		// no vkAllocateMemory shows: command pools, pipelines, query pools, the swap chain. On where the device has the extension,
+		// unless BASICRHI_DEVICE_MEMORY_REPORT=0. The driver calls back only when it allocates or frees.
+		static char DeviceMemoryReportSwitch() noexcept {
+			static const char first = [] {
 				char value[8]{};
-				return GetEnvironmentVariableA("BASICRHI_DEVICE_MEMORY_REPORT", value, sizeof(value)) > 0 && value[0] == '1';
+				return GetEnvironmentVariableA("BASICRHI_DEVICE_MEMORY_REPORT", value, sizeof(value)) > 0 ? value[0] : '\0';
 			}();
-			return requested;
+			return first;
 		}
 		struct VkReportedMemory {
 			uint32_t objectType = 0;
@@ -2037,9 +2038,11 @@ namespace rhi {
 		};
 		static std::mutex g_reportMutex;
 		static std::unordered_map<uint64_t, VkReportedMemory> g_reportLive;
+		static uint64_t g_reportEvents = 0;
 		static bool g_reportActive = false;
 		static void VKAPI_PTR VkDeviceMemoryReportCallback(const VkDeviceMemoryReportCallbackDataEXT* data, void*) {
 			std::scoped_lock lock(g_reportMutex);
+			++g_reportEvents;
 			// A free's size is undefined: the allocation's is kept.
 			if (data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT)
 				g_reportLive[data->memoryObjectId] = { static_cast<uint32_t>(data->objectType), data->heapIndex, data->size };
@@ -2089,7 +2092,12 @@ namespace rhi {
 		}
 		static std::string VkDeviceMemoryReportText() {
 			if (!g_reportActive) return {};
-			std::string text = "; driver report (type, heap):";
+			uint64_t events = 0;
+			{
+				std::scoped_lock lock(g_reportMutex);
+				events = g_reportEvents;
+			}
+			std::string text = std::format("; driver report after {} events (type, heap):", events);
 			for (const auto& total : VkDeviceMemoryReportTotals())
 				text += std::format(" {} h{} {} ({:.1f} MiB),", VkReportTypeName(total.objectType), total.heapIndex, total.count, total.bytes / 1048576.0);
 			return text;
@@ -21573,7 +21581,7 @@ namespace rhi {
 		}
 		VkDeviceDeviceMemoryReportCreateInfoEXT memoryReport{ VK_STRUCTURE_TYPE_DEVICE_DEVICE_MEMORY_REPORT_CREATE_INFO_EXT };
 		VkPhysicalDeviceDeviceMemoryReportFeaturesEXT memoryReportFeature{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_MEMORY_REPORT_FEATURES_EXT };
-		if (DeviceMemoryReportRequested()) {
+		if (DeviceMemoryReportSwitch() != '0') {
 			uint32_t count = 0;
 			vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, nullptr);
 			std::vector<VkExtensionProperties> available(count);
@@ -21589,7 +21597,8 @@ namespace rhi {
 				enabledDeviceExtensions.push_back(VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME);
 				g_reportActive = true;
 			}
-			spdlog::info("CreateVulkanDevice: device memory report {}", supported ? "on" : "requested, but the device does not support it");
+			if (supported || DeviceMemoryReportSwitch() == '1')
+				spdlog::info("CreateVulkanDevice: device memory report {}", supported ? "on" : "requested, but the device does not support it");
 		}
 		deviceCreateInfo.enabledExtensionCount = static_cast<uint32_t>(enabledDeviceExtensions.size());
 		deviceCreateInfo.ppEnabledExtensionNames = enabledDeviceExtensions.empty() ? nullptr : enabledDeviceExtensions.data();
