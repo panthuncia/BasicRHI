@@ -123,6 +123,7 @@ add_library(BasicRHI STATIC
     "rhi_conversions_dx12.h" 
     "rhi_debug.h"
     "rhi_colors.h"
+    "rhi_notes.h"
     "rhi_allocator.h" 
     "rhi_allocator.cpp" "rhi_feature_info.h" "rhi_dx12_casting.h"
     "rhi_pipeline_cache.h")
@@ -275,6 +276,7 @@ set(_basicrhi_public_headers
     "rhi_interop_dx12.h"
     "rhi_dx12_headers.h"
     "rhi_colors.h"
+    "rhi_notes.h"
     "rhi_allocator.h"
     "rhi_helpers.h"
     "rhi_shader_abi.h"

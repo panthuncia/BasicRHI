@@ -1,5 +1,6 @@
 #include "rhi_vulkan.h"
 #include "rhi_interop_vulkan.h"
+#include "rhi_notes.h"
 #include "rhi_vulkan_binding_plan.h"
 #include "rhi_vulkan_spirv_lowering.h"
 
@@ -8795,6 +8796,7 @@ namespace rhi {
 				return;
 			}
 			VkFlushPreprocessBarrier(*commandListState);
+			if (auto* sink = notes::Current()) sink->Pass(passInfo);
 
 			// On the stack: a pass has at most eight render targets (D3D11's limit, and every Vulkan device's minimum).
 			constexpr size_t kMaxColorAttachments = 8;
@@ -9823,6 +9825,7 @@ namespace rhi {
 			if (!impl || !commandListState || !commandListState->isRecording || commandListState->commandBuffer == VK_NULL_HANDLE || viewports.size == 0) {
 				return;
 			}
+			if (auto* sink = notes::Current()) sink->Area(viewports[0]);
 			if (viewports.size > VMAX_VIEWPORTS(impl)) {
 				spdlog::error("Vulkan SetViewports: {} viewports, the device takes {}", viewports.size, VMAX_VIEWPORTS(impl));
 				VkMarkCommandListError(commandListState, Result::Unsupported);
@@ -9854,6 +9857,7 @@ namespace rhi {
 			if (!impl || !commandListState || !commandListState->isRecording || commandListState->commandBuffer == VK_NULL_HANDLE || scissors.size == 0) {
 				return;
 			}
+			if (auto* sink = notes::Current()) sink->Scissor(scissors[0]);
 			if (scissors.size > VMAX_VIEWPORTS(impl)) {
 				spdlog::error("Vulkan SetScissors: {} scissors, the device takes {}", scissors.size, VMAX_VIEWPORTS(impl));
 				VkMarkCommandListError(commandListState, Result::Unsupported);
@@ -9976,6 +9980,7 @@ namespace rhi {
 				++counts->dispatches;
 				VkCensusWork(*commandListState);
 			}
+			if (auto* sink = notes::Current()) sink->Dispatch(x, y, z);
 
 			if (impl->detailedCheckpoints) {
 				char marker[160]{};
@@ -10716,6 +10721,7 @@ namespace rhi {
 			if (!commandListState || !signatureState || signatureState->args.empty() || !argumentResource || argumentResource->buffer == VK_NULL_HANDLE || maxCommandCount == 0) {
 				return;
 			}
+			if (auto* sink = notes::Current()) sink->Indirect();
 
 			const uint32_t stride = signatureState->byteStride;
 			if (impl->detailedCheckpoints || impl->crashMarkers.enabled) {
@@ -11173,6 +11179,7 @@ namespace rhi {
 			region.extent.width = src.width ? src.width : VkMipDim(srcTexture->width, src.mip);
 			region.extent.height = src.height ? src.height : VkMipDim(srcTexture->height, src.mip);
 			region.extent.depth = src.depth ? src.depth : (srcTexture->type == ResourceType::Texture3D ? VkMipDim(srcTexture->depthOrLayers, src.mip) : 1u);
+			if (auto* sink = notes::Current()) sink->Copy(region.extent.width, region.extent.height);
 			vkCmdCopyImage(commandListState->commandBuffer, srcTexture->image, VkCommandLayout(*srcTexture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), dstTexture->image,
 				VkCommandLayout(*dstTexture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, &region);
 		}
@@ -11317,6 +11324,7 @@ namespace rhi {
 			if (!impl || !commandListState || !commandListState->isRecording || commandListState->commandBuffer == VK_NULL_HANDLE || num32 == 0 || !data || !VkBindlessModel(impl)) {
 				return;
 			}
+			if (auto* sink = notes::Current()) sink->Push(static_cast<const uint32_t*>(data), num32);
 
 			VulkanPipelineLayout* layoutState = VkPipelineLayoutState(impl, commandListState->boundLayout);
 			if (!layoutState) {
