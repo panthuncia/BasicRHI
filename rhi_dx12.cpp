@@ -6,6 +6,7 @@
 #include <dxgidebug.h>  // DXGI live object reporting
 #include <debugapi.h>   // OutputDebugStringA
 #include <chrono>
+#include <format>
 #include <thread>
 
 #if BASICRHI_ENABLE_STREAMLINE
@@ -7019,13 +7020,13 @@ namespace rhi {
 		static void Dx12LogIndirectRecord(const Dx12CommandList::IndirectRecord& a_record) noexcept {
 			std::string words = a_record.wordCount ? "" : "not CPU-visible";
 			for (uint32_t w = 0; w < a_record.wordCount; ++w)
-				words += fmt::format("{}{}", w ? " " : "", a_record.words[w]);
+				words += std::format("{}{}", w ? " " : "", a_record.words[w]);
 			// The same words read again now, from the buffer itself: a difference means the host rewrote them after the submission.
 			Dx12CommandList::IndirectRecord now = a_record;
 			Dx12ReadIndirectWords(now);
 			std::string current = now.wordCount ? "" : "unreadable";
 			for (uint32_t w = 0; w < now.wordCount; ++w)
-				current += fmt::format("{}{}", w ? " " : "", now.words[w]);
+				current += std::format("{}{}", w ? " " : "", now.words[w]);
 			const bool changed = now.wordCount != a_record.wordCount || now.words != a_record.words;
 			spdlog::critical("  '{}' resource {} offset {} max count {}{}: {}; now {}{}", a_record.label, static_cast<const void*>(a_record.argument.Get()), a_record.offset,
 				a_record.maxCount, a_record.counted ? " (counted)" : "", words, current, changed ? " (CHANGED since the submission)" : "");
@@ -7133,7 +7134,7 @@ namespace rhi {
 						}
 					}
 					std::string text;
-					for (uint32_t w = 0; w < words; ++w) text += fmt::format("{}{}", w ? " " : "", largest[w]);
+					for (uint32_t w = 0; w < words; ++w) text += std::format("{}{}", w ? " " : "", largest[w]);
 					spdlog::critical("  GPU readback '{}': count {}{} of max {}; largest words {} (second word largest at command {})", record.label, count,
 						item.countAt != UINT64_MAX ? "" : " (no count buffer)", record.maxCount, text, at);
 				}
@@ -7279,15 +7280,15 @@ namespace rhi {
 				std::string passes;
 				try {
 					for (size_t i = 0; i < a_list.labels.size() && i < 8; ++i)
-						passes += fmt::format("{}'{}'", i ? ", " : "", a_list.labels[i]);
+						passes += std::format("{}'{}'", i ? ", " : "", a_list.labels[i]);
 					if (a_list.labels.size() > 8)
-						passes += fmt::format(" and {} more", a_list.labels.size() - 8);
+						passes += std::format(" and {} more", a_list.labels.size() - 8);
 				} catch (...) {
 				}
 				spdlog::critical("BasicRHI list lifetime #{}: {}: list '{}' (submitted {} times) last submitted on queue kind {} with signal {}, "
 								 "that fence has completed {}{}; passes: {}",
 					n, a_what, a_list.debugName, a_list.submitCount, a_list.lastSubmitQueueKind, a_list.lastSubmitValue, a_completed,
-					a_queueKind >= 0 ? fmt::format(", now on queue kind {}", a_queueKind) : std::string{}, passes.empty() ? "none" : passes);
+					a_queueKind >= 0 ? std::format(", now on queue kind {}", a_queueKind) : std::string{}, passes.empty() ? "none" : passes);
 				if (n <= 32) {
 					std::array<void*, 24> stack{};
 					const USHORT depth = CaptureStackBackTrace(1, static_cast<DWORD>(stack.size()), stack.data(), nullptr);
@@ -7343,13 +7344,13 @@ namespace rhi {
 								}
 						}
 						if (at == 0 || at > lastChecked)
-							report(fmt::format("{} of pass '{}': resource {} ({}, {}) '{}' was freed at event {}; heap {} [{}, {})", kept.use, pass,
+							report(std::format("{} of pass '{}': resource {} ({}, {}) '{}' was freed at event {}; heap {} [{}, {})", kept.use, pass,
 								static_cast<const void*>(kept.res), kept.handle.index, kept.handle.generation, name, at, static_cast<const void*>(kept.heap),
 								kept.offset, kept.offset + kept.size));
 						continue;
 					}
 					if (resource->res.Get() != kept.res) {
-						report(fmt::format("{} of pass '{}': handle ({}, {}) named {} at record time and names {} '{}' now", kept.use, pass, kept.handle.index,
+						report(std::format("{} of pass '{}': handle ({}, {}) named {} at record time and names {} '{}' now", kept.use, pass, kept.handle.index,
 							kept.handle.generation, static_cast<const void*>(kept.res), static_cast<const void*>(resource->res.Get()), Dx12KeptResourceName(*resource)));
 						continue;
 					}
@@ -7373,7 +7374,7 @@ namespace rhi {
 							}
 						if (!freedSince)
 							placedName = Dx12KeptName(placed.res);
-						report(fmt::format("{} of pass '{}': resource '{}' at heap {} [{}, {}) shares bytes with '{}'{} placed at [{}, {}) at event {}", kept.use, pass,
+						report(std::format("{} of pass '{}': resource '{}' at heap {} [{}, {}) shares bytes with '{}'{} placed at [{}, {}) at event {}", kept.use, pass,
 							Dx12KeptResourceName(*resource), static_cast<const void*>(kept.heap), kept.offset, kept.offset + kept.size, placedName,
 							freedSince ? " (freed since)" : "", placed.offset, placed.offset + placed.size, placed.seq));
 					}
@@ -7403,7 +7404,7 @@ namespace rhi {
 								return it->name + " (freed)";
 						return "(committed or not in the log)";
 					};
-					report(fmt::format("{} slot {} of pass '{}': written again ({}) at event {}, now {} '{}'", kept.use, kept.index, pass, slot.kind, slot.seq,
+					report(std::format("{} slot {} of pass '{}': written again ({}) at event {}, now {} '{}'", kept.use, kept.index, pass, slot.kind, slot.seq,
 						static_cast<const void*>(slot.res), nameOf(slot.res)));
 				}
 			} catch (...) {
@@ -10634,11 +10635,11 @@ namespace rhi {
 		static std::string Dx12DescribeAddress(void* a_address) noexcept {
 			HMODULE module = nullptr;
 			if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(a_address), &module) || !module)
-				return fmt::format("{}", a_address);
+				return std::format("{}", a_address);
 			char path[MAX_PATH]{};
 			GetModuleFileNameA(module, path, MAX_PATH);
 			const char* name = std::strrchr(path, '\\');
-			return fmt::format("{}+{:#x}", name ? name + 1 : path, reinterpret_cast<uintptr_t>(a_address) - reinterpret_cast<uintptr_t>(module));
+			return std::format("{}+{:#x}", name ? name + 1 : path, reinterpret_cast<uintptr_t>(a_address) - reinterpret_cast<uintptr_t>(module));
 		}
 
 		/** @brief Records the caller's stack as the list's last reset (BASICRHI_D3D12_RESET_TRACE=1). */
@@ -14571,7 +14572,7 @@ namespace rhi {
 			if (impl->amdMarkers)
 				spdlog::info("BasicRHI D3D12: debug labels also go to AMD's driver extension (RGP markers)");
 			else
-				spdlog::info("BasicRHI D3D12: no AMD driver extension for RGP markers ({}); labels are BeginEvent only", amd ? fmt::format("0x{:08X}", static_cast<uint32_t>(hr)) : std::string("amdxc64.dll not found"));
+				spdlog::info("BasicRHI D3D12: no AMD driver extension for RGP markers ({}); labels are BeginEvent only", amd ? std::format("0x{:08X}", static_cast<uint32_t>(hr)) : std::string("amdxc64.dll not found"));
 		}
 
 		// Register for process-wide abnormal-exit diagnostics in every build.
@@ -14764,7 +14765,7 @@ namespace rhi {
 						const auto& fence = impl->timelines.slots[a_index].obj.fence;
 						completed = fence ? fence->GetCompletedValue() : 0;
 					}
-					return fmt::format(" {}{}{}{}", name, a_wait ? ">=" : "=", a_value, a_wait && completed < a_value ? " (not reached)" : "");
+					return std::format(" {}{}{}{}", name, a_wait ? ">=" : "=", a_value, a_wait && completed < a_value ? " (not reached)" : "");
 				};
 				std::shared_lock queueLock(impl->queues.mutex);
 				for (uint32_t q = 0; q < impl->queues.slots.size(); ++q) {
@@ -14776,7 +14777,7 @@ namespace rhi {
 					spdlog::critical("DX12 queue {}: the last {} of {} submissions, oldest first", q, log.count - first, log.count);
 					for (uint64_t seq = first; seq < log.count; ++seq) {
 						const auto& e = log.entries[seq % Dx12SubmitLog::kEntries];
-						std::string text = fmt::format("  #{} {} thread {} lists {}:", e.seq, e.kind, e.thread, e.lists);
+						std::string text = std::format("  #{} {} thread {} lists {}:", e.seq, e.kind, e.thread, e.lists);
 						for (uint8_t w = 0; w < e.waitCount; ++w) text += describe(e.waits[w].first, e.waits[w].second, true);
 						text += " ->";
 						for (uint8_t s = 0; s < e.signalCount; ++s) text += describe(e.signals[s].first, e.signals[s].second, false);
