@@ -445,6 +445,12 @@ if(BASICRHI_BUILD_TESTS)
         set_tests_properties(BasicRHIVulkanSmoke.DescriptorBuffer PROPERTIES ENVIRONMENT "BASICRHI_VK_BINDING=buffer")
         add_test(NAME BasicRHIVulkanSmoke.DescriptorSets COMMAND BasicRHIVulkanSmoke)
         set_tests_properties(BasicRHIVulkanSmoke.DescriptorSets PROPERTIES ENVIRONMENT "BASICRHI_VK_BINDING=sets")
+        # A device without a transfer-only family: the copy queue kept for an uploader is a compute queue.
+        add_test(NAME BasicRHIVulkanSmoke.KeptComputeQueue COMMAND BasicRHIVulkanSmoke)
+        set_tests_properties(BasicRHIVulkanSmoke.KeptComputeQueue PROPERTIES ENVIRONMENT "BASICRHI_VK_SPARE_COPY_QUEUE=compute")
+        # And with one compute queue, which the uploader takes: the compute kind is then on the graphics queue.
+        add_test(NAME BasicRHIVulkanSmoke.KeptOnlyComputeQueue COMMAND BasicRHIVulkanSmoke)
+        set_tests_properties(BasicRHIVulkanSmoke.KeptOnlyComputeQueue PROPERTIES ENVIRONMENT "BASICRHI_VK_SPARE_COPY_QUEUE=compute1")
 
         # The descriptor-buffer lowering on HLSL fixtures (tests/lowering: compiled with the shader ABI's DXC flags, lowered,
         # validated). No GPU needed.

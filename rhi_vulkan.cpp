@@ -15181,8 +15181,9 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			// A spare queue whose family supports the kind first: an adopted device's (the host created every queue, so it offers
-			// only those), or an owned device's kept transfer queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue).
-			if (!impl->ownsDevice || !impl->spareQueues.empty()) {
+			// only those), or an owned device's kept copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue). That one can be of
+			// the compute family, and only the copy kind may take it.
+			if (!impl->ownsDevice || kind == QueueKind::Copy) {
 				const VkQueueFlags wanted = kind == QueueKind::Graphics ? VK_QUEUE_GRAPHICS_BIT
 					: kind == QueueKind::Compute ? VK_QUEUE_COMPUTE_BIT
 					: (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
@@ -15286,7 +15287,7 @@ namespace rhi {
 				impl->queues.free(handle);
 				return;
 			}
-			// An owned device's kept transfer queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue) is offered again, idle, once destroyed.
+			// An owned device's kept copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue) is offered again, idle, once destroyed.
 			const bool ownedSpare = queueState && queueState->spare;
 			if (queueState && !ownedSpare && queueState->familyIndex < impl->queueFamilyFreeQueueIndices.size()) {
 				impl->queueFamilyFreeQueueIndices[queueState->familyIndex].push_back(queueState->queueIndex);
@@ -20835,6 +20836,28 @@ namespace rhi {
 			RHI_FAIL(Result::NotFound);
 		}
 
+		for (uint32_t familyIndex = 0; familyIndex < queueFamilyProperties.size(); ++familyIndex) {
+			const VkQueueFamilyProperties& family = queueFamilyProperties[familyIndex];
+			spdlog::info("CreateVulkanDevice: queue family {}: {} queue(s){}{}{}, flags {:#x}", familyIndex, family.queueCount,
+				(family.queueFlags & VK_QUEUE_GRAPHICS_BIT) ? ", graphics" : "",
+				(family.queueFlags & VK_QUEUE_COMPUTE_BIT) ? ", compute" : "",
+				(family.queueFlags & VK_QUEUE_TRANSFER_BIT) ? ", transfer" : "",
+				static_cast<uint32_t>(family.queueFlags));
+		}
+		// BASICRHI_VK_SPARE_COPY_QUEUE tests the kept copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue) on any device.
+		// 1: queue 0 of a larger transfer family is kept too. compute: the device is taken to have no transfer-only family. compute1:
+		// and one queue in each of the graphics and compute families.
+		const char* const spareCopyQueueTest = std::getenv("BASICRHI_VK_SPARE_COPY_QUEUE");
+		if (ci.vulkanSpareSingleCopyQueue && spareCopyQueueTest) {
+			const bool oneComputeQueue = std::strcmp(spareCopyQueueTest, "compute1") == 0;
+			if (oneComputeQueue || std::strcmp(spareCopyQueueTest, "compute") == 0)
+				selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Copy)] = selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Graphics)];
+			if (oneComputeQueue) {
+				for (const uint32_t familyIndex : selectedQueueFamilies)
+					queueFamilyProperties[familyIndex].queueCount = 1;
+			}
+		}
+
 		std::vector<uint32_t> uniqueQueueFamilies;
 		for (uint32_t familyIndex : selectedQueueFamilies) {
 			if (familyIndex == kVkInvalidQueueFamily) {
@@ -21796,8 +21819,7 @@ namespace rhi {
 			? (selectedCopyFamily < requestedQueueCounts.size() && requestedQueueCounts[selectedCopyFamily] ? requestedQueueCounts[selectedCopyFamily]
 				: impl->queueFamilyProperties[selectedCopyFamily].queueCount)
 			: 0u;
-		// BASICRHI_VK_SPARE_COPY_QUEUE=1 keeps queue 0 of a larger transfer family too, to test the one-queue path on any device.
-		const bool forceSpareCopyQueue = [] { const char* value = std::getenv("BASICRHI_VK_SPARE_COPY_QUEUE"); return value && std::strcmp(value, "1") == 0; }();
+		const bool forceSpareCopyQueue = spareCopyQueueTest && std::strcmp(spareCopyQueueTest, "1") == 0;
 		const bool spareCopyQueue = ci.vulkanSpareSingleCopyQueue && (createdCopyQueues == 1u || (forceSpareCopyQueue && createdCopyQueues > 0u)) &&
 			selectedCopyFamily != selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Graphics)] &&
 			selectedCopyFamily != selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Compute)];
@@ -21858,6 +21880,39 @@ namespace rhi {
 		reserveExternalQueueRange(streamlineGraphicsQueueFamily, streamlineGraphicsQueueIndex, streamlineGraphicsQueueCount);
 		reserveExternalQueueRange(streamlineComputeQueueFamily, streamlineComputeQueueIndex, streamlineComputeQueueCount);
 		reserveExternalQueueRange(streamlineOpticalFlowQueueFamily, streamlineOpticalFlowQueueIndex, streamlineOpticalFlowQueueCount);
+		// Without a transfer-only family (RADV exposes none by default) the primary copy kind is on the graphics family, which often
+		// has no second queue. The compute family's next free queue is then kept for CreateQueue(Copy). When neither family has a
+		// free queue, the primary compute queue itself is kept and the compute kind aliases the graphics queue. The graphics queue
+		// can't serve an uploader: work on it that waits for the uploader's signal would block the signal behind it.
+		const uint32_t selectedGraphicsFamily = selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Graphics)];
+		const uint32_t selectedComputeFamily = selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Compute)];
+		if (ci.vulkanSpareSingleCopyQueue && selectedCopyFamily == selectedGraphicsFamily && selectedComputeFamily != selectedGraphicsFamily &&
+			selectedComputeFamily < requestedQueueCounts.size()) {
+			const uint32_t queueIndex = impl->queueFamilyNextQueueIndex[selectedComputeFamily];
+			if (queueIndex < requestedQueueCounts[selectedComputeFamily]) {
+				VkQueue spareQueue = VK_NULL_HANDLE;
+				vkGetDeviceQueue(device, selectedComputeFamily, queueIndex, &spareQueue);
+				VulkanQueueState spare{ spareQueue, selectedComputeFamily, queueIndex };
+				spare.spare = true;
+				impl->spareQueues.push_back(spare);
+				impl->spareQueueFamilies.push_back(selectedComputeFamily);
+				++impl->queueFamilyNextQueueIndex[selectedComputeFamily];
+				spdlog::info("CreateVulkanDevice: no transfer-only family: queue {} of the compute family {} is kept for CreateQueue(Copy), and "
+							 "the primary copy kind uses the graphics family",
+					queueIndex, selectedComputeFamily);
+			} else if (impl->queueFamilyNextQueueIndex[selectedGraphicsFamily] >= requestedQueueCounts[selectedGraphicsFamily]) {
+				const VulkanQueueState* compute = impl->queues.get(impl->compHandle);
+				VulkanQueueState spare{ compute->queue, compute->familyIndex, compute->queueIndex };
+				spare.spare = true;
+				impl->queues.free(impl->compHandle);
+				impl->compHandle = impl->gfxHandle;
+				impl->spareQueues.push_back(spare);
+				impl->spareQueueFamilies.push_back(selectedComputeFamily);
+				spdlog::info("CreateVulkanDevice: no transfer-only family and no free queue: the compute family {}'s primary queue is kept for "
+							 "CreateQueue(Copy), and the primary compute and copy kinds use the graphics family",
+					selectedComputeFamily);
+			}
+		}
 		for (uint32_t familyIndex = 0; familyIndex < impl->queueFamilyNextQueueIndex.size(); ++familyIndex) {
 			const uint32_t requestedQueueCount = familyIndex < requestedQueueCounts.size() ? requestedQueueCounts[familyIndex] : 0u;
 			if (requestedQueueCount > 0 && impl->queueFamilyNextQueueIndex[familyIndex] > requestedQueueCount) {

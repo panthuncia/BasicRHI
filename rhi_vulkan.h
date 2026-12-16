@@ -1132,7 +1132,7 @@ namespace rhi {
 		std::vector<std::unique_ptr<const SubmissionHooks>> publishedSubmissionHooks;
 		std::vector<VkQueueFamilyProperties> queueFamilyProperties;
 		// Spare queues not handed out: AdoptVulkanDevice's (AdoptedVulkanDeviceInfo::spareQueues), or an owned device's kept
-		// transfer queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue). And the families of all of them, which Concurrent
+		// copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue). And the families of all of them, which Concurrent
 		// resources share with besides the primary queues'.
 		std::mutex spareQueuesMutex;
 		std::vector<VulkanQueueState> spareQueues;

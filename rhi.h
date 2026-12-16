@@ -4275,8 +4275,9 @@ namespace rhi {
 		bool vulkanDetailedCheckpoints = false;
 		// Vulkan: when the transfer-only family has a single queue, keep it for Device::CreateQueue(QueueKind::Copy) (a dedicated
 		// uploader) and let the primary copy kind alias the graphics queue, as an adopted device does without a spare queue. The
-		// transfer family stays in Concurrent resources' sharing. False: the primary copy kind takes that queue, and CreateQueue
-		// finds no other.
+		// transfer family stays in Concurrent resources' sharing. Without a transfer-only family, a compute family's queue beyond the
+		// primary one is kept the same way, or the primary one itself when no queue is free (the compute kind then aliases the
+		// graphics queue). False: the primary copy kind takes the transfer queue, and CreateQueue finds no other.
 		bool vulkanSpareSingleCopyQueue = false;
 	};
 

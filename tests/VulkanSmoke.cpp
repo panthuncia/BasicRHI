@@ -346,6 +346,60 @@ namespace {
 		return Check(graphicsQueue.Submit(submitLists, {}), "Queue::Submit clear pass");
 	}
 
+	// The copy queue kept for an uploader (DeviceCreateInfo::vulkanSpareSingleCopyQueue): CreateQueue(Copy) gives a queue that
+	// copies, a compute queue made first does not take it, and once destroyed it is offered again.
+	rhi::Result ValidateKeptCopyQueue(rhi::Device& device) {
+		constexpr uint64_t kBytes = 256;
+		// With one compute queue the uploader has it, and the compute kind is the graphics queue.
+		const char* const mode = std::getenv("BASICRHI_VK_SPARE_COPY_QUEUE");
+		const bool oneComputeQueue = mode && std::strcmp(mode, "compute1") == 0;
+		const rhi::QueueHandle compute = device.GetQueue(rhi::QueueKind::Compute).GetQueueHandle();
+		const rhi::QueueHandle graphics = device.GetQueue(rhi::QueueKind::Graphics).GetQueueHandle();
+		const bool computeOnGraphics = compute.index == graphics.index && compute.generation == graphics.generation;
+		if (oneComputeQueue && !computeOnGraphics) {
+			std::fprintf(stderr, "Kept copy queue: the compute kind is not on the graphics queue\n");
+			return rhi::Result::InvalidArgument;
+		}
+		rhi::Queue computeQueue;
+		const bool hasCompute = device.CreateQueue(rhi::QueueKind::Compute, "VulkanSmokeExtraCompute", computeQueue) == rhi::Result::Ok && computeQueue;
+		for (uint32_t round = 0; round < 2; ++round) {
+			rhi::Queue queue;
+			if (Check(device.CreateQueue(rhi::QueueKind::Copy, "VulkanSmokeUploader", queue), "CreateQueue kept copy queue") != rhi::Result::Ok || !queue) return rhi::Result::InvalidArgument;
+			rhi::ResourcePtr upload, readback;
+			if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::Upload, {}, "VulkanSmokeKeptUpload"), upload), "CreateCommittedResource kept upload") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+			if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::Readback, {}, "VulkanSmokeKeptReadback"), readback), "CreateCommittedResource kept readback") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+			std::vector<uint32_t> pattern(kBytes / sizeof(uint32_t), 0x5A000000u + round);
+			void* mapped = nullptr;
+			upload->Map(&mapped, 0, kBytes);
+			if (!mapped) return rhi::Result::InvalidArgument;
+			std::memcpy(mapped, pattern.data(), kBytes);
+			upload->Unmap(0, kBytes);
+			{
+				rhi::CommandAllocatorPtr allocator;
+				rhi::CommandListPtr list;
+				if (Check(device.CreateCommandAllocator(queue, allocator), "CreateCommandAllocatorForQueue kept") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+				if (Check(device.CreateCommandList(rhi::QueueKind::Copy, allocator.Get(), list), "CreateCommandList kept") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+				list->CopyBufferRegion(readback->GetHandle(), 0, upload->GetHandle(), 0, kBytes);
+				list->End();
+				const rhi::CommandList lists[] = { list.Get() };
+				if (Check(queue.Submit(lists, {}), "Queue::Submit kept") != rhi::Result::Ok || Check(device.WaitIdle(), "Device::WaitIdle kept") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+			}
+			void* read = nullptr;
+			readback->Map(&read, 0, kBytes);
+			const bool match = read && std::memcmp(read, pattern.data(), kBytes) == 0;
+			readback->Unmap(0, 0);
+			device.DestroyQueue(queue.GetQueueHandle());
+			if (!match) {
+				std::fprintf(stderr, "Kept copy queue: readback mismatch\n");
+				return rhi::Result::InvalidArgument;
+			}
+		}
+		if (hasCompute) device.DestroyQueue(computeQueue.GetQueueHandle());
+		std::printf("Kept copy queue: ok\n");
+		std::fflush(stdout);
+		return rhi::Result::Ok;
+	}
+
 	// Cross-queue ownership: a device-local buffer is written on the copy
 	// queue and read back on the graphics queue, ordered by a timeline. With
 	// QueueSharing::Concurrent the ownership barriers collapse; with Exclusive
@@ -3253,6 +3307,11 @@ int main() {
 	const std::string requestedBinding = ReadEnvironment("BASICRHI_VK_BINDING", bindingRequested);
 	const char* requestedLabel = bindingRequested ? requestedBinding.c_str() : "<unset>";
 
+	// BASICRHI_VK_SPARE_COPY_QUEUE=1|compute|compute1 (CTest variants): the device keeps a copy queue for CreateQueue(Copy).
+	bool keepCopyQueue = false;
+	(void)ReadEnvironment("BASICRHI_VK_SPARE_COPY_QUEUE", keepCopyQueue);
+	createInfo.vulkanSpareSingleCopyQueue = keepCopyQueue;
+
 	rhi::DevicePtr device;
 	if (Check(rhi::CreateVulkanDevice(createInfo, device), "CreateVulkanDevice") != rhi::Result::Ok) {
 		std::fprintf(stderr, "BasicRHIVulkanSmoke: no Vulkan device for BASICRHI_VK_BINDING=%s (the requested binding model is unsupported here, or device creation failed)\n",
@@ -3297,6 +3356,9 @@ int main() {
 	}
 
 	if (ValidateUploadBuffer(device.Get()) != rhi::Result::Ok) {
+		return 1;
+	}
+	if (keepCopyQueue && ValidateKeptCopyQueue(device.Get()) != rhi::Result::Ok) {
 		return 1;
 	}
 	if (ValidateCrossQueueOwnership(device.Get(), graphicsQueue, rhi::QueueSharing::Concurrent, "concurrent") != rhi::Result::Ok) {
