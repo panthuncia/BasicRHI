@@ -230,8 +230,9 @@ namespace rhi {
 		Microsoft::WRL::ComPtr<ID3D12CommandAllocator> bundleAlloc;
 		D3D12_COMMAND_LIST_TYPE type{};
 		Dx12Device* dev = nullptr;
-		// The lists recorded from this allocator (made from it or reset onto it). Its Reset closes any of them still recording:
-		// the RHI lets a list be reset while it records, as Vulkan does, and D3D12 resets neither a list nor its allocator then.
+		// The lists recorded from this allocator (made from it or last reset onto it). Its Reset closes any of them still
+		// recording: the RHI lets a list be reset while it records, as Vulkan does, and D3D12 resets neither a list nor its
+		// allocator then. A list reset onto another allocator leaves this one's lists.
 		std::vector<CommandListHandle> lists;
 	};
 	struct Dx12CommandList {
@@ -270,6 +271,8 @@ namespace rhi {
 		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> slProxyCl;
 		Microsoft::WRL::ComPtr<ID3D12CommandListRaytracing2> clRaytracing2; // Null unless the device has ID3D12DeviceRaytracing2.
 		Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+		// The allocator whose Dx12Allocator::lists holds the list: the one it was made from or last reset onto.
+		CommandAllocatorHandle recordedFrom{};
 		D3D12_COMMAND_LIST_TYPE type{};
 		// A secondary, recorded as a bundle (D3D12_COMMAND_LIST_TYPE_BUNDLE) from its allocator's bundleAlloc.
 		bool bundle = false;

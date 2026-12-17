@@ -5411,6 +5411,7 @@ namespace rhi {
 			}
 			
 			Dx12CommandList rec(cl, A->alloc, A->type, impl);
+			rec.recordedFrom = ca.GetHandle();
 			rec.slProxyCl = proxyCl;
 			if (impl->pNativeDeviceRaytracing2) {
 				(void)cl.As(&rec.clRaytracing2);
@@ -5469,6 +5470,7 @@ namespace rhi {
 			}
 
 			Dx12CommandList rec(cl, A->bundleAlloc, D3D12_COMMAND_LIST_TYPE_BUNDLE, impl);
+			rec.recordedFrom = ca.GetHandle();
 			rec.bundle = true;
 			if (!Dx12EnsureRootCbvScratchPage(impl, rec, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)) {
 				spdlog::error("DX12 create bundle EnsureRootCbvScratchPage failed");
@@ -10679,6 +10681,23 @@ namespace rhi {
 			}
 		}
 
+		/** @brief Lists the list in the allocator it is reset onto, and takes it out of the previous one's lists. The caller holds
+		 * both allocators (CommandList::Recycle). */
+		static void Dx12MoveToAllocator(Dx12CommandList& a_list, CommandListHandle a_handle, const CommandAllocator& a_allocator) noexcept {
+			const CommandAllocatorHandle to = a_allocator.GetHandle();
+			if (a_list.recordedFrom.index == to.index && a_list.recordedFrom.generation == to.generation)
+				return;
+			const auto same = [&](const CommandListHandle& h) { return h.index == a_handle.index && h.generation == a_handle.generation; };
+			if (a_list.dev) {
+				if (auto* from = a_list.dev->allocators.get(a_list.recordedFrom))
+					std::erase_if(from->lists, same);
+			}
+			auto* allocator = const_cast<Dx12Allocator*>(dx12_detail::Alloc(&a_allocator));
+			if (std::find_if(allocator->lists.begin(), allocator->lists.end(), same) == allocator->lists.end())
+				allocator->lists.push_back(a_handle);
+			a_list.recordedFrom = to;
+		}
+
 		static void cl_reset(CommandList* cl, const CommandAllocator& ca) noexcept {
 			ZoneScopedN("RHI.DX12.ResetList");
 			auto* l = dx12_detail::CL(cl);
@@ -10730,11 +10749,7 @@ namespace rhi {
 			if (l->bundle) {
 				l->pendingReset = resetAllocator;
 				l->closeFailed = false;
-				const auto handle = cl->GetHandle();
-				auto* mutableAllocator = const_cast<Dx12Allocator*>(a);
-				if (std::find_if(mutableAllocator->lists.begin(), mutableAllocator->lists.end(),
-						[&](const CommandListHandle& h) { return h.index == handle.index && h.generation == handle.generation; }) == mutableAllocator->lists.end())
-					mutableAllocator->lists.push_back(handle);
+				Dx12MoveToAllocator(*l, cl->GetHandle(), ca);
 				return;
 			}
 			const HRESULT resetResult = l->cl->Reset(resetAllocator, nullptr);
@@ -10750,12 +10765,8 @@ namespace rhi {
 				Dx12NoteReset(*l);
 				Dx12BeginCrashMarkerRecording(*l);
 				Dx12WriteCrashMarker(*l, "command list begin");
-				// Reset onto another allocator: that allocator's Reset closes it too.
-				const auto handle = cl->GetHandle();
-				auto* mutableAllocator = const_cast<Dx12Allocator*>(a);
-				if (std::find_if(mutableAllocator->lists.begin(), mutableAllocator->lists.end(),
-						[&](const CommandListHandle& h) { return h.index == handle.index && h.generation == handle.generation; }) == mutableAllocator->lists.end())
-					mutableAllocator->lists.push_back(handle);
+				// Reset onto another allocator: that allocator's Reset closes it now, the old one's no more.
+				Dx12MoveToAllocator(*l, cl->GetHandle(), ca);
 			}
 		}
 

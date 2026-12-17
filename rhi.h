@@ -3259,7 +3259,9 @@ namespace rhi {
 		/**
 		 * @brief Resets the list onto `ca` and, for a primary list, begins it. When `ca` is the allocator the list came
 		 * from, only this list is reset. Several lists can then share one allocator, if it SupportsSharedLists. Any reset,
-		 * recording or free of a list is externally synchronized with every other list of the same allocator.
+		 * recording or free of a list is externally synchronized with every other list of the same allocator. An allocator
+		 * that does not SupportsSharedLists (D3D12) can also take a list from another allocator of the device. The list then
+		 * leaves its previous allocator, so that reset is also synchronized with the previous allocator's lists.
 		 */
 		void Recycle(const CommandAllocator& ca) noexcept;
 		void BeginPass(const PassBeginInfo& p) noexcept;
