@@ -2933,6 +2933,8 @@ namespace rhi::ma {
         virtual bool Validate() const = 0;
         UINT64 GetSize() const { return m_Size; }
         bool IsVirtual() const { return m_IsVirtual; }
+        // The free bytes kept after every allocation (AllocatorGuard::margin, VirtualBlockDesc::margin). Set before Init.
+        void SetDebugMargin(UINT64 margin) { m_DebugMargin = margin; }
         virtual size_t GetAllocationCount() const = 0;
         virtual size_t GetFreeRegionsCount() const = 0;
         virtual UINT64 GetSumFreeSize() const = 0;
@@ -2976,7 +2978,7 @@ namespace rhi::ma {
 
     protected:
         const AllocationCallbacks* GetAllocs() const { return m_pAllocationCallbacks; }
-        UINT64 GetDebugMargin() const { return IsVirtual() ? 0 : D3D12MA_DEBUG_MARGIN; }
+        UINT64 GetDebugMargin() const { return m_DebugMargin; }
 
         void DebugLogAllocation(UINT64 offset, UINT64 size, void* privateData) const;
         void PrintDetailedMap_Begin(JsonWriter& json,
@@ -2992,6 +2994,7 @@ namespace rhi::ma {
     private:
         UINT64 m_Size;
         bool m_IsVirtual;
+        UINT64 m_DebugMargin = 0;
         const AllocationCallbacks* m_pAllocationCallbacks;
 
         D3D12MA_CLASS_NO_COPY(BlockMetadata);
@@ -3001,6 +3004,7 @@ namespace rhi::ma {
     BlockMetadata::BlockMetadata(const AllocationCallbacks* allocationCallbacks, bool isVirtual)
         : m_Size(0),
         m_IsVirtual(isVirtual),
+        m_DebugMargin(isVirtual ? 0 : D3D12MA_DEBUG_MARGIN),
         m_pAllocationCallbacks(allocationCallbacks)
     {
         D3D12MA_ASSERT(allocationCallbacks);
@@ -5957,6 +5961,7 @@ Synchronized internally with a mutex.
         ~AllocatorPimpl();
 
         const Device& GetDevice() const { return m_Device; }
+        const AllocatorGuard& GetGuard() const { return m_Guard; }
 //#ifdef __ID3D12Device12_INTERFACE_DEFINED__ // TODO?
 //        ID3D12Device12* GetDevice12() const { return m_Device12; }
 //#endif
@@ -6100,6 +6105,7 @@ Synchronized internally with a mutex.
         AdapterFeatureInfo m_adapterFeatureInfo = {};
         Device m_Device;
         UINT64 m_PreferredBlockSize;
+        AllocatorGuard m_Guard;
         AllocationCallbacks m_AllocationCallbacks;
         D3D12MA_ATOMIC_UINT32 m_CurrentFrameIndex;
         //DXGI_ADAPTER_DESC m_AdapterDesc;
@@ -6205,6 +6211,7 @@ Synchronized internally with a mutex.
         m_Device(desc.device),
         //m_Adapter(desc.nativeAdapter),
         m_PreferredBlockSize(desc.preferredBlockSize != 0 ? desc.preferredBlockSize : D3D12MA_DEFAULT_BLOCK_SIZE),
+        m_Guard(desc.guard),
         m_AllocationCallbacks(allocationCallbacks),
         m_CurrentFrameIndex(0),
         // Below this line don't use allocationCallbacks but m_AllocationCallbacks!!!
@@ -7827,6 +7834,7 @@ Synchronized internally with a mutex.
         default:
             D3D12MA_ASSERT(0);
         }
+        m_Metadata->SetDebugMargin(desc.margin);
         m_Metadata->Init(m_Size);
     }
 
@@ -7931,6 +7939,7 @@ Synchronized internally with a mutex.
             m_pMetadata = D3D12MA_NEW(m_Allocator->GetAllocs(), BlockMetadata_TLSF)(&m_Allocator->GetAllocs(), false);
             break;
         }
+        m_pMetadata->SetDebugMargin(D3D12MA_DEBUG_MARGIN + m_Allocator->GetGuard().margin);
         m_pMetadata->Init(m_Size);
 
         return hr;
@@ -8141,6 +8150,8 @@ Synchronized internally with a mutex.
 
             NormalBlock* pBlock = hAllocation->m_Placed.block;
 
+            if (const auto& guard = m_hAllocator->GetGuard(); guard.margin && guard.observer && guard.observer->freed)
+                guard.observer->freed(guard.observer->user, pBlock->GetHeap(), pBlock->m_pMetadata->GetAllocationOffset(hAllocation->GetAllocHandle()));
             pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
             D3D12MA_HEAVY_ASSERT(pBlock->Validate());
 
@@ -8432,7 +8443,7 @@ Synchronized internally with a mutex.
         Allocation** pAllocation)
     {
         // Early reject: requested allocation size is larger that maximum block size for this block vector.
-        if (size + D3D12MA_DEBUG_MARGIN > m_PreferredBlockSize)
+        if (size + D3D12MA_DEBUG_MARGIN + m_hAllocator->GetGuard().margin > m_PreferredBlockSize)
         {
             return Result::OutOfMemory;
         }
@@ -8619,6 +8630,9 @@ Synchronized internally with a mutex.
 
         (*pAllocation)->InitPlaced(allocRequest.allocHandle, pBlock);
         (*pAllocation)->SetPrivateData(pPrivateData);
+        if (const auto& guard = m_hAllocator->GetGuard(); guard.margin && guard.observer && guard.observer->placed)
+            guard.observer->placed(guard.observer->user, pBlock->GetHeap(), pBlock->m_pMetadata->GetAllocationOffset(allocRequest.allocHandle),
+                size, 0, guard.margin);
 
         D3D12MA_HEAVY_ASSERT(pBlock->Validate());
         m_hAllocator->m_Budget.AddAllocation(m_hAllocator->HeapPropertiesToMemorySegmentGroup(m_HeapProps), size);
