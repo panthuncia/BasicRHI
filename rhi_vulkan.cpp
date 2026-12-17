@@ -3933,7 +3933,10 @@ namespace rhi {
 		}
 
 		// A new marker id for the name, remembered in the history with the interned name. Ids start at 1: 0 means none.
-		static uint32_t VkRegisterCrashMarker(VulkanCrashMarkers& markers, std::string_view name, const char** interned = nullptr) noexcept {
+		// a_slot: the list's slot pair, whose own markers get the id too (UINT32_MAX: none). Under one lock with the id, so a slot's
+		// markers stay in id order when lists that share the slot record on several threads at once.
+		static uint32_t VkRegisterCrashMarker(VulkanCrashMarkers& markers, std::string_view name, const char** interned = nullptr,
+			uint32_t a_slot = UINT32_MAX) noexcept {
 			try {
 				const std::lock_guard lock(markers.mutex);
 				const std::string_view key = name.empty() ? std::string_view("(unnamed)") : name;
@@ -3944,6 +3947,10 @@ namespace rhi {
 				markers.historyIds[id % VulkanCrashMarkers::kHistory] = id;
 				markers.historyNames[id % VulkanCrashMarkers::kHistory] = stored;
 				if (interned) *interned = stored;
+				if (a_slot < VulkanCrashMarkers::kSlots) {
+					auto& own = markers.slotMarkers[a_slot];
+					if (own.size() < VulkanCrashMarkers::kSlotMarkers) own.emplace_back(id, stored);
+				}
 				return id;
 			} catch (...) {
 				return 0;
@@ -3982,17 +3989,11 @@ namespace rhi {
 			VulkanCrashMarkers& markers = impl->crashMarkers;
 			if (!markers.enabled || list.commandBuffer == VK_NULL_HANDLE) return;
 			const char* stored = nullptr;
-			const uint32_t id = VkRegisterCrashMarker(markers, name, &stored);
+			const uint32_t slot = markers.bufferMarkers ? VkCrashMarkerSlot(markers, list) : UINT32_MAX;
+			const uint32_t id = VkRegisterCrashMarker(markers, name, &stored, slot);
 			if (interned) *interned = stored;
 			if (id == 0) return;
 			if (markers.bufferMarkers) {
-				const uint32_t slot = VkCrashMarkerSlot(markers, list);
-				try {
-					const std::lock_guard lock(markers.mutex);
-					auto& own = markers.slotMarkers[slot];
-					if (own.size() < VulkanCrashMarkers::kSlotMarkers) own.emplace_back(id, stored);
-				} catch (...) {
-				}
 				const VkDeviceSize offset = static_cast<VkDeviceSize>(slot) * 2 * sizeof(uint32_t);
 				vkCmdWriteBufferMarkerAMD(list.commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, markers.buffer, offset, id);
 				vkCmdWriteBufferMarkerAMD(list.commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, markers.buffer, offset + sizeof(uint32_t), id);
