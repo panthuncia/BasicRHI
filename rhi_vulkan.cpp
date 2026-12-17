@@ -2041,13 +2041,15 @@ namespace rhi {
 		static const char* const kAllocSiteTokens[kAllocSites] = { "RootConstants", "Preprocess", "DescriptorHeap", "Buffer", "Texture", "Heap", "Import", "Other" };
 		// A Tracy message per vkAllocateMemory and vkFreeMemory: "mem <alloc|free> vk <site> <bytes> <name>". Scripts read
 		// messages (tracy-csvexport -m); the CSV export has no zone text.
+		// "defer" marks a free queued by VkReleaseDeviceMemory; its "free" message comes when the queue frees it.
 		static void VkNoteMemoryEvent([[maybe_unused]] const char* op, [[maybe_unused]] uint32_t site, [[maybe_unused]] uint64_t bytes,
-			[[maybe_unused]] const char* name) noexcept {
+			[[maybe_unused]] const char* name, [[maybe_unused]] const char* siteToken = nullptr) noexcept {
 #if defined(TRACY_ENABLE) && (BASICRHI_ENABLE_TRACY_GPU_PROFILING || BASICRHI_ENABLE_TRACY_CPU_PROFILING)
 			if (!TracyIsConnected) return;
 			char text[256];
-			const int length = std::snprintf(text, sizeof(text), "mem %s vk %s %llu %s", op, kAllocSiteTokens[site < kAllocSites ? site : kAllocOther],
-				static_cast<unsigned long long>(bytes), name ? name : "");
+			const int length = std::snprintf(text, sizeof(text), "mem %s vk %s %llu %s", op,
+				siteToken ? siteToken : kAllocSiteTokens[site < kAllocSites ? site : kAllocOther], static_cast<unsigned long long>(bytes),
+				name ? name : "");
 			if (length > 0) TracyMessage(text, (std::min)(static_cast<size_t>(length), sizeof(text) - 1));
 #endif
 		}
@@ -2068,6 +2070,40 @@ namespace rhi {
 			}
 			vkFreeMemory(device, memory, nullptr);
 			CountDriverCall(g_driverCalls.memoryFreed);
+		}
+		// Frees memory nothing uses any more, or queues the free while the device defers frees (Device::SetDeferredFrees). The
+		// ledger keeps a queued entry until the real free: the memory still exists. Nothing else may touch the memory object
+		// afterwards, so the queued free needs no lock.
+		static void VkReleaseDeviceMemory(VulkanDevice* impl, VkDeviceMemory memory) noexcept {
+			if (memory == VK_NULL_HANDLE) return;
+			if (impl->deferredFrees.On()) {
+				detail::DeferredFreeQueue::Entry entry;
+				entry.handle = reinterpret_cast<uint64_t>(memory);
+				entry.site = "Other";
+				{
+					std::scoped_lock lock(g_liveMemoryMutex);
+					if (auto it = g_liveMemory.find(memory); it != g_liveMemory.end()) {
+						entry.bytes = it->second.bytes;
+						entry.group = it->second.kind == 2u ? MemorySegmentGroup::NonLocal : MemorySegmentGroup::Local;
+						entry.site = kAllocSiteTokens[it->second.site < kAllocSites ? it->second.site : kAllocOther];
+						entry.SetName(it->second.name.c_str());
+					}
+				}
+				const uint64_t bytes = entry.bytes;
+				const char* site = entry.site;
+				char name[sizeof(entry.name)];
+				std::memcpy(name, entry.name, sizeof(name));
+				if (impl->deferredFrees.Push(std::move(entry))) {
+					VkNoteMemoryEvent("defer", 0, bytes, name, site);
+					return;
+				}
+			}
+			impl->deferredFrees.NoteInline();
+			VkFreeDeviceMemory(impl->device, memory);
+		}
+		static void VkFreeDeferredMemory(void* owner, detail::DeferredFreeQueue::Entry& entry) noexcept {
+			auto* impl = static_cast<VulkanDevice*>(owner);
+			VkFreeDeviceMemory(impl->device, reinterpret_cast<VkDeviceMemory>(entry.handle));
 		}
 		// The driver's own device memory by object type (VK_EXT_device_memory_report), logged with the live memory. It covers what
 		// no vkAllocateMemory shows: command pools, pipelines, query pools, the swap chain. On where the device has the extension,
@@ -2255,12 +2291,17 @@ namespace rhi {
 			const char* name = t_nextAllocationName;
 			t_nextAllocationSite = kAllocOther;
 			t_nextAllocationName = nullptr;
-			const VkResult result = [&] {
+			const auto allocate = [&] {
 				ZoneScopedN("RHI.Vulkan.AllocateMemory");
 				ZoneValue(info->allocationSize);
 				if (name) ZoneText(name, std::strlen(name));
 				return vkAllocateMemory(impl->device, info, nullptr, memory);
-			}();
+			};
+			VkResult result = allocate();
+			// Out of memory or of allocations while frees wait in the queue: free them, then try once more.
+			if ((result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS) &&
+				impl->deferredFrees.FreeAll() > 0)
+				result = allocate();
 			if (result == VK_SUCCESS) {
 				g_memoryAllocations.fetch_add(1, std::memory_order_relaxed);
 				g_memoryAllocationBytes.fetch_add(info->allocationSize, std::memory_order_relaxed);
@@ -2317,7 +2358,7 @@ namespace rhi {
 				vkDestroyBuffer(impl->device, page.buffer, nullptr);
 			}
 			if (page.memory != VK_NULL_HANDLE) {
-				VkFreeDeviceMemory(impl->device, page.memory);
+				VkReleaseDeviceMemory(impl, page.memory);
 			}
 			page = {};
 		}
@@ -3853,7 +3894,7 @@ namespace rhi {
 				vkDestroyBuffer(impl->device, heap.buffer, nullptr);
 			}
 			if (heap.memory != VK_NULL_HANDLE) {
-				VkFreeDeviceMemory(impl->device, heap.memory);
+				VkReleaseDeviceMemory(impl, heap.memory);
 			}
 			// Descriptor-sets model: the pool frees the heap's set with it.
 			if (heap.descriptorPool != VK_NULL_HANDLE) {
@@ -5678,7 +5719,7 @@ namespace rhi {
 				vkDestroyBuffer(impl->device, page.buffer, nullptr);
 			}
 			if (page.memory != VK_NULL_HANDLE) {
-				VkFreeDeviceMemory(impl->device, page.memory);
+				VkReleaseDeviceMemory(impl, page.memory);
 			}
 			page = {};
 		}
@@ -6125,7 +6166,7 @@ namespace rhi {
 			}
 			if (memory != VK_NULL_HANDLE) {
 				ZoneText(name.data(), std::strlen(name.data()));
-				VkFreeDeviceMemory(impl->device, memory);
+				VkReleaseDeviceMemory(impl, memory);
 			}
 		}
 
@@ -13681,6 +13722,25 @@ namespace rhi {
 			impl->loweredModules.path.clear();
 		}
 
+		static void d_setDeferredFrees(Device* device, bool on) noexcept {
+			if (auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr) impl->deferredFrees.SetOn(on);
+		}
+		static void d_setDeferredEpoch(Device* device, uint64_t epoch) noexcept {
+			if (auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr) impl->deferredFrees.SetEpoch(epoch);
+		}
+		static DeferredFreeResult d_freeOneDeferred(Device* device, DeferredFreeChooser chooser, void* ctx) noexcept {
+			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
+			return impl ? impl->deferredFrees.FreeOne(chooser, ctx) : DeferredFreeResult{};
+		}
+		static uint32_t d_freeAllDeferred(Device* device) noexcept {
+			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
+			return impl ? impl->deferredFrees.FreeAll() : 0u;
+		}
+		static DeferredFreeStats d_deferredFrees(const Device* device) noexcept {
+			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
+			return impl ? impl->deferredFrees.Stats() : DeferredFreeStats{};
+		}
+
 		static Result d_writeLiveMemoryCsv(const Device* device, const char* a_path) noexcept {
 			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
 			if (!impl || !a_path || !*a_path) {
@@ -18232,7 +18292,7 @@ namespace rhi {
 				return;
 			}
 			if (heap->memory != VK_NULL_HANDLE) {
-				VkFreeDeviceMemory(impl->device, heap->memory);
+				VkReleaseDeviceMemory(impl, heap->memory);
 			}
 			impl->heaps.free(handle);
 		}
@@ -19015,6 +19075,7 @@ namespace rhi {
 		if (abandoned) {
 			// The host destroyed the VkDevice first: every handle below is already gone.
 			for (auto& slot : queues.slots) slot.obj.tracyGpuContext = nullptr;
+			deferredFrees.Abandon();
 			commandLists.clear(); preprocessPool.clear(); descriptorHeaps.clear(); swapchains.clear(); accelerationStructures.clear();
 			resources.clear(); commandSignatures.clear(); pipelines.clear(); pipelineLayouts.clear();
 			timelines.clear(); heaps.clear(); queryPools.clear(); allocators.clear(); queues.clear();
@@ -19029,6 +19090,8 @@ namespace rhi {
 		if (device != VK_NULL_HANDLE) {
 			if (ownsDevice && !sharedQueues) VkDeviceWaitIdleHooked(device);
 			else VkWaitForSubmittedTimelines(this);
+			// Frees still queued run now; everything destroyed below frees at once.
+			deferredFrees.SetOn(false);
 			if (pipelineCache.cache != VK_NULL_HANDLE) {
 				d_savePipelineCache(&self);
 				const std::unique_lock lock(pipelineCache.mutex);
@@ -19366,7 +19429,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		21u,
+		22u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -19379,7 +19442,12 @@ namespace rhi {
 		&d_hasBufferViewRef,
 		&d_missingRequiredFeatures,
 		&d_setBufferViewRefSlots,
-		&d_writeLiveMemoryCsv
+		&d_writeLiveMemoryCsv,
+		&d_setDeferredFrees,
+		&d_setDeferredEpoch,
+		&d_freeOneDeferred,
+		&d_freeAllDeferred,
+		&d_deferredFrees
 	};
 
 	const QueueVTable g_vkqvt = {
@@ -21855,6 +21923,7 @@ namespace rhi {
 
 		auto impl = std::make_shared<VulkanDevice>();
 		impl->selfWeak = impl;
+		impl->deferredFrees.Bind(impl.get(), &VkFreeDeferredMemory);
 		impl->instance = instance;
 		impl->validationLayerEnabled = vulkan::VkNameListContains(enabledLayers.data(), static_cast<uint32_t>(enabledLayers.size()), "VK_LAYER_KHRONOS_validation");
 		impl->debugUtilsEnabled = instanceExtensionEnabled(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) && !debugUtilsOnlyForAddresses;
@@ -22345,6 +22414,7 @@ namespace rhi {
 
 			auto impl = std::make_shared<VulkanDevice>();
 			impl->selfWeak = impl;
+			impl->deferredFrees.Bind(impl.get(), &VkFreeDeferredMemory);
 			impl->instance = info.instance;
 			impl->physicalDevice = info.physicalDevice;
 			impl->device = info.device;

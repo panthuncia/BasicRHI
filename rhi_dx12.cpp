@@ -2499,15 +2499,69 @@ namespace rhi {
 			}
 		}
 
+		/** @brief Runs a driver allocation; out of memory while frees wait in the deferred queue, frees them and runs it once more. */
+		template <class F>
+		static HRESULT Dx12AllocateWithRetry(Dx12Device* a_impl, F&& a_allocate) noexcept {
+			HRESULT hr = a_allocate();
+			if (hr == E_OUTOFMEMORY && a_impl->deferredFrees.FreeAll() > 0) hr = a_allocate();
+			return hr;
+		}
 		static void Dx12ReleaseViewRef(Dx12Device* impl, ResourceHandle handle) noexcept;
-		/** @brief Frees a resource. A committed one owns its memory, so its release is zoned like a heap's. */
+		/** @brief The segment group a committed resource's memory counts in. */
+		static MemorySegmentGroup Dx12CommittedGroup(ID3D12Resource* a_resource) noexcept {
+			D3D12_HEAP_PROPERTIES props{};
+			D3D12_HEAP_FLAGS flags{};
+			if (!a_resource || FAILED(a_resource->GetHeapProperties(&props, &flags))) return MemorySegmentGroup::Local;
+			return Dx12LiveKind(props) == static_cast<uint32_t>(LiveMemoryKind::System) ? MemorySegmentGroup::NonLocal : MemorySegmentGroup::Local;
+		}
+		/**
+		 * @brief Queues the release of an object that owns driver memory while the device defers frees (Device::SetDeferredFrees).
+		 * Takes the reference and the ledger token on success; on false the caller releases them as before.
+		 */
+		static bool Dx12DeferRelease(Dx12Device* a_impl, IUnknown* a_object, std::shared_ptr<void>& a_token, uint64_t a_bytes,
+			MemorySegmentGroup a_group, const char* a_site, const char* a_name) noexcept {
+			if (!a_object || !a_impl->deferredFrees.On()) return false;
+			detail::DeferredFreeQueue::Entry entry;
+			entry.object = a_object;
+			entry.token = a_token;
+			entry.bytes = a_bytes;
+			entry.group = a_group;
+			entry.site = a_site;
+			entry.SetName(a_name);
+			if (!a_impl->deferredFrees.Push(std::move(entry))) return false;
+			a_token.reset();
+			Dx12NoteMemoryEvent("defer", a_site, a_bytes, a_name);
+			return true;
+		}
+		/** @brief The queue's release of one entry: the last reference, zoned and messaged as an inline release is. */
+		static void Dx12FreeDeferred(void*, detail::DeferredFreeQueue::Entry& entry) noexcept {
+			ZoneScopedN("RHI.DX12.ReleaseDeferred");
+			ZoneValue(entry.bytes);
+			ZoneText(entry.name, std::strlen(entry.name));
+			Dx12NoteMemoryEvent("free", entry.site, entry.bytes, entry.name);
+			if (entry.object) static_cast<IUnknown*>(entry.object)->Release();
+			entry.object = nullptr;
+			entry.token.reset();
+		}
+		/** @brief Frees a resource. A committed one owns its memory, so its release is zoned like a heap's, or queued. */
 		static void Dx12FreeResource(Dx12Device* impl, ResourceHandle h, const char* site) noexcept
 		{
-			const Dx12Resource* resource = impl->resources.get(h);
+			Dx12Resource* resource = impl->resources.get(h);
 			if (!resource || !resource->live) {
 				impl->resources.free(h);
 				return;
 			}
+			if (impl->deferredFrees.On() && resource->res) {
+				ID3D12Resource* object = resource->res.Get();
+				if (Dx12DeferRelease(impl, object, resource->live, resource->committedBytes, Dx12CommittedGroup(object), site,
+						resource->committedName.c_str())) {
+					// The queue holds the reference now.
+					(void)resource->res.Detach();
+					impl->resources.free(h);
+					return;
+				}
+			}
+			impl->deferredFrees.NoteInline();
 			ZoneScopedN("RHI.DX12.ReleaseCommitted");
 			ZoneValue(resource->committedBytes);
 			Dx12NoteMemoryEvent("free", site, resource->committedBytes, resource->committedName.c_str());
@@ -2786,6 +2840,18 @@ namespace rhi {
 				return;
 			}
 			// The list's root CBV scratch pages are committed resources: their release frees memory.
+			if (impl->deferredFrees.On()) {
+				if (auto* state = impl->commandLists.get(p->GetHandle())) {
+					for (auto& page : state->rootCbvScratchPages) {
+						ID3D12Resource* object = page.resource.Get();
+						if (Dx12DeferRelease(impl, object, page.live, page.capacity, Dx12CommittedGroup(object), "RootConstants", "root CBV scratch"))
+							(void)page.resource.Detach();
+					}
+				}
+				impl->commandLists.free(p->GetHandle());
+				p->Reset();
+				return;
+			}
 			ZoneScopedN("RHI.DX12.ReleaseCommitted");
 			ZoneValue(pageBytes);
 			Dx12NoteMemoryEvent("free", "RootConstants", pageBytes, "root CBV scratch");
@@ -3077,7 +3143,7 @@ namespace rhi {
 			ZoneValue(capacity);
 			Dx12NoteMemoryEvent("alloc", "RootConstants", capacity, "root CBV scratch");
 			Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-			const HRESULT hr = impl->pNativeDevice->CreateCommittedResource3(
+			const HRESULT hr = Dx12AllocateWithRetry(impl, [&] { return impl->pNativeDevice->CreateCommittedResource3(
 				&hp,
 				D3D12_HEAP_FLAG_NONE,
 				&desc,
@@ -3086,7 +3152,7 @@ namespace rhi {
 				nullptr,
 				0,
 				nullptr,
-				IID_PPV_ARGS(&resource));
+				IID_PPV_ARGS(&resource)); });
 			if (FAILED(hr) || !resource) {
 				spdlog::error(
 					"DX12 root CBV scratch allocation failed: hr=0x{:08X}, capacity={}",
@@ -5551,7 +5617,7 @@ namespace rhi {
 
 			ZoneScopedN("RHI.DX12.CreateCommitted");
 			ZoneValue(bd.buffer.sizeBytes);
-			const HRESULT hr = impl->pNativeDevice->CreateCommittedResource3(
+			const HRESULT hr = Dx12AllocateWithRetry(impl, [&] { return impl->pNativeDevice->CreateCommittedResource3(
 				&hp,
 				hf,
 				&desc,
@@ -5560,7 +5626,7 @@ namespace rhi {
 				/*pProtectedSession*/   nullptr,
 				/*NumCastableFormats*/   static_cast<uint32_t>(castableFormats.size()),
 				/*pCastableFormats*/     castableFormats.data(),
-				IID_PPV_ARGS(&res));
+				IID_PPV_ARGS(&res)); });
 			if (FAILED(hr)) {
 				RHI_FAIL(ToRHI(hr));
 			}
@@ -5611,7 +5677,7 @@ namespace rhi {
 
 			ZoneScopedN("RHI.DX12.CreateCommitted");
 			Microsoft::WRL::ComPtr<ID3D12Resource> res;
-			HRESULT hr = impl->pNativeDevice->CreateCommittedResource3(
+			HRESULT hr = Dx12AllocateWithRetry(impl, [&] { return impl->pNativeDevice->CreateCommittedResource3(
 				&hp,
 				hf,
 				&desc,
@@ -5620,7 +5686,7 @@ namespace rhi {
 				/*pProtectedSession*/ nullptr,
 				/*NumCastableFormats*/ static_cast<uint32_t>(castableFormats.size()),
 				/*pCastableFormats*/   castableFormats.data(),
-				IID_PPV_ARGS(&res));
+				IID_PPV_ARGS(&res)); });
 			if (FAILED(hr)) {
 				spdlog::error("Failed to create committed texture: {0}", hr);
 				RHI_FAIL(ToRHI(hr));
@@ -5737,7 +5803,7 @@ namespace rhi {
 			{
 				ZoneScopedN("RHI.DX12.CreateHeap");
 				ZoneValue(hd.sizeBytes);
-				if (const auto hr = impl->pNativeDevice->CreateHeap(&desc, IID_PPV_ARGS(&heap)); FAILED(hr)) {
+				if (const auto hr = Dx12AllocateWithRetry(impl, [&] { return impl->pNativeDevice->CreateHeap(&desc, IID_PPV_ARGS(&heap)); }); FAILED(hr)) {
 					return ToRHI(hr);
 				}
 			}
@@ -5759,6 +5825,19 @@ namespace rhi {
 		}
 
 		static void d_destroyHeap(DeviceDeletionContext* d, HeapHandle h) noexcept {
+			auto* impl = dx12_detail::Dev(d);
+			if (Dx12Heap* heap = impl->heaps.get(h); heap && heap->heap && impl->deferredFrees.On()) {
+				// Packed buffers' shared resources hold the heap too: they go with the heap's entry.
+				ID3D12Heap* object = heap->heap.Get();
+				const MemorySegmentGroup group = Dx12LiveKind(object->GetDesc().Properties) == static_cast<uint32_t>(LiveMemoryKind::System)
+					? MemorySegmentGroup::NonLocal : MemorySegmentGroup::Local;
+				if (Dx12DeferRelease(impl, object, heap->live, heap->size, group, "Heap", heap->name.c_str())) {
+					(void)heap->heap.Detach();
+					impl->heaps.free(h);
+					return;
+				}
+			}
+			impl->deferredFrees.NoteInline();
 			ZoneScopedN("RHI.DX12.ReleaseHeap");
 			if (const Dx12Heap* heap = dx12_detail::Dev(d)->heaps.get(h)) {
 				ZoneValue(heap->size);
@@ -13984,6 +14063,8 @@ namespace rhi {
 		for (auto& slot : queues.slots) {
 			if (slot.alive) Dx12DestroyTracyGpuContext(slot.obj);
 		}
+		// Releases still queued run now; everything destroyed below is released at once.
+		deferredFrees.SetOn(false);
 		if (pipelineCache.library) {
 			Dx12SavePipelineCache(this);
 			const std::unique_lock lock(pipelineCache.mutex);
@@ -14043,6 +14124,25 @@ namespace rhi {
 		 * @brief The live ledger's totals by site and kind to a_path (D3D12 counts no single allocations), and every live resource
 		 * to a_path + ".resources.csv": its bytes, whether it owns its memory (committed), is placed in a heap or packed into one.
 		 */
+		void d_setDeferredFrees(Device* d, bool on) noexcept {
+			if (auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr) impl->deferredFrees.SetOn(on);
+		}
+		void d_setDeferredEpoch(Device* d, uint64_t epoch) noexcept {
+			if (auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr) impl->deferredFrees.SetEpoch(epoch);
+		}
+		DeferredFreeResult d_freeOneDeferred(Device* d, DeferredFreeChooser chooser, void* ctx) noexcept {
+			auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr;
+			return impl ? impl->deferredFrees.FreeOne(chooser, ctx) : DeferredFreeResult{};
+		}
+		uint32_t d_freeAllDeferred(Device* d) noexcept {
+			auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr;
+			return impl ? impl->deferredFrees.FreeAll() : 0u;
+		}
+		DeferredFreeStats d_deferredFrees(const Device* d) noexcept {
+			auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr;
+			return impl ? impl->deferredFrees.Stats() : DeferredFreeStats{};
+		}
+
 		Result d_writeLiveMemoryCsv(const Device* d, const char* a_path) noexcept {
 			auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr;
 			if (!impl || !a_path || !*a_path) return Result::InvalidArgument;
@@ -14199,7 +14299,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		21u,
+		22u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -14212,7 +14312,12 @@ namespace rhi {
 		&d_hasBufferViewRef,
 		&d_missingRequiredFeatures,
 		&d_setBufferViewRefSlots,
-		&d_writeLiveMemoryCsv
+		&d_writeLiveMemoryCsv,
+		&d_setDeferredFrees,
+		&d_setDeferredEpoch,
+		&d_freeOneDeferred,
+		&d_freeAllDeferred,
+		&d_deferredFrees
 	};
 
 	const QueueVTable g_qvt = {
@@ -14470,6 +14575,7 @@ namespace rhi {
 
 		auto impl = std::make_shared<Dx12Device>();
 		impl->selfWeak = impl;
+		impl->deferredFrees.Bind(impl.get(), &Dx12FreeDeferred);
 		impl->deviceFactory = deviceFactory;
 		Dx12Device* pImpl = impl.get();
 		Dx12InitializeDebugInstrumentation(pImpl, ci);

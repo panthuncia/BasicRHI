@@ -2,6 +2,7 @@
 
 #include "rhi.h"
 #include "rhi_pipeline_cache.h"
+#include "rhi_deferred_free.h"
 
 #include "volk.h"
 
@@ -1154,6 +1155,8 @@ namespace rhi {
 		// Keep each compound lifetime operation atomic. Recursive locking lets the
 		// compound helpers reuse the synchronized bind/map helpers safely.
 		mutable std::recursive_mutex deviceMemoryMutex;
+		// Device memory frees waiting for the client (Device::SetDeferredFrees). Entries hold the VkDeviceMemory.
+		detail::DeferredFreeQueue deferredFrees;
 		// VK_EXT_device_generated_commands preprocess pages no command list holds. A list gives its pages back at its reset (its
 		// buffer is not pending then, so the GPU is done with them) and takes ranges from them before allocating, so the memory
 		// is what the lists not yet reset hold, not every page a pooled list ever needed. A page left here for

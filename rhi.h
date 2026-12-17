@@ -3086,6 +3086,37 @@ namespace rhi {
 		bool usageAtBudget = false;
 	};
 
+	/**
+	 * @brief One driver memory free waiting in the device's deferred free queue (Device::SetDeferredFrees), as a chooser sees it.
+	 * `site` is a short name of what made the memory ("Buffer", "Heap", "RootConstants", ...); `name` the debug name, may be empty.
+	 */
+	struct DeferredFreeEntryView {
+		uint64_t bytes = 0;
+		uint64_t epoch = 0;   // Device::SetDeferredEpoch's value when the free was queued
+		MemorySegmentGroup group = MemorySegmentGroup::Local;
+		const char* site = "";
+		const char* name = "";
+	};
+	/** @brief The deferred free queue's state. Counters are totals since the device was made. */
+	struct DeferredFreeStats {
+		uint32_t count = 0;
+		uint64_t bytes[2]{};       // queued bytes per MemorySegmentGroup
+		uint64_t oldestEpoch = 0;  // the oldest queued entry's epoch; 0 when the queue is empty
+		uint64_t queued = 0;       // frees queued
+		uint64_t freed = 0;        // frees done from the queue
+		uint64_t inlineFreed = 0;  // frees done where they happened (queue off, or teardown)
+	};
+	struct DeferredFreeResult {
+		uint64_t bytes = 0;  // 0: nothing freed
+		double ms = 0.0;     // how long the driver call took
+		const char* site = "";
+	};
+	/**
+	 * @brief Picks the next entry to free: an index into `entries` (oldest first), or -1 to stop. Called under the queue's lock:
+	 * it must not call back into the device.
+	 */
+	using DeferredFreeChooser = int32_t (*)(void* ctx, const DeferredFreeEntryView* entries, uint32_t count) noexcept;
+
 	/** @brief What became of the on-disk pipeline cache when the device opened it. */
 	enum class PipelineCacheLoadResult : uint32_t {
 		Off,         // no cache path: pipelines are compiled every run
@@ -3726,6 +3757,12 @@ namespace rhi {
 		Result(*setBufferViewRefSlots)(Device*, DescriptorHeapHandle, const BufferViewRefSlotSource&) noexcept = nullptr;
 		// abi_version 21: the live ledger's allocations and the live resources, written to files on demand.
 		Result(*writeLiveMemoryCsv)(const Device*, const char* path) noexcept = nullptr;
+		// abi_version 22: the deferred driver free queue.
+		void (*setDeferredFrees)(Device*, bool) noexcept = nullptr;
+		void (*setDeferredEpoch)(Device*, uint64_t) noexcept = nullptr;
+		DeferredFreeResult (*freeOneDeferred)(Device*, DeferredFreeChooser, void*) noexcept = nullptr;
+		uint32_t (*freeAllDeferred)(Device*) noexcept = nullptr;
+		DeferredFreeStats (*deferredFrees)(const Device*) noexcept = nullptr;
 	};
 
 
@@ -3959,6 +3996,35 @@ namespace rhi {
 		 */
 		Result WriteLiveMemoryCsv(const char* path) const noexcept {
 			return vt->abi_version >= 21 && vt->writeLiveMemoryCsv ? vt->writeLiveMemoryCsv(this, path) : Result::Unsupported;
+		}
+		/**
+		 * @brief Turns the deferred free queue on or off. Off (the default): driver memory frees (Vulkan vkFreeMemory, D3D12 the
+		 * last release of a heap or committed resource) run where the memory is released. On: they wait in a queue until
+		 * FreeOneDeferred or FreeAllDeferred runs them, so the caller decides which thread pays for them and when. Everything
+		 * else about a destroy (the handle, views, the buffer or image object) still happens at once. Turning it off frees
+		 * everything queued. A failed driver allocation frees the queue and tries once more. The device frees it at destroy.
+		 */
+		void SetDeferredFrees(bool on) noexcept {
+			if (vt->abi_version >= 22 && vt->setDeferredFrees) vt->setDeferredFrees(this, on);
+		}
+		/** @brief The value stamped on frees queued from now on (DeferredFreeEntryView::epoch), such as a present count. */
+		void SetDeferredEpoch(uint64_t epoch) noexcept {
+			if (vt->abi_version >= 22 && vt->setDeferredEpoch) vt->setDeferredEpoch(this, epoch);
+		}
+		/**
+		 * @brief Frees the queued entry `chooser` picks, outside the queue's lock. Returns its bytes and the driver call's time,
+		 * or zero bytes when the chooser stopped or the queue is empty. Any thread; frees from several threads run in parallel.
+		 */
+		DeferredFreeResult FreeOneDeferred(DeferredFreeChooser chooser, void* ctx) noexcept {
+			return vt->abi_version >= 22 && vt->freeOneDeferred ? vt->freeOneDeferred(this, chooser, ctx) : DeferredFreeResult{};
+		}
+		/** @brief Frees everything queued now. Returns how many entries it freed. */
+		uint32_t FreeAllDeferred() noexcept {
+			return vt->abi_version >= 22 && vt->freeAllDeferred ? vt->freeAllDeferred(this) : 0u;
+		}
+		/** @brief The queue's size and counters. Atomics only: cheap from any thread. */
+		DeferredFreeStats DeferredFrees() const noexcept {
+			return vt->abi_version >= 22 && vt->deferredFrees ? vt->deferredFrees(this) : DeferredFreeStats{};
 		}
 		Result SetResidencyPriority(const Span<PageableRef>& resources, ResidencyPriority p) const noexcept { return vt->setResidencyPriority(this, resources, p); }
 		Result QueryVideoMemoryInfo(uint32_t nodeIndex, MemorySegmentGroup segmentGroup, VideoMemoryInfo& out) const noexcept {

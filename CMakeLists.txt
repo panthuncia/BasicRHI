@@ -126,7 +126,7 @@ add_library(BasicRHI STATIC
     "rhi_notes.h"
     "rhi_allocator.h" 
     "rhi_allocator.cpp" "rhi_feature_info.h" "rhi_dx12_casting.h"
-    "rhi_pipeline_cache.h")
+    "rhi_pipeline_cache.h" "rhi_deferred_free.h")
 
 target_compile_options(BasicRHI PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/WX>)
 target_compile_options(BasicRHI PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
