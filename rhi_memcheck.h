@@ -71,6 +71,12 @@ namespace rhi::memcheck {
 		// for unregisterSubrange, 0 when the range is not tracked.
 		uint64_t (*registerSubrange)(ResourceHandle parent, uint64_t offset, uint64_t size, uint64_t pad, const char* owner) noexcept = nullptr;
 		void (*unregisterSubrange)(uint64_t id) noexcept = nullptr;
+		// A feedback buffer: shaders of any pass write it unordered, and only a copy or the host reads it, needing no order with
+		// them. Its shader writes need no declaration. Copies, clears and attachments into it still do.
+		void (*declareFeedback)(ResourceHandle resource) noexcept = nullptr;
+		// A resource outside the graph that only pass `pass` uses, starting its contents each time (a pass's own scratch). Its
+		// writes in that pass need no declaration. Writes in any other pass are findings.
+		void (*declareOwner)(ResourceHandle resource, const char* pass) noexcept = nullptr;
 		// Bytes a sub-allocator leaves on each side of a range, and an alias planner on each side of a placement. 0 when off.
 		uint64_t subrangePad = 0;
 		uint64_t aliasPad = 0;
