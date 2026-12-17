@@ -1637,6 +1637,8 @@ public:
 			if (snapshot.errors || snapshot.warnings)
 				spdlog::info("[MEMCHECK] frame {}: {} errors, {} warnings, {} boundaries, {} live guards ({} unchecked)", now, snapshot.errors,
 					snapshot.warnings, snapshot.boundaries, snapshot.guardsLive, snapshot.guardsUnchecked);
+			// The summary is kept current while the game runs, so a run that is killed or crashes still leaves one.
+			WriteSummaryFile();
 		}
 	}
 
