@@ -512,8 +512,8 @@ namespace rhi {
 	};
 
 	// A queue's last submissions, waits and signals, for a stall report (rhi::dx12::DumpTimelineHistories). Written under the
-	// queue's progressMutex by q_submit, and by q_wait and q_signal.
-	// BASICRHI_DX12_SUBMIT_LOG=1: each queue keeps its last submissions (Dx12SubmitLog) and their indirect commands for a stall report.
+	// queue's progressMutex by q_submit, and by q_wait and q_signal. Always kept: a few stores a submission.
+	// BASICRHI_DX12_SUBMIT_LOG=1 adds their indirect commands, and every list for the kept list check.
 	inline bool Dx12SubmitLogEnabled() noexcept
 	{
 		static const bool enabled = [] {
@@ -535,6 +535,9 @@ namespace rhi {
 			uint8_t waitCount = 0, signalCount = 0;
 			std::array<std::pair<uint32_t, uint64_t>, 6> waits{}, signals{};  // timeline index, value (the first six)
 			uint64_t progress = 0;  // the queue's progress value this submission signals (0: none)
+			// Its first lists, for the stall report to name the passes of a submission the GPU has not finished. Read only for such a
+			// submission: its lists are still pending, and so alive.
+			std::array<const Dx12CommandList*, 8> firstLists{};
 			std::vector<Dx12CommandList::IndirectRecord> indirects;  // its lists' indirect commands, the first kIndirects
 			// Its lists, for the kept list check's report (BASICRHI_KEPT_LIST_CHECK): read only for a submission the GPU has not
 			// finished, whose lists are still pending and so alive.
@@ -547,21 +550,26 @@ namespace rhi {
 		void Note(const char* a_kind, uint32_t a_lists, std::span<const TimelinePoint> a_waits, std::span<const TimelinePoint> a_signals,
 			std::span<Dx12CommandList* const> a_commandLists = {}, uint64_t a_progress = 0) noexcept
 		{
-			if (!Dx12SubmitLogEnabled())
-				return;
 			auto& entry = entries[count % kEntries];
-			entry = {};
 			entry.seq = count++;
 			entry.thread = GetCurrentThreadId();
 			entry.lists = a_lists;
 			entry.kind = a_kind;
 			entry.progress = a_progress;
-			try {
-				for (auto* list : a_commandLists)
-					for (const auto& record : list->indirects)
-						if (entry.indirects.size() < kIndirects) entry.indirects.push_back(record);
-				entry.commandLists.assign(a_commandLists.begin(), a_commandLists.end());
-			} catch (...) {
+			entry.waitCount = entry.signalCount = 0;
+			entry.firstLists = {};
+			for (size_t i = 0; i < a_commandLists.size() && i < entry.firstLists.size(); ++i)
+				entry.firstLists[i] = a_commandLists[i];
+			entry.indirects.clear();
+			entry.commandLists.clear();
+			if (Dx12SubmitLogEnabled()) {
+				try {
+					for (auto* list : a_commandLists)
+						for (const auto& record : list->indirects)
+							if (entry.indirects.size() < kIndirects) entry.indirects.push_back(record);
+					entry.commandLists.assign(a_commandLists.begin(), a_commandLists.end());
+				} catch (...) {
+				}
 			}
 			for (const auto& w : a_waits)
 				if (entry.waitCount < entry.waits.size()) entry.waits[entry.waitCount++] = { w.t.index, w.value };

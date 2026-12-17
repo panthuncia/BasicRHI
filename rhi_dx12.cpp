@@ -7380,9 +7380,10 @@ namespace rhi {
 		/**
 		 * @brief Waits on the CPU until some queue has been given each signal a_waits names. A GPU wait for a value nobody has submitted
 		 * yet blocks the queue, and when that signal comes later on the same queue (another thread's submission), nothing runs again.
-		 * Only timelines BasicRHI's queues signal: a shared fence another API signals is skipped. Gives up after 2 s, logged.
+		 * Only timelines BasicRHI's queues signal: a shared fence another API signals is skipped. Gives up after 2 s, logged with the
+		 * waiting submission's lists and their passes (debug labels), since the queue may never run again.
 		 */
-		static void Dx12WaitForSubmittedSignals(Dx12Device* a_dev, const SubmitDesc& a_submit) noexcept {
+		static void Dx12WaitForSubmittedSignals(Dx12Device* a_dev, const SubmitDesc& a_submit, Span<CommandList> a_lists) noexcept {
 			for (const auto& w : a_submit.waits) {
 				const auto* TL = a_dev->timelines.get(w.t);
 				if (!TL || TL->recentSignals.empty())
@@ -7395,10 +7396,24 @@ namespace rhi {
 					std::this_thread::sleep_for(std::chrono::microseconds(50));
 				const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 				static std::atomic<uint32_t> reports{ 0 };
-				if (submitted() < w.value)
-					spdlog::error("q_submit: timeline '{}' value {} was still not submitted after {:.0f} ms (last submitted {}); waiting on the GPU anyway",
-						TL->debugName, w.value, ms, submitted());
-				else if (ms >= 1.0 && reports.fetch_add(1, std::memory_order_relaxed) < 32)
+				if (submitted() < w.value) {
+					std::string lists;
+					try {
+						for (uint32_t i = 0; i < a_lists.size && i < 4; ++i) {
+							const auto* list = dx12_detail::CL(&a_lists.data[i]);
+							if (!list)
+								continue;
+							lists += std::format("{}'{}'", lists.empty() ? "" : ", ", list->debugName);
+							if (!list->labels.empty())
+								lists += std::format(" (passes '{}' to '{}')", list->labels.front(), list->labels.back());
+						}
+					} catch (...) {
+					}
+					spdlog::critical("q_submit: timeline '{}' value {} was still not submitted after {:.0f} ms (last submitted {}); waiting on the GPU anyway, "
+						"which stops this queue until another submits it. Thread {}, {} lists: {}",
+						TL->debugName, w.value, ms, submitted(), GetCurrentThreadId(), a_lists.size, lists);
+					spdlog::default_logger()->flush();
+				} else if (ms >= 1.0 && reports.fetch_add(1, std::memory_order_relaxed) < 32)
 					spdlog::warn("q_submit: waited {:.2f} ms for timeline '{}' value {} to be submitted before waiting on it (logged 32 times)",
 						ms, TL->debugName, w.value);
 			}
@@ -7576,7 +7591,7 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			// Before the queue's lock: the signal may come from another thread's submission to this queue.
-			Dx12WaitForSubmittedSignals(dev, s);
+			Dx12WaitForSubmittedSignals(dev, s, lists);
 			std::lock_guard progressLock(*qs->progressMutex);
 			if (!qs->hasProgress) {
 				Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -7735,16 +7750,26 @@ namespace rhi {
 				Dx12RecordTimelineSignal(*TL, *q, sgn.value, completedBefore, lists.size, "q_submit");
 			}
 			if (qs->submitLog) {
+				// Every list with the full log on; otherwise the first few, which the stall report names without an allocation here.
 				std::vector<Dx12CommandList*> submitted;
-				if (Dx12SubmitLogEnabled())
+				std::array<Dx12CommandList*, 8> first{};
+				std::span<Dx12CommandList* const> named;
+				if (Dx12SubmitLogEnabled()) {
 					for (auto& L : lists) {
 						auto* list = dx12_detail::CL(&L);
 						for (auto& record : list->indirects)
 							Dx12ReadIndirectWords(record);
 						submitted.push_back(list);
 					}
+					named = submitted;
+				} else {
+					size_t count = 0;
+					for (uint32_t i = 0; i < lists.size && count < first.size(); ++i)
+						first[count++] = dx12_detail::CL(&lists.data[i]);
+					named = { first.data(), count };
+				}
 				qs->submitLog->Note("submit", static_cast<uint32_t>(lists.size), std::span<const TimelinePoint>(s.waits.data, s.waits.size),
-					std::span<const TimelinePoint>(s.signals.data, s.signals.size), submitted, qs->hasProgress ? qs->progressSubmitted + 1 : 0);
+					std::span<const TimelinePoint>(s.signals.data, s.signals.size), named, qs->hasProgress ? qs->progressSubmitted + 1 : 0);
 			}
 			if (qs->hasProgress) {
 				if (auto* progress = dev->timelines.get(qs->progress)) {
@@ -14987,14 +15012,47 @@ namespace rhi {
 						continue;
 					const auto& log = *queue.obj.submitLog;
 					const uint64_t first = log.count > Dx12SubmitLog::kEntries ? log.count - Dx12SubmitLog::kEntries : 0;
-					spdlog::critical("DX12 queue {}: the last {} of {} submissions, oldest first", q, log.count - first, log.count);
+					// The queue's progress fence: a submission past its completed value has not finished on the GPU.
+					uint64_t done = 0;
+					bool progressKnown = false;
+					if (queue.obj.hasProgress && queue.obj.progress.index < impl->timelines.slots.size() && impl->timelines.slots[queue.obj.progress.index].alive)
+						if (const auto& fence = impl->timelines.slots[queue.obj.progress.index].obj.fence) {
+							done = fence->GetCompletedValue();
+							progressKnown = true;
+						}
+					spdlog::critical("DX12 queue {}: the last {} of {} submissions, oldest first; the GPU finished through queue progress {}", q,
+						log.count - first, log.count, done);
+					// The first unfinished submission is where the queue stopped: either a wait marked "not reached" holds it, or its
+					// lists still run. Its lists' passes (debug labels) are named, under the queue's lock so no submission rewrites the
+					// log meanwhile.
+					std::unique_lock submitLock(*queue.obj.progressMutex, std::try_to_lock);
+					bool named = false;
 					for (uint64_t seq = first; seq < log.count; ++seq) {
 						const auto& e = log.entries[seq % Dx12SubmitLog::kEntries];
-						std::string text = std::format("  #{} {} thread {} lists {}:", e.seq, e.kind, e.thread, e.lists);
+						const bool unfinished = progressKnown && e.progress && e.progress > done;
+						std::string text = std::format("  #{} {} thread {} lists {} progress {}{}:", e.seq, e.kind, e.thread, e.lists, e.progress,
+							unfinished ? " (not done)" : "");
 						for (uint8_t w = 0; w < e.waitCount; ++w) text += describe(e.waits[w].first, e.waits[w].second, true);
 						text += " ->";
 						for (uint8_t s = 0; s < e.signalCount; ++s) text += describe(e.signals[s].first, e.signals[s].second, false);
 						spdlog::critical("{}", text);
+						if (!unfinished || named || !submitLock.owns_lock())
+							continue;
+						named = true;
+						for (const auto* list : e.firstLists) {
+							if (!list)
+								break;
+							const size_t count = list->labels.size();
+							std::string labels;
+							for (size_t i = 0; i < count; ++i) {
+								if (i == 4 && count > 8) {
+									labels += std::format(", ... {} more", count - 8);
+									i = count - 4;
+								}
+								labels += std::format("{}'{}'", labels.empty() ? "" : ", ", list->labels[i]);
+							}
+							spdlog::critical("    the queue's first unfinished submission holds list '{}', {} labels: {}", list->debugName, count, labels);
+						}
 					}
 				}
 			} catch (...) {
