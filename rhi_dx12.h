@@ -92,6 +92,8 @@ namespace rhi {
 		D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 		Dx12Device* dev = nullptr;
 		std::shared_ptr<void> live;  // the live ledger's token, for a committed resource (it owns its memory)
+		uint64_t committedBytes = 0;  // a committed resource's memory, for the release zone
+		std::string committedName;    // a committed resource's debug name, for the release zone
 
 		// A packed buffer is a byte range of its heap's shared buffer (Dx12HeapSpan), not a resource of its own. res is the shared
 		// buffer, buf.offset the range's start. Its heap's memory is counted once, by the heap.
@@ -632,6 +634,7 @@ namespace rhi {
 		uint64_t size{};
 		Dx12Device* dev = nullptr;
 		std::shared_ptr<void> live;  // the live ledger's token
+		std::string name;  // its debug name, for the release zone
 		std::shared_ptr<Dx12HeapSpan> span = std::make_shared<Dx12HeapSpan>();  // made empty; filled by the first packed buffer
 	};
 

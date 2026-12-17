@@ -58,6 +58,7 @@
 #include <tracy/Tracy.hpp>
 #else
 #define ZoneScopedN(name) ((void)0)
+#define ZoneValue(value) ((void)0)
 #endif
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 // Tracy's D3D12 context does not expose the query allocator used by its zone
@@ -94,6 +95,18 @@ namespace rhi {
 			g_dx12LiveBytes[site][kind].fetch_sub(bytes, std::memory_order_relaxed);
 			g_dx12LiveCount[site][kind].fetch_sub(1, std::memory_order_relaxed);
 		});
+	}
+
+	// A Tracy message per heap or committed resource made or released: "mem <alloc|free> dx12 <site> <bytes> <name>". Scripts
+	// read messages (tracy-csvexport -m); the CSV export has no zone text.
+	static void Dx12NoteMemoryEvent([[maybe_unused]] const char* op, [[maybe_unused]] const char* site, [[maybe_unused]] uint64_t bytes,
+		[[maybe_unused]] const char* name) noexcept {
+#if defined(TRACY_ENABLE) && (BASICRHI_ENABLE_TRACY_GPU_PROFILING || BASICRHI_ENABLE_TRACY_CPU_PROFILING)
+		if (!TracyIsConnected) return;
+		char text[256];
+		const int length = std::snprintf(text, sizeof(text), "mem %s dx12 %s %llu %s", op, site, static_cast<unsigned long long>(bytes), name ? name : "");
+		if (length > 0) TracyMessage(text, (std::min)(static_cast<size_t>(length), sizeof(text) - 1));
+#endif
 	}
 
 	uint32_t Dx12LiveKind(const D3D12_HEAP_PROPERTIES& props) noexcept {
@@ -2487,16 +2500,29 @@ namespace rhi {
 		}
 
 		static void Dx12ReleaseViewRef(Dx12Device* impl, ResourceHandle handle) noexcept;
+		/** @brief Frees a resource. A committed one owns its memory, so its release is zoned like a heap's. */
+		static void Dx12FreeResource(Dx12Device* impl, ResourceHandle h, const char* site) noexcept
+		{
+			const Dx12Resource* resource = impl->resources.get(h);
+			if (!resource || !resource->live) {
+				impl->resources.free(h);
+				return;
+			}
+			ZoneScopedN("RHI.DX12.ReleaseCommitted");
+			ZoneValue(resource->committedBytes);
+			Dx12NoteMemoryEvent("free", site, resource->committedBytes, resource->committedName.c_str());
+			impl->resources.free(h);
+		}
 		static void d_destroyBuffer(DeviceDeletionContext* d, ResourceHandle h) noexcept
 		{
 			Dx12KeptNoteFreed(dx12_detail::Dev(d), h);
 			Dx12ReleaseViewRef(dx12_detail::Dev(d), h);
-			dx12_detail::Dev(d)->resources.free(h);
+			Dx12FreeResource(dx12_detail::Dev(d), h, "Buffer");
 		}
 		static void d_destroyTexture(DeviceDeletionContext* d, ResourceHandle h) noexcept
 		{
 			Dx12KeptNoteFreed(dx12_detail::Dev(d), h);
-			dx12_detail::Dev(d)->resources.free(h);
+			Dx12FreeResource(dx12_detail::Dev(d), h, "Texture");
 		}
 		static void d_destroySampler(DeviceDeletionContext* d, SamplerHandle h) noexcept
 		{
@@ -2750,8 +2776,19 @@ namespace rhi {
 				return;
 			}
 			auto* impl = dx12_detail::Dev(d);
-			if (auto* state = impl->commandLists.get(p->GetHandle()))
+			uint64_t pageBytes = 0;
+			if (auto* state = impl->commandLists.get(p->GetHandle())) {
 				Dx12ReleaseCrashMarkerSlot(*state);
+				for (const auto& page : state->rootCbvScratchPages) pageBytes += page.capacity;
+			}
+			if (!pageBytes) {
+				impl->commandLists.free(p->GetHandle());
+				return;
+			}
+			// The list's root CBV scratch pages are committed resources: their release frees memory.
+			ZoneScopedN("RHI.DX12.ReleaseCommitted");
+			ZoneValue(pageBytes);
+			Dx12NoteMemoryEvent("free", "RootConstants", pageBytes, "root CBV scratch");
 			impl->commandLists.free(p->GetHandle());
 			p->Reset();
 		}
@@ -3036,6 +3073,9 @@ namespace rhi {
 
 			const D3D12_RESOURCE_DESC1 desc = MakeBufferDesc1(capacity, D3D12_RESOURCE_FLAG_NONE);
 
+			ZoneScopedN("RHI.DX12.CreateCommitted");
+			ZoneValue(capacity);
+			Dx12NoteMemoryEvent("alloc", "RootConstants", capacity, "root CBV scratch");
 			Microsoft::WRL::ComPtr<ID3D12Resource> resource;
 			const HRESULT hr = impl->pNativeDevice->CreateCommittedResource3(
 				&hp,
@@ -5509,6 +5549,8 @@ namespace rhi {
 				castableFormats.push_back(ToDxgi(fmt));
 			}
 
+			ZoneScopedN("RHI.DX12.CreateCommitted");
+			ZoneValue(bd.buffer.sizeBytes);
 			const HRESULT hr = impl->pNativeDevice->CreateCommittedResource3(
 				&hp,
 				hf,
@@ -5528,8 +5570,10 @@ namespace rhi {
 			}
 
 			Dx12Resource B(std::move(res), bd.buffer.sizeBytes, impl);
-			B.live = Dx12TrackLive(static_cast<uint32_t>(LiveMemorySite::Buffers), Dx12LiveKind(hp),
-				impl->pNativeDevice->GetResourceAllocationInfo2(0, 1, &desc, nullptr).SizeInBytes);
+			B.committedBytes = impl->pNativeDevice->GetResourceAllocationInfo2(0, 1, &desc, nullptr).SizeInBytes;
+			if (bd.debugName) B.committedName = bd.debugName;
+			B.live = Dx12TrackLive(static_cast<uint32_t>(LiveMemorySite::Buffers), Dx12LiveKind(hp), B.committedBytes);
+			Dx12NoteMemoryEvent("alloc", "Buffer", B.committedBytes, bd.debugName);
 			const auto handle = impl->resources.alloc(B);
 
 			Resource ret{ handle, false };
@@ -5565,6 +5609,7 @@ namespace rhi {
 				castableFormats.push_back(ToDxgi(fmt));
 			}
 
+			ZoneScopedN("RHI.DX12.CreateCommitted");
 			Microsoft::WRL::ComPtr<ID3D12Resource> res;
 			HRESULT hr = impl->pNativeDevice->CreateCommittedResource3(
 				&hp,
@@ -5590,8 +5635,11 @@ namespace rhi {
 				? D3D12_RESOURCE_DIMENSION_TEXTURE3D
 				: (td.type == ResourceType::Texture2D ? D3D12_RESOURCE_DIMENSION_TEXTURE2D
 					: D3D12_RESOURCE_DIMENSION_TEXTURE1D), depth, impl);
-			T.live = Dx12TrackLive(static_cast<uint32_t>(LiveMemorySite::Textures), Dx12LiveKind(hp),
-				impl->pNativeDevice->GetResourceAllocationInfo2(0, 1, &desc, nullptr).SizeInBytes);
+			T.committedBytes = impl->pNativeDevice->GetResourceAllocationInfo2(0, 1, &desc, nullptr).SizeInBytes;
+			if (td.debugName) T.committedName = td.debugName;
+			ZoneValue(T.committedBytes);
+			T.live = Dx12TrackLive(static_cast<uint32_t>(LiveMemorySite::Textures), Dx12LiveKind(hp), T.committedBytes);
+			Dx12NoteMemoryEvent("alloc", "Texture", T.committedBytes, td.debugName);
 
 			auto handle = impl->resources.alloc(T);
 
@@ -5686,15 +5734,21 @@ namespace rhi {
 			desc.Flags = ToDX(hd.flags);
 
 			Microsoft::WRL::ComPtr<ID3D12Heap> heap;
-			if (const auto hr = impl->pNativeDevice->CreateHeap(&desc, IID_PPV_ARGS(&heap)); FAILED(hr)) {
-				return ToRHI(hr);
+			{
+				ZoneScopedN("RHI.DX12.CreateHeap");
+				ZoneValue(hd.sizeBytes);
+				if (const auto hr = impl->pNativeDevice->CreateHeap(&desc, IID_PPV_ARGS(&heap)); FAILED(hr)) {
+					return ToRHI(hr);
+				}
 			}
+			Dx12NoteMemoryEvent("alloc", "Heap", hd.sizeBytes, hd.debugName);
 
 #ifdef _WIN32
 			if (hd.debugName) { const std::wstring w(hd.debugName, hd.debugName + ::strlen(hd.debugName)); heap->SetName(w.c_str()); }
 #endif
 
 			Dx12Heap H(heap, hd.sizeBytes, impl);
+			if (hd.debugName) H.name = hd.debugName;
 			H.live = Dx12TrackLive(static_cast<uint32_t>(LiveMemorySite::Heaps), Dx12LiveKind(props), hd.sizeBytes);
 			const auto h = impl->heaps.alloc(H);
 			Heap ret{ h };
@@ -5705,6 +5759,11 @@ namespace rhi {
 		}
 
 		static void d_destroyHeap(DeviceDeletionContext* d, HeapHandle h) noexcept {
+			ZoneScopedN("RHI.DX12.ReleaseHeap");
+			if (const Dx12Heap* heap = dx12_detail::Dev(d)->heaps.get(h)) {
+				ZoneValue(heap->size);
+				Dx12NoteMemoryEvent("free", "Heap", heap->size, heap->name.c_str());
+			}
 			dx12_detail::Dev(d)->heaps.free(h);
 		}
 

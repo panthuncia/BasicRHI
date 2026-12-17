@@ -2037,6 +2037,20 @@ namespace rhi {
 			g_liveSiteCount[site][entry.kind] += 1;
 			g_liveMemory[memory] = std::move(entry);
 		}
+		// Short site names for the memory messages below.
+		static const char* const kAllocSiteTokens[kAllocSites] = { "RootConstants", "Preprocess", "DescriptorHeap", "Buffer", "Texture", "Heap", "Import", "Other" };
+		// A Tracy message per vkAllocateMemory and vkFreeMemory: "mem <alloc|free> vk <site> <bytes> <name>". Scripts read
+		// messages (tracy-csvexport -m); the CSV export has no zone text.
+		static void VkNoteMemoryEvent([[maybe_unused]] const char* op, [[maybe_unused]] uint32_t site, [[maybe_unused]] uint64_t bytes,
+			[[maybe_unused]] const char* name) noexcept {
+#if defined(TRACY_ENABLE) && (BASICRHI_ENABLE_TRACY_GPU_PROFILING || BASICRHI_ENABLE_TRACY_CPU_PROFILING)
+			if (!TracyIsConnected) return;
+			char text[256];
+			const int length = std::snprintf(text, sizeof(text), "mem %s vk %s %llu %s", op, kAllocSiteTokens[site < kAllocSites ? site : kAllocOther],
+				static_cast<unsigned long long>(bytes), name ? name : "");
+			if (length > 0) TracyMessage(text, (std::min)(static_cast<size_t>(length), sizeof(text) - 1));
+#endif
+		}
 		// vkFreeMemory, with the ledger's entry removed.
 		static void VkFreeDeviceMemory(VkDevice device, VkDeviceMemory memory) noexcept {
 			if (memory == VK_NULL_HANDLE) return;
@@ -2046,6 +2060,9 @@ namespace rhi {
 				if (auto it = g_liveMemory.find(memory); it != g_liveMemory.end()) {
 					g_liveSiteBytes[it->second.site][it->second.kind] -= it->second.bytes;
 					g_liveSiteCount[it->second.site][it->second.kind] -= 1;
+					ZoneValue(it->second.bytes);
+					if (!it->second.name.empty()) ZoneText(it->second.name.data(), it->second.name.size());
+					VkNoteMemoryEvent("free", it->second.site, it->second.bytes, it->second.name.c_str());
 					g_liveMemory.erase(it);
 				}
 			}
@@ -2248,6 +2265,7 @@ namespace rhi {
 				g_memoryAllocations.fetch_add(1, std::memory_order_relaxed);
 				g_memoryAllocationBytes.fetch_add(info->allocationSize, std::memory_order_relaxed);
 				VkNoteLiveMemory(impl->memoryProperties, *memory, info->allocationSize, info->memoryTypeIndex, site, name);
+				VkNoteMemoryEvent("alloc", site, info->allocationSize, name);
 			}
 			if (result == VK_SUCCESS && vkSetDeviceMemoryPriorityEXT
 				&& (impl->memoryProperties.memoryTypes[info->memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
