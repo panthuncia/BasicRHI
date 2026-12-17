@@ -387,6 +387,25 @@ namespace rhi::ma
         const char* debugName = nullptr;
     };
 
+    /** Told where each allocation in a block goes and when it is freed (AllocatorDesc::guard). Called under the block vector's
+    lock: the callbacks must not call back into the allocator. */
+    struct GuardObserver
+    {
+        void* user = nullptr;
+        /** An allocation of `size` bytes at `offset` in `heap`. `before` and `after` are the bytes on each side that no other
+        allocation may use while it lives. */
+        void (*placed)(void* user, HeapHandle heap, uint64_t offset, uint64_t size, uint64_t before, uint64_t after) noexcept = nullptr;
+        void (*freed)(void* user, HeapHandle heap, uint64_t offset) noexcept = nullptr;
+    };
+
+    /** Free bytes kept after every allocation in the allocator's blocks, for a debugging layer to fill with a pattern and check.
+    0 (the default) keeps none. Committed allocations get no margin. */
+    struct AllocatorGuard
+    {
+        uint64_t margin = 0;
+        const GuardObserver* observer = nullptr;
+    };
+
     struct AllocatorDesc
     {
         AllocatorFlags flags = AllocatorFlags::AllocatorFlagsNone;
@@ -399,6 +418,8 @@ namespace rhi::ma
 
         // Optional
         const AllocationCallbacks* allocationCallbacks = nullptr;
+
+        AllocatorGuard guard{};
 
         //void* nativeAdapter = nullptr;
     };
@@ -484,6 +505,8 @@ namespace rhi::ma
         VirtualBlockFlags flags = VirtualBlockFlags::None;
         uint64_t size = 0;
         const AllocationCallbacks* allocationCallbacks = nullptr;
+        // Free bytes kept after every allocation, as AllocatorGuard::margin.
+        uint64_t margin = 0;
     };
 
     enum VirtualAllocationFlags : uint32_t

@@ -16,6 +16,9 @@ option(BASICRHI_ENABLE_D3D12 "Build the D3D12 backend" ON)
 option(BASICRHI_ENABLE_VULKAN "Build the Vulkan backend" OFF)
 option(BASICRHI_ENABLE_IMGUI "Build ImGui instrumentation widgets" OFF)
 option(BASICRHI_BUILD_TESTS "Build BasicRHI smoke tests" OFF)
+# Memory write validation (rhi_memcheck.h, memcheck/): the BasicRHI::MemCheck layer library. Off builds none of it, and
+# rhi::memcheck::Active() is a constant null.
+option(BASICRHI_ENABLE_MEMCHECK "Build the memory write validation layer (BasicRHI::MemCheck)" OFF)
 set(BASICRHI_STREAMLINE_HEADERS_DIR "" CACHE PATH "Optional directory containing Streamline headers")
 set(BASICRHI_PIX_HEADERS_DIR "" CACHE PATH "Optional directory containing PIX headers")
 
@@ -142,6 +145,10 @@ target_compile_options(BasicRHI PRIVATE $<$<CXX_COMPILER_ID:Clang>:
     -Wno-error=nonportable-include-path
 >)
 add_library(BasicRHI::BasicRHI ALIAS BasicRHI)
+
+if(BASICRHI_ENABLE_MEMCHECK)
+    add_subdirectory(memcheck)
+endif()
 
 if(BASICRHI_ENABLE_IMGUI)
     target_sources(BasicRHI PRIVATE rhi_imgui_widgets.cpp ImGuiColorTextEdit/TextEditor.cpp)
@@ -280,6 +287,7 @@ set(_basicrhi_public_headers
     "rhi_allocator.h"
     "rhi_helpers.h"
     "rhi_shader_abi.h"
+    "rhi_memcheck.h"
     "rhi_c.h")
 if(BASICRHI_ENABLE_IMGUI)
     list(APPEND _basicrhi_public_headers "rhi_imgui_widgets.h")
@@ -412,6 +420,7 @@ target_compile_definitions(BasicRHI PUBLIC
     BASICRHI_ENABLE_TRACY_CPU_PROFILING=$<BOOL:${BASICRHI_ENABLE_TRACY_CPU_PROFILING}>
     BASICRHI_ENABLE_D3D12=$<IF:$<BOOL:${BASICRHI_ENABLE_D3D12}>,1,0>
     BASICRHI_ENABLE_VULKAN=$<IF:$<BOOL:${BASICRHI_ENABLE_VULKAN}>,1,0>
+    BASICRHI_ENABLE_MEMCHECK=$<IF:$<BOOL:${BASICRHI_ENABLE_MEMCHECK}>,1,0>
 )
 target_compile_definitions(BasicRHI PUBLIC NOMINMAX)
 

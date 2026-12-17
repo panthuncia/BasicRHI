@@ -1,6 +1,7 @@
 #include "rhi_vulkan.h"
 #include "rhi_interop_vulkan.h"
 #include "rhi_notes.h"
+#include "rhi_memcheck.h"
 #include "rhi_vulkan_binding_plan.h"
 #include "rhi_vulkan_spirv_lowering.h"
 
@@ -22567,7 +22568,7 @@ namespace rhi {
 		}
 
 		Result ShareVulkanDevice(Device device, const QueueSubmissionHooks& hooks) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl) {
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			if ((hooks.lock == nullptr) != (hooks.unlock == nullptr)) {
@@ -22589,7 +22590,7 @@ namespace rhi {
 		}
 
 		uint32_t GetBindingModel(Device device) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return 0;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return 0;
 			switch (static_cast<const VulkanDevice*>(device.impl)->bindingModel) {
 			case VulkanBindingModel::DescriptorHeap: return BindingModel_DescriptorHeap;
 			case VulkanBindingModel::DescriptorBuffer: return BindingModel_DescriptorBuffer;
@@ -22599,20 +22600,20 @@ namespace rhi {
 		}
 
 		bool BoundUniformBuffers(Device device) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return false;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return false;
 			const auto* impl = static_cast<const VulkanDevice*>(device.impl);
 			return VkDescriptorSetsModel(impl) && impl->descriptorSets.boundUniforms;
 		}
 
 		uint32_t QueryMemoryHeapBudgets(Device device, MemoryHeapBudget* out, uint32_t capacity) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return 0;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return 0;
 			const auto* impl = static_cast<const VulkanDevice*>(device.impl);
 			if (impl->physicalDevice == VK_NULL_HANDLE) return 0;
 			return VkQueryHeapBudgets(*impl, out, capacity);
 		}
 
 		CrashDiagnosticsState GetCrashDiagnostics(Device device) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return {};
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return {};
 			const VulkanCrashMarkers& markers = static_cast<const VulkanDevice*>(device.impl)->crashMarkers;
 			if (!markers.enabled) return {};
 			CrashDiagnosticsState state{};
@@ -22671,7 +22672,7 @@ namespace rhi {
 		}
 
 		uint32_t DumpCrashDiagnostics(Device device, bool deviceLost) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return 0;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return 0;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			const uint32_t pending = deviceLost ? 0 : VkLogPendingSubmissions(impl, spdlog::level::critical) + VkLogLongResets(impl);
 			return pending + VkDumpCrashMarkers(impl, deviceLost);
@@ -22679,7 +22680,7 @@ namespace rhi {
 
 		Result import_image(Device device, const ImportedImageDesc& desc, ResourcePtr& out) noexcept {
 			out.Reset();
-			if (!device || device.vt != &g_vkdevvt || !device.impl || desc.image == VK_NULL_HANDLE ||
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || desc.image == VK_NULL_HANDLE ||
 				desc.createInfo.sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
@@ -22722,7 +22723,7 @@ namespace rhi {
 
 		Result import_buffer(Device device, const ImportedBufferDesc& desc, ResourcePtr& out) noexcept {
 			out.Reset();
-			if (!device || device.vt != &g_vkdevvt || !device.impl || desc.buffer == VK_NULL_HANDLE || desc.size == 0) {
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || desc.buffer == VK_NULL_HANDLE || desc.size == 0) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
@@ -22753,7 +22754,7 @@ namespace rhi {
 
 		bool check_buffer_view_ref(Device device, uint32_t viewSlot, ResourceHandle resource, BufferViewRefCheck& out) noexcept {
 			out = {};
-			if (!device || device.vt != &g_vkdevvt || !device.impl)
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl)
 				return false;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			auto& r = impl->viewRefs;
@@ -22808,7 +22809,7 @@ namespace rhi {
 		}
 
 		uint64_t get_vk_buffer_device_address(Device device, VkBuffer buffer) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl || buffer == VK_NULL_HANDLE)
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || buffer == VK_NULL_HANDLE)
 				return 0;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			if (!impl->bufferDeviceAddressEnabled)
@@ -22819,7 +22820,7 @@ namespace rhi {
 		}
 
 		CommandListPtr AdoptCommandBuffer(Device& device, VkCommandBuffer commandBuffer, QueueKind kind) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl || commandBuffer == VK_NULL_HANDLE) {
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || commandBuffer == VK_NULL_HANDLE) {
 				spdlog::error("AdoptCommandBuffer: invalid device or command buffer");
 				return {};
 			}
@@ -22838,7 +22839,7 @@ namespace rhi {
 		}
 
 		void abandon_device(Device device) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			if (impl->ownsDevice) return; // only an adopted device can be lost underneath BasicRHI
 			impl->abandoned = true;
@@ -22846,7 +22847,7 @@ namespace rhi {
 
 		uint64_t get_adapter_luid(Device device) noexcept {
 #ifdef _WIN32
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return 0;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return 0;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			VkPhysicalDeviceIDProperties ids{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
 			VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
@@ -22866,7 +22867,7 @@ namespace rhi {
 		Win32ExternalInteropCapabilities query_win32_external_interop(Device device) noexcept {
 			Win32ExternalInteropCapabilities caps{};
 #ifdef _WIN32
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return caps;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return caps;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			caps.memory = impl->externalMemoryWin32Enabled;
 			caps.timeline = impl->externalSemaphoreWin32Enabled && impl->timelineSemaphoreEnabled;
@@ -22901,7 +22902,7 @@ namespace rhi {
 			VkExternalMemoryHandleTypeFlagBits handleType) noexcept {
 			ExternalImageSupport support{};
 #ifdef _WIN32
-			if (!device || device.vt != &g_vkdevvt || !device.impl || desc.type != ResourceType::Texture2D ||
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || desc.type != ResourceType::Texture2D ||
 				desc.heapType != HeapType::DeviceLocal || desc.texture.width == 0 || desc.texture.height == 0 ||
 				desc.texture.depthOrLayers == 0 || desc.texture.mipLevels == 0 || desc.texture.sampleCount != 1 ||
 				(desc.resourceFlags & (RF_AllowDepthStencil | RF_AllowCrossAdapter | RF_AllowSimultaneousAccess)) != 0) return support;
@@ -23059,7 +23060,7 @@ namespace rhi {
 		Result import_d3d12_heap(Device device, const ExternalHandle& sharedHandle, const HeapDesc& desc, HeapPtr& out) noexcept {
 			out.Reset();
 #ifdef _WIN32
-			if (!device || device.vt != &g_vkdevvt || !device.impl || !sharedHandle ||
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || !sharedHandle ||
 				sharedHandle.GetType() != ExternalHandleType::D3D12Heap || desc.sizeBytes == 0 ||
 				desc.memory != HeapType::DeviceLocal) return Result::InvalidArgument;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
@@ -23098,7 +23099,7 @@ namespace rhi {
 		Result import_d3d12_buffer(Device device, const ExternalHandle& sharedHandle, const ResourceDesc& desc, ResourcePtr& out) noexcept {
 			out.Reset();
 #ifdef _WIN32
-			if (!device || device.vt != &g_vkdevvt || !device.impl || !sharedHandle ||
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || !sharedHandle ||
 				sharedHandle.GetType() != ExternalHandleType::D3D12Resource ||
 				desc.type != ResourceType::Buffer || desc.heapType != HeapType::DeviceLocal || desc.buffer.sizeBytes == 0) {
 				return Result::InvalidArgument;
@@ -23207,7 +23208,7 @@ namespace rhi {
 			const char* debugName, TimelinePtr& out) noexcept {
 			out.Reset();
 #ifdef _WIN32
-			if (!device || device.vt != &g_vkdevvt || !device.impl || !sharedHandle ||
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || !sharedHandle ||
 				sharedHandle.GetType() != ExternalHandleType::D3D12Fence) return Result::InvalidArgument;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			const auto importSemaphore = reinterpret_cast<PFN_vkImportSemaphoreWin32HandleKHR>(
