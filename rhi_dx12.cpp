@@ -1563,7 +1563,9 @@ namespace rhi {
 				}
 			}
 
-			if (!rt.library) {
+			// A collection carries the pipeline configuration too: its shaders are compiled when it is created, and an
+			// executable state object takes a collection only when their configurations match.
+			{
 				const D3D12_RAYTRACING_PIPELINE_FLAGS nativeFlags = Dx12RtPipelineFlags(rt.flags);
 				if (nativeFlags != D3D12_RAYTRACING_PIPELINE_FLAG_NONE) {
 					if (options5.RaytracingTier < D3D12_RAYTRACING_TIER_1_1) {
@@ -1597,6 +1599,12 @@ namespace rhi {
 				RHI_FAIL(Result::Failed);
 			}
 
+			// Group handles are read by index: this object's own groups, then each existing collection's, in order.
+			for (PipelineHandle libraryHandle : rt.libraries) {
+				if (Dx12Pipeline* library = dimpl->pipelines.get(libraryHandle)) {
+					groupExportNames.insert(groupExportNames.end(), library->rayTracingGroupExportNames.begin(), library->rayTracingGroupExportNames.end());
+				}
+			}
 			const auto handle = dimpl->pipelines.alloc(Dx12Pipeline(stateObject, properties, std::move(groupExportNames), dimpl, rt.library));
 			Pipeline ret(handle);
 			ret.vt = &g_psovt;
