@@ -612,31 +612,21 @@ namespace rhi {
 			}
 		}
 
+		static bool VkHasDeviceExtension(VkPhysicalDevice physicalDevice, std::string_view target);
+
+		// The name a device enables for an extension Streamline asks for: the KHR buffer device address replaces the EXT one.
+		static const char* VkStreamlineDeviceExtension(const char* name) noexcept {
+			return std::strcmp(name, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0 ? VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME : name;
+		}
+
 		/**
-		 * @brief DeviceCreateInfo::streamlineHost: the host's interposer, already initialized. Its features' requirements are combined
-		 * into g_vkSlDlssRequirements (the one requirements record the device creation reads): every extension and feature name once,
-		 * and the largest queue count of each kind, since Streamline takes one queue of each kind (slSetVulkanInfo).
+		 * @brief Combines the host's features' requirements into g_vkSlDlssRequirements (the one requirements record the device creation
+		 * reads): every extension and feature name once, and the largest queue count of each kind, since Streamline takes one queue of
+		 * each kind (slSetVulkanInfo). A feature whose extensions physicalDevice lacks is left out: Streamline's plugins ask for
+		 * extensions when any GPU in the system has them. slSetVulkanInfo leaves the same plugins unloaded. A null physicalDevice takes
+		 * every feature.
 		 */
-		static bool VkInitHostStreamline(const DeviceCreateInfo::StreamlineHost& host) noexcept {
-			auto* module = static_cast<HMODULE>(host.interposer);
-			if (module) {
-				g_vkSlShutdown = reinterpret_cast<PFun_slShutdown*>(GetProcAddress(module, "slShutdown"));
-				g_vkSlGetFeatureRequirements = reinterpret_cast<PFun_slGetFeatureRequirements*>(GetProcAddress(module, "slGetFeatureRequirements"));
-				g_vkSlSetVulkanInfo = reinterpret_cast<PFun_slSetVulkanInfo*>(GetProcAddress(module, "slSetVulkanInfo"));
-				g_vkSlGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(module, "vkGetInstanceProcAddr"));
-			}
-			if (!module || !g_vkSlShutdown || !g_vkSlGetFeatureRequirements || !g_vkSlSetVulkanInfo || !g_vkSlGetInstanceProcAddr) {
-				spdlog::error("CreateVulkanDevice: the host's Streamline interposer has no Vulkan entry points.");
-				g_vkSlShutdown = nullptr;
-				g_vkSlGetFeatureRequirements = nullptr;
-				g_vkSlSetVulkanInfo = nullptr;
-				g_vkSlGetInstanceProcAddr = nullptr;
-				return false;
-			}
-			g_vkSlInterposerModule = module;
-			g_vkSlHostOwned = true;
-			if (host.pluginDirectory)
-				VkResolveStreamlineCommonHooks(host.pluginDirectory);
+		static void VkMergeHostRequirements(const DeviceCreateInfo::StreamlineHost& host, VkPhysicalDevice physicalDevice) noexcept {
 			g_vkSlUnionInstanceExtensions.clear();
 			g_vkSlUnionDeviceExtensions.clear();
 			g_vkSlUnionFeatures12.clear();
@@ -658,6 +648,16 @@ namespace rhi {
 				if ((static_cast<uint32_t>(requirements.flags) & static_cast<uint32_t>(sl::FeatureRequirementFlags::eVulkanSupported)) == 0) {
 					spdlog::info("CreateVulkanDevice: Streamline feature {} does not support Vulkan; left out of the device.", host.features[f]);
 					continue;
+				}
+				if (physicalDevice != VK_NULL_HANDLE) {
+					const char* missing = nullptr;
+					for (uint32_t i = 0; i < requirements.vkNumDeviceExtensions && !missing; ++i)
+						if (!VkHasDeviceExtension(physicalDevice, VkStreamlineDeviceExtension(requirements.vkDeviceExtensions[i])))
+							missing = requirements.vkDeviceExtensions[i];
+					if (missing) {
+						spdlog::info("CreateVulkanDevice: Streamline feature {} is left out: the device has no {}.", host.features[f], missing);
+						continue;
+					}
 				}
 				addNames(g_vkSlUnionInstanceExtensions, requirements.vkInstanceExtensions, requirements.vkNumInstanceExtensions);
 				addNames(g_vkSlUnionDeviceExtensions, requirements.vkDeviceExtensions, requirements.vkNumDeviceExtensions);
@@ -682,6 +682,33 @@ namespace rhi {
 			spdlog::info("CreateVulkanDevice: the host's Streamline: {} of {} features, {} instance and {} device extensions, queues: {} graphics, {} compute, {} optical flow.",
 				taken, host.featureCount, merged.vkNumInstanceExtensions, merged.vkNumDeviceExtensions, merged.vkNumGraphicsQueuesRequired,
 				merged.vkNumComputeQueuesRequired, merged.vkNumOpticalFlowQueuesRequired);
+		}
+
+		/**
+		 * @brief DeviceCreateInfo::streamlineHost: the host's interposer, already initialized. The GPU is not chosen yet, so every
+		 * feature's requirements are taken; VkMergeHostRequirements runs again once it is.
+		 */
+		static bool VkInitHostStreamline(const DeviceCreateInfo::StreamlineHost& host) noexcept {
+			auto* module = static_cast<HMODULE>(host.interposer);
+			if (module) {
+				g_vkSlShutdown = reinterpret_cast<PFun_slShutdown*>(GetProcAddress(module, "slShutdown"));
+				g_vkSlGetFeatureRequirements = reinterpret_cast<PFun_slGetFeatureRequirements*>(GetProcAddress(module, "slGetFeatureRequirements"));
+				g_vkSlSetVulkanInfo = reinterpret_cast<PFun_slSetVulkanInfo*>(GetProcAddress(module, "slSetVulkanInfo"));
+				g_vkSlGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(module, "vkGetInstanceProcAddr"));
+			}
+			if (!module || !g_vkSlShutdown || !g_vkSlGetFeatureRequirements || !g_vkSlSetVulkanInfo || !g_vkSlGetInstanceProcAddr) {
+				spdlog::error("CreateVulkanDevice: the host's Streamline interposer has no Vulkan entry points.");
+				g_vkSlShutdown = nullptr;
+				g_vkSlGetFeatureRequirements = nullptr;
+				g_vkSlSetVulkanInfo = nullptr;
+				g_vkSlGetInstanceProcAddr = nullptr;
+				return false;
+			}
+			g_vkSlInterposerModule = module;
+			g_vkSlHostOwned = true;
+			if (host.pluginDirectory)
+				VkResolveStreamlineCommonHooks(host.pluginDirectory);
+			VkMergeHostRequirements(host, VK_NULL_HANDLE);
 			return true;
 		}
 
@@ -20844,6 +20871,10 @@ namespace rhi {
 				(family.queueFlags & VK_QUEUE_TRANSFER_BIT) ? ", transfer" : "",
 				static_cast<uint32_t>(family.queueFlags));
 		}
+#if BASICRHI_ENABLE_STREAMLINE
+		if (streamlineInitialized && ci.streamlineHost)
+			VkMergeHostRequirements(*ci.streamlineHost, physicalDevice);
+#endif
 		// BASICRHI_VK_SPARE_COPY_QUEUE tests the kept copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue) on any device.
 		// 1: queue 0 of a larger transfer family is kept too. compute: the device is taken to have no transfer-only family. compute1:
 		// and one queue in each of the graphics and compute families.
@@ -21133,8 +21164,8 @@ namespace rhi {
 		if (streamlineInitialized && g_vkSlDlssRequirementsValid) {
 			for (uint32_t index = 0; index < g_vkSlDlssRequirements.vkNumDeviceExtensions; ++index) {
 				const char* extensionName = g_vkSlDlssRequirements.vkDeviceExtensions[index];
-				if (extensionName && std::strcmp(extensionName, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) {
-					extensionName = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+				if (extensionName) {
+					extensionName = VkStreamlineDeviceExtension(extensionName);
 				}
 				if (extensionName && VkHasDeviceExtension(physicalDevice, extensionName)) {
 					appendUniqueName(enabledDeviceExtensions, extensionName);
