@@ -812,6 +812,7 @@ namespace rhi {
             upDesc.heapType = HeapType::Upload;
             upDesc.resourceFlags = rhi::ResourceFlags::RF_None;
             upDesc.buffer.sizeBytes = plan.totalSize;
+            upDesc.contentLifetime = ContentLifetime::Static;  // written once, here
             upDesc.debugName = "TextureUpload";
             ResourcePtr upload;
             auto result = dev.CreateCommittedResource(upDesc, upload);
