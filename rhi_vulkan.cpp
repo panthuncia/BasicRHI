@@ -8611,11 +8611,15 @@ namespace rhi {
 					inProgress->progress.store(commandListState->submittedProgress, std::memory_order_relaxed);
 					inProgress->since.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
 				}
-				const VkResult resetResult = [&] {
+				// Every allocator's pool is made with VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, so vkBeginCommandBuffer resets a
+				// primary itself (below). Only a release of its memory, or a secondary, which begins later, takes the explicit reset.
+				const bool explicitReset = ReleaseCommandMemoryOnReset() || commandListState->secondary;
+				const VkResult resetResult = !explicitReset ? VK_SUCCESS : [&] {
 					ZoneScopedN("RHI.Vulkan.ResetList.vkResetCommandBuffer");
 					return vkResetCommandBuffer(commandListState->commandBuffer, ReleaseCommandMemoryOnReset() ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0);
 				}();
-				if (inProgress) inProgress->since.store(0, std::memory_order_release);
+				// An implicit reset stays in progress until the begin below.
+				if (inProgress && explicitReset) inProgress->since.store(0, std::memory_order_release);
 				CountDriverCall(g_driverCalls.commandBufferResets);
 				if (resetResult != VK_SUCCESS) {
 					spdlog::error("Vulkan command list reset failed with VkResult {}", static_cast<int>(resetResult));
@@ -8638,6 +8642,7 @@ namespace rhi {
 				ZoneScopedN("RHI.Vulkan.ResetList.Begin");
 				return commandListState->secondary || VkBeginCommandRecording(commandListState->commandBuffer) == Result::Ok;
 			}();
+			if (VulkanResetInProgress* inProgress = VkResetSlot()) inProgress->since.store(0, std::memory_order_release);
 			if (!begun) {
 				spdlog::error("Vulkan command list reset failed to begin recording");
 				return;
