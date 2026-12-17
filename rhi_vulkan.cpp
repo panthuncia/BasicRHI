@@ -9359,6 +9359,11 @@ namespace rhi {
 			for (const BufferBarrier& barrier : barriers.buffers) {
 				VulkanResource* resource = VkResourceState(impl, barrier.buffer);
 				if (!resource || resource->buffer == VK_NULL_HANDLE) {
+					// The barrier is dropped with its execution dependency. A list whose barriers are all dropped records none.
+					static std::atomic<uint32_t> skipped{ 0 };
+					const uint32_t count = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (count <= 16 || (count & (count - 1)) == 0)
+						spdlog::warn("Vulkan barrier: buffer handle {} does not resolve, barrier skipped ({} so far)", barrier.buffer.index, count);
 					continue;
 				}
 				VkBufferMemoryBarrier vkBarrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
@@ -9385,6 +9390,11 @@ namespace rhi {
 				vkBarrier.srcAccessMask = orderedDiscard ? VK_ACCESS_MEMORY_WRITE_BIT
 					: (barrier.discard || externalAcquire || internalAcquire) ? 0 : VkAccessMaskForAccess(barrier.beforeAccess);
 				vkBarrier.dstAccessMask = (externalRelease || internalRelease) ? 0 : VkAccessMaskForAccess(barrier.afterAccess);
+				// Shaders read buffers through the descriptor heap. On NVIDIA, a barrier to shader reads alone can leave those reads
+				// returning data from before the barrier: a compute pass read a buffer the previous compute pass had just written and
+				// got its values from a frame earlier. Memory reads cover them.
+				if ((vkBarrier.dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0)
+					vkBarrier.dstAccessMask |= VK_ACCESS_MEMORY_READ_BIT;
 				// A concurrent resource belongs to no single family: its external transfers name EXTERNAL and IGNORED.
 				const uint32_t externalLocalFamily = resource->concurrentSharing ? VK_QUEUE_FAMILY_IGNORED : recordingFamily;
 				vkBarrier.srcQueueFamilyIndex = externalAcquire ? VK_QUEUE_FAMILY_EXTERNAL : (externalRelease ? externalLocalFamily : ownershipSrcFamily);
