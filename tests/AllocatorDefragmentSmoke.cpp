@@ -340,8 +340,9 @@ namespace {
 			return false;
 		}
 
-		// Dropping the retained allocations frees the emptied blocks. The vector may keep one empty block.
+		// Dropping the retained allocations empties the old blocks. The vector keeps a few empty blocks until they are released.
 		retained.clear();
+		allocator.ReleaseEmptyBlocks(rhi::MemorySegmentGroup::Local);
 		for (const auto& buffer : live) {
 			const rhi::ResourceHandle handle = buffer->GetResource().GetHandle();
 			if (withRefs && !Expect(device.HasBufferViewRef(handle) && device.GetBufferViewRef({ handle, 0 }) == refs[buffer->GetOwnerRecord<OwnerRecord>()->seed],
@@ -357,7 +358,7 @@ namespace {
 		}
 
 		live.clear();
-		return Expect(BlockCount(pool) <= 1, "at most one empty block stays once everything is freed");
+		return Expect(BlockCount(pool) <= 1, "the last block stays empty once everything is freed");
 	}
 }
 

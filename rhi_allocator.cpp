@@ -5587,10 +5587,10 @@ Synchronized internally with a mutex.
         const bool m_DenyMsaaTextures;
         //ID3D12ProtectedResourceSession* const m_ProtectedSession;
         const ResidencyPriority m_ResidencyPriority;
-        /* There can be at most one allocation that is completely empty - a
-        hysteresis to avoid pessimistic case of alternating creation and destruction
-        of a ID3D12Heap. */
-        bool m_HasEmptyBlock;
+        /* Up to kKeptEmptyBlocks blocks stay when they become empty, a hysteresis against making and freeing
+        blocks as streaming allocations come and go: freeing device memory stalls command recording on other threads.
+        Under budget pressure they go (Free, ReleaseEmptyBlocks). */
+        static constexpr size_t kKeptEmptyBlocks = 4;
         D3D12MA_RW_MUTEX m_Mutex;
         // Incrementally sorted by sumFreeSize, ascending.
         Vector<NormalBlock*> m_Blocks;
@@ -8051,7 +8051,6 @@ Synchronized internally with a mutex.
         m_DenyMsaaTextures(denyMsaaTextures),
         //m_ProtectedSession(pProtectedSession),
         m_ResidencyPriority(residencyPriority),
-        m_HasEmptyBlock(false),
         m_Blocks(hAllocator->GetAllocs()),
         m_NextBlockId(0) {
     }
@@ -8149,32 +8148,19 @@ Synchronized internally with a mutex.
             // pBlock became empty after this deallocation.
             if (pBlock->m_pMetadata->IsEmpty())
             {
-                // Already has empty Allocation. We don't want to have two, so delete this one. A draining block was
-                // chosen to go, so it goes as soon as it is empty.
+                // It stays unless enough empty blocks stay already. A draining block was chosen to go, so it goes as
+                // soon as it is empty.
                 const bool draining = pBlock->m_Draining.load(std::memory_order_relaxed);
-                if ((m_HasEmptyBlock || budgetExceeded || draining) &&
+                size_t keptEmpty = 0;
+                if (!budgetExceeded && !draining)
+                    for (const NormalBlock* const pOther : m_Blocks)
+                        if (pOther != pBlock && pOther->m_pMetadata->IsEmpty())
+                            ++keptEmpty;
+                if ((keptEmpty >= kKeptEmptyBlocks || budgetExceeded || draining) &&
                     blockCount > m_MinBlockCount && pBlock->m_OpenMoves == 0)
                 {
                     pBlockToDelete = pBlock;
                     Remove(pBlock);
-                }
-                // We now have first empty block.
-                else
-                {
-                    m_HasEmptyBlock = true;
-                }
-            }
-            // pBlock didn't become empty, but we have another empty block - find and free that one.
-            // (This is optional, heuristics.)
-            else if (m_HasEmptyBlock && blockCount > m_MinBlockCount)
-            {
-                NormalBlock* pLastBlock = m_Blocks.back();
-                if (pLastBlock->m_pMetadata->IsEmpty() && pLastBlock->m_OpenMoves == 0)
-                {
-                    pBlockToDelete = pLastBlock;
-                    m_Blocks.pop_back();
-                    ++m_BlockSetGeneration;
-                    m_HasEmptyBlock = false;
                 }
             }
 
@@ -8274,10 +8260,6 @@ Synchronized internally with a mutex.
                 m_Blocks.remove(i);
                 ++m_BlockSetGeneration;
             }
-            m_HasEmptyBlock = false;
-            for (const NormalBlock* const pBlock : m_Blocks)
-                if (pBlock->m_pMetadata->IsEmpty())
-                    m_HasEmptyBlock = true;
         }
         // Outside the lock, as Free does.
         for (NormalBlock* const pBlock : toDelete)
@@ -8632,10 +8614,6 @@ Synchronized internally with a mutex.
         void* pPrivateData,
         Allocation** pAllocation)
     {
-        // We no longer have an empty Allocation.
-        if (pBlock->m_pMetadata->IsEmpty())
-            m_HasEmptyBlock = false;
-
         *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
         pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
 
