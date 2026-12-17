@@ -4,6 +4,7 @@
 #endif
 #include "rhi.h"
 #include "rhi_interop.h"
+#include "rhi_memcheck.h"
 #if BASICRHI_ENABLE_VULKAN
 #include "rhi_vulkan.h"
 #endif
@@ -26,18 +27,18 @@ namespace rhi {
         }
 
 #if BASICRHI_ENABLE_D3D12
-        bool IsDx12Device(const Device& device) noexcept { return device.vt == &g_devvt; }
-        bool IsDx12Queue(const Queue& queue) noexcept { return queue.vt == &g_qvt; }
-        bool IsDx12CommandList(const CommandList& commandList) noexcept { return commandList.vt == &g_clvt; }
-        bool IsDx12Swapchain(const Swapchain& swapchain) noexcept { return swapchain.vt == &g_scvt; }
-        bool IsDx12Resource(const Resource& resource) noexcept { return resource.vt == &g_buf_rvt || resource.vt == &g_tex_rvt; }
+        bool IsDx12Device(const Device& device) noexcept { return memcheck::BackendDeviceVTable(device.vt) == &g_devvt; }
+        bool IsDx12Queue(const Queue& queue) noexcept { return memcheck::BackendTable(queue.vt) == &g_qvt; }
+        bool IsDx12CommandList(const CommandList& commandList) noexcept { return memcheck::BackendTable(commandList.vt) == &g_clvt; }
+        bool IsDx12Swapchain(const Swapchain& swapchain) noexcept { return memcheck::BackendTable(swapchain.vt) == &g_scvt; }
+        bool IsDx12Resource(const Resource& resource) noexcept { const auto* vt = memcheck::BackendTable(resource.vt); return vt == &g_buf_rvt || vt == &g_tex_rvt; }
 #endif
 #if BASICRHI_ENABLE_VULKAN
-        bool IsVulkanDevice(const Device& device) noexcept { return device.vt == &g_vkdevvt; }
-        bool IsVulkanQueue(const Queue& queue) noexcept { return queue.vt == &g_vkqvt; }
-        bool IsVulkanCommandList(const CommandList& commandList) noexcept { return commandList.vt == &g_vkclvt; }
-        bool IsVulkanSwapchain(const Swapchain& swapchain) noexcept { return swapchain.vt == &g_vkscvt; }
-        bool IsVulkanResource(const Resource& resource) noexcept { return resource.vt == &g_vkbuf_rvt || resource.vt == &g_vktex_rvt; }
+        bool IsVulkanDevice(const Device& device) noexcept { return memcheck::BackendDeviceVTable(device.vt) == &g_vkdevvt; }
+        bool IsVulkanQueue(const Queue& queue) noexcept { return memcheck::BackendTable(queue.vt) == &g_vkqvt; }
+        bool IsVulkanCommandList(const CommandList& commandList) noexcept { return memcheck::BackendTable(commandList.vt) == &g_vkclvt; }
+        bool IsVulkanSwapchain(const Swapchain& swapchain) noexcept { return memcheck::BackendTable(swapchain.vt) == &g_vkscvt; }
+        bool IsVulkanResource(const Resource& resource) noexcept { const auto* vt = memcheck::BackendTable(resource.vt); return vt == &g_vkbuf_rvt || vt == &g_vktex_rvt; }
 #endif
     }
 

@@ -12,6 +12,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <cstddef>
 #include <optional>
 #include <random>
 #include <shared_mutex>
@@ -292,36 +294,52 @@ struct Boundary {
 };
 
 template <class VT>
-struct Wrapped {
-	VT vt;
-	const VT* next = nullptr;
-};
+using Wrapped = WrappedTable<VT>;
 
 template <class VT>
 const VT* NextOf(const VT* vt) noexcept { return reinterpret_cast<const Wrapped<VT>*>(vt)->next; }
+
+// Every wrapped table lives here, so BackendTable (rhi_memcheck.h) tells one from a backend's table by its address. There is
+// one wrapped table per backend table, a handful in all.
+alignas(std::max_align_t) unsigned char g_arenaBytes[64 * 1024];
+size_t g_arenaUsed = 0;
+std::mutex g_arenaMutex;
+const detail::WrapArena g_arena{g_arenaBytes, g_arenaBytes + sizeof(g_arenaBytes)};
+
+template <class VT>
+Wrapped<VT>* NewWrapped() {
+	std::scoped_lock lock(g_arenaMutex);
+	const size_t at = (g_arenaUsed + alignof(Wrapped<VT>) - 1) & ~(alignof(Wrapped<VT>) - 1);
+	if (at + sizeof(Wrapped<VT>) > sizeof(g_arenaBytes)) return nullptr;
+	g_arenaUsed = at + sizeof(Wrapped<VT>);
+	return new (g_arenaBytes + at) Wrapped<VT>();
+}
 
 template <class VT>
 class WrapSet {
 public:
 	template <class Fill>
 	const VT* Wrap(const VT* next, Fill&& fill) {
-		if (!next) return next;
+		if (!next || BackendTable(next) != next) return next;
 		std::scoped_lock lock(m_mutex);
-		if (m_wrappers.contains(next)) return next;
 		auto& wrapped = m_byNext[next];
 		if (!wrapped) {
-			wrapped = std::make_unique<Wrapped<VT>>();
+			wrapped = NewWrapped<VT>();
+			if (!wrapped) {
+				// Out of room: the object keeps the backend's table, and the layer does not see its calls.
+				spdlog::error("[MEMCHECK] no room for another wrapped table; some objects are not checked");
+				m_byNext.erase(next);
+				return next;
+			}
 			wrapped->vt = *next;
 			wrapped->next = next;
 			fill(wrapped->vt, *next);
-			m_wrappers.insert(&wrapped->vt);
 		}
 		return &wrapped->vt;
 	}
 private:
 	std::mutex m_mutex;
-	std::unordered_map<const VT*, std::unique_ptr<Wrapped<VT>>> m_byNext;
-	std::unordered_set<const VT*> m_wrappers;
+	std::unordered_map<const VT*, Wrapped<VT>*> m_byNext;
 };
 
 class Layer;
@@ -2192,6 +2210,7 @@ bool Install(Device& device, const Config& config, std::string& reason) noexcept
 	hooks.allocatorMargin = (config.guardMargin + 255) & ~uint64_t(255);
 	hooks.allocatorObserver = hooks.allocatorMargin ? &layer->observer : nullptr;
 	hooks.serial = config.mode == Mode::Content;
+	detail::Arena().store(&g_arena, std::memory_order_release);
 	layer->layerTable = {&layer->table, next};
 	detail::DeviceLayer().store(&layer->layerTable, std::memory_order_release);
 	device.vt = &layer->table;
