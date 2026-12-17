@@ -7123,7 +7123,10 @@ namespace rhi {
 				return;
 			}
 
-			std::snprintf(dst, dstSize, "%s", src ? src : "");
+			// A bounded copy, not snprintf: BeginPass names every pass with it.
+			const size_t length = src ? strnlen(src, dstSize - 1) : 0;
+			if (length) std::memcpy(dst, src, length);
+			dst[length] = 0;
 		}
 
 		static uint64_t VkSumHeapBudget(const VkPhysicalDeviceMemoryProperties& memoryProperties, bool deviceLocal) noexcept {
@@ -8970,7 +8973,7 @@ namespace rhi {
 			}
 			vkCmdBeginRendering(commandListState->commandBuffer, &renderingInfo);
 			commandListState->passActive = true;
-			std::snprintf(commandListState->lastPassName, sizeof(commandListState->lastPassName), "%s", passInfo.debugName ? passInfo.debugName : "");
+			VkCopyAdapterName(commandListState->lastPassName, sizeof(commandListState->lastPassName), passInfo.debugName);
 			if (secondaryContents) {
 				return;  // only vkCmdExecuteCommands until the pass ends; each secondary sets its own viewport and scissor
 			}
@@ -9960,9 +9963,19 @@ namespace rhi {
 
 		// BASICRHI_VK_CRASH_MARKER_DRAWS=1, with crash markers on: a native marker per draw, named by its arguments, so a device lost
 		// inside one pipeline's draws names the draw.
-		static void VkDrawCrashMarker(CommandList* commandList, const char* text) noexcept {
+		static bool VkDrawCrashMarkersRequested() noexcept {
 			static const bool requested = [] { const char* value = std::getenv("BASICRHI_VK_CRASH_MARKER_DRAWS"); return value && std::strcmp(value, "1") == 0; }();
-			if (!requested) return;
+			return requested;
+		}
+
+		// Whether a command's marker text is used: by a detailed checkpoint or a per-draw crash marker. The text is formatted
+		// only then, since commands are recorded many times a frame.
+		static bool VkWantsCommandMarker(const VulkanDevice* impl) noexcept {
+			return impl->detailedCheckpoints || (impl->crashMarkers.enabled && VkDrawCrashMarkersRequested());
+		}
+
+		static void VkDrawCrashMarker(CommandList* commandList, const char* text) noexcept {
+			if (!VkDrawCrashMarkersRequested()) return;
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* state = VkCommandListState(commandList);
 			if (impl && state && state->isRecording) VkWriteCrashMarker(impl, *state, text);
@@ -9980,7 +9993,7 @@ namespace rhi {
 		static void cl_draw(CommandList* commandList, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) noexcept {
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
 			if (commandListState && commandListState->isRecording) {
-				if (auto* impl = static_cast<VulkanDevice*>(commandList->impl); impl && (impl->detailedCheckpoints || impl->crashMarkers.enabled)) {
+				if (auto* impl = static_cast<VulkanDevice*>(commandList->impl); impl && VkWantsCommandMarker(impl)) {
 					char marker[160]{};
 					std::snprintf(marker, sizeof(marker), "ORG Draw v=%u i=%u first=%u firstInstance=%u", vertexCount, instanceCount, firstVertex, firstInstance);
 					VkDetailedCheckpoint(commandList, marker);
@@ -9993,7 +10006,7 @@ namespace rhi {
 		static void cl_drawIndexed(CommandList* commandList, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) noexcept {
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
 			if (commandListState && commandListState->isRecording) {
-				if (auto* impl = static_cast<VulkanDevice*>(commandList->impl); impl && (impl->detailedCheckpoints || impl->crashMarkers.enabled)) {
+				if (auto* impl = static_cast<VulkanDevice*>(commandList->impl); impl && VkWantsCommandMarker(impl)) {
 					char marker[160]{};
 					std::snprintf(marker, sizeof(marker), "ORG DrawIndexed n=%u i=%u first=%u base=%d firstInstance=%u", indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 					VkDetailedCheckpoint(commandList, marker);
@@ -10762,7 +10775,7 @@ namespace rhi {
 			if (auto* sink = notes::Current()) sink->Indirect();
 
 			const uint32_t stride = signatureState->byteStride;
-			if (impl->detailedCheckpoints || impl->crashMarkers.enabled) {
+			if (VkWantsCommandMarker(impl)) {
 				char marker[160]{};
 				std::snprintf(marker, sizeof(marker), "ORG ExecuteIndirect arg=%p off=%llu bytes=%llu count=%p countOff=%llu max=%u stride=%u",
 					static_cast<const void*>(argumentResource->buffer), static_cast<unsigned long long>(argumentOffset),
