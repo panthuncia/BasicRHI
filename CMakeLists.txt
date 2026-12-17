@@ -146,6 +146,10 @@ target_compile_options(BasicRHI PRIVATE $<$<CXX_COMPILER_ID:Clang>:
 >)
 add_library(BasicRHI::BasicRHI ALIAS BasicRHI)
 
+if(BASICRHI_ENABLE_MEMCHECK)
+    add_subdirectory(memcheck)
+endif()
+
 if(BASICRHI_ENABLE_IMGUI)
     target_sources(BasicRHI PRIVATE rhi_imgui_widgets.cpp ImGuiColorTextEdit/TextEditor.cpp)
     target_link_libraries(BasicRHI PUBLIC imgui::imgui)
