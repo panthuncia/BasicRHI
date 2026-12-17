@@ -83,6 +83,14 @@ namespace rhi::memcheck {
 		bool serial = false;
 	};
 
+	// A table the layer puts in front of a backend's queue, list, swapchain or resource table: its own entries, then the
+	// backend's table they forward to.
+	template <class VT>
+	struct WrappedTable {
+		VT vt;
+		const VT* next = nullptr;
+	};
+
 #if BASICRHI_ENABLE_MEMCHECK
 	namespace detail {
 		inline std::atomic<const Hooks*>& ActiveHooks() noexcept {
@@ -102,6 +110,25 @@ namespace rhi::memcheck {
 	/** @brief Sets the active hooks. The layer calls it; the table must outlive every caller. */
 	inline void SetActive(const Hooks* hooks) noexcept { detail::ActiveHooks().store(hooks, std::memory_order_release); }
 	/** @brief The backend device table behind `vt`: `vt` itself unless it is the memcheck layer's. */
+	namespace detail {
+		// The memory the layer's WrappedTables live in, so that telling one from a backend's table is a range check.
+		struct WrapArena { const unsigned char* begin = nullptr; const unsigned char* end = nullptr; };
+		inline std::atomic<const WrapArena*>& Arena() noexcept {
+			static std::atomic<const WrapArena*> arena{ nullptr };
+			return arena;
+		}
+	}
+	/**
+	 * @brief The backend table behind `vt`: `vt` itself unless it is one the layer wrapped. Backend code that knows its objects by
+	 * their table (interop queries) compares this one.
+	 */
+	template <class VT>
+	inline const VT* BackendTable(const VT* vt) noexcept {
+		const auto* arena = detail::Arena().load(std::memory_order_acquire);
+		const auto* bytes = reinterpret_cast<const unsigned char*>(vt);
+		if (!arena || bytes < arena->begin || bytes >= arena->end) return vt;
+		return reinterpret_cast<const WrappedTable<VT>*>(vt)->next;
+	}
 	inline const DeviceVTable* BackendDeviceVTable(const DeviceVTable* vt) noexcept {
 		const auto* table = detail::DeviceLayer().load(std::memory_order_acquire);
 		return table && vt == table->layer ? table->next : vt;
@@ -110,6 +137,8 @@ namespace rhi::memcheck {
 	constexpr const Hooks* Active() noexcept { return nullptr; }
 	inline void SetActive(const Hooks*) noexcept {}
 	constexpr const DeviceVTable* BackendDeviceVTable(const DeviceVTable* vt) noexcept { return vt; }
+	template <class VT>
+	constexpr const VT* BackendTable(const VT* vt) noexcept { return vt; }
 #endif
 
 }
