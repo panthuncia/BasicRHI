@@ -168,6 +168,9 @@ struct ResourceInfo {
 	bool texture = false;
 	HeapType heapType = HeapType::DeviceLocal;
 	ContentLifetime lifetime = ContentLifetime::Unspecified;
+	// Hooks::declareFeedback and Hooks::declareOwner.
+	bool feedback = false;
+	std::string owner;
 	uint32_t flags = 0;
 	uint64_t bytes = 0;
 	Format format = Format::Unknown;
@@ -504,7 +507,8 @@ public:
 			info.format = desc.texture.format;
 			info.width = desc.texture.width;
 			info.height = desc.texture.height;
-			info.layers = desc.texture.depthOrLayers;
+			// A volume's depth is not array slices: views and declarations give it one.
+			info.layers = desc.type == ResourceType::Texture3D ? 1 : desc.texture.depthOrLayers;
 			info.mips = desc.texture.mipLevels;
 		}
 		info.placed = placed;
@@ -659,7 +663,9 @@ public:
 			++counters.selfTestFindings;
 			spdlog::info("[MEMCHECK] self-test found: {} in '{}': '{}' {}", finding.kind, finding.passes, finding.resource, finding.where);
 			if (findingsFile) {
-				findingsFile << "{\"kind\":" << Json(finding.kind) << ",\"selfTest\":true,\"where\":" << Json(finding.where) << "}\n";
+				findingsFile << "{\"kind\":" << Json(finding.kind) << ",\"selfTest\":true,\"error\":false,\"passes\":" << Json(finding.passes)
+							 << ",\"resource\":" << Json(finding.resource) << ",\"where\":" << Json(finding.where) << ",\"detail\":"
+							 << Json("the self-test's planted write, expected: it shows the check works") << "}\n";
 				findingsFile.flush();
 			}
 			return;
@@ -728,18 +734,47 @@ public:
 
 	// ---- Command checks (level 0): writes with exact destinations, against the enclosing pass's declarations. ----
 
-	static bool Covers(const DeclaredUse& use, const Event& event) noexcept {
+	// A texture's mip and slice counts, for ranges that say "the rest" (UINT32_MAX, as views and declarations of whole resources do).
+	struct Extent {
+		uint32_t mips = UINT32_MAX, slices = UINT32_MAX;
+	};
+
+	Extent ExtentOf(ResourceHandle handle) {
+		std::scoped_lock lock(mutex);
+		const auto found = resources.find(KeyOf(handle));
+		if (found == resources.end() || !found->second.texture) return {};
+		return {std::max(found->second.mips, 1u), std::max(found->second.layers, 1u)};
+	}
+
+	// The end of [first, first + count), with "the rest" and counts past the resource ending at its last.
+	static uint64_t RangeEnd(uint32_t first, uint32_t count, uint32_t total) noexcept {
+		const uint64_t end = count == UINT32_MAX ? UINT64_MAX : uint64_t(first) + count;
+		return total == UINT32_MAX ? end : std::min<uint64_t>(end, total);
+	}
+
+	static bool Covers(const DeclaredUse& use, const Event& event, Extent extent) noexcept {
 		if (!use.write || KeyOf(use.resource) != KeyOf(event.resource)) return false;
 		if (event.texture) {
-			const uint64_t mipEnd = use.mips == UINT32_MAX ? UINT64_MAX : uint64_t(use.mip) + use.mips;
-			const uint64_t sliceEnd = use.slices == UINT32_MAX ? UINT64_MAX : uint64_t(use.slice) + use.slices;
-			const uint64_t eventMipEnd = event.mips == UINT32_MAX ? UINT64_MAX : uint64_t(event.mip) + event.mips;
-			const uint64_t eventSliceEnd = event.slices == UINT32_MAX ? UINT64_MAX : uint64_t(event.slice) + event.slices;
-			return event.mip >= use.mip && eventMipEnd <= mipEnd && event.slice >= use.slice && eventSliceEnd <= sliceEnd;
+			return event.mip >= use.mip && RangeEnd(event.mip, event.mips, extent.mips) <= RangeEnd(use.mip, use.mips, extent.mips)
+				&& event.slice >= use.slice && RangeEnd(event.slice, event.slices, extent.slices) <= RangeEnd(use.slice, use.slices, extent.slices);
 		}
 		const uint64_t end = use.byteSize == UINT64_MAX ? UINT64_MAX : use.byteOffset + use.byteSize;
 		const uint64_t eventEnd = event.size == UINT64_MAX ? UINT64_MAX : event.offset + event.size;
 		return event.offset >= use.byteOffset && eventEnd <= end;
+	}
+
+	// What the uses declare of the resource, for a finding: "; declared: write mips 0-1 slices 0-1" or "; declared: nothing of it".
+	std::string DeclaredOf(const std::vector<DeclaredUse>& uses, const Event& event) {
+		std::string out;
+		for (const auto& use : uses) {
+			if (KeyOf(use.resource) != KeyOf(event.resource)) continue;
+			out += out.empty() ? "; declared: " : ", ";
+			out += use.write ? "write" : "read";
+			const auto count = [](uint32_t first, uint32_t n) { return n == UINT32_MAX ? fmt::format("{}-", first) : fmt::format("{}-{}", first, uint64_t(first) + n); };
+			if (event.texture) out += fmt::format(" mips {} slices {}", count(use.mip, use.mips), count(use.slice, use.slices));
+			else out += use.byteSize == UINT64_MAX ? fmt::format(" bytes {}-", use.byteOffset) : fmt::format(" bytes {}-{}", use.byteOffset, use.byteOffset + use.byteSize);
+		}
+		return out.empty() ? std::string("; declared: nothing of it") : out;
 	}
 
 	std::string PassesOf(const ListLog& log) {
@@ -770,9 +805,32 @@ public:
 		}
 	}
 
+	void Declare(ResourceHandle handle, bool feedback, const char* owner) {
+		std::scoped_lock lock(mutex);
+		const auto found = resources.find(KeyOf(handle));
+		if (found == resources.end()) return;
+		if (feedback) found->second.feedback = true;
+		if (owner) found->second.owner = owner;
+	}
+
+	std::string OwnerOf(ResourceHandle handle) {
+		std::scoped_lock lock(mutex);
+		const auto found = resources.find(KeyOf(handle));
+		return found == resources.end() ? std::string() : found->second.owner;
+	}
+
 	bool Registered(ResourceHandle handle) {
 		std::scoped_lock lock(mutex);
 		return resources.contains(KeyOf(handle));
+	}
+
+	// Whether writes to the resource are checked: device-local resources only, as the content checks. A readback heap's buffer
+	// is a copy's destination for the host, which no GPU work reads, and its regions are kept apart by the service that owns
+	// it (ORG's RunReadback), not by graph declarations.
+	bool Checked(ResourceHandle handle) {
+		std::scoped_lock lock(mutex);
+		const auto found = resources.find(KeyOf(handle));
+		return found != resources.end() && found->second.heapType != HeapType::Readback;
 	}
 
 	void CheckCommands(const ListLog& log, QueueKind queue, uint64_t boundaryIndex) {
@@ -794,7 +852,7 @@ public:
 				skipped = false;
 				return;
 			}
-			if (event.kind != EventKind::Write || !event.resource.valid() || !Registered(event.resource)) return;
+			if (event.kind != EventKind::Write || !event.resource.valid() || !Checked(event.resource)) return;
 			Finding finding;
 			finding.frame = frame.load(std::memory_order_relaxed);
 			finding.boundary = boundaryIndex;
@@ -830,7 +888,11 @@ public:
 					Report(finding);
 					return;
 				}
-				if (std::ranges::any_of(declared.uses, [&](const DeclaredUse& use) { return Covers(use, event); })) return;
+				const auto extent = ExtentOf(event.resource);
+				if (std::ranges::any_of(declared.uses, [&](const DeclaredUse& use) { return Covers(use, event, extent); })) return;
+				const auto owner = OwnerOf(event.resource);
+				if (!owner.empty() && owner == declared.name) return;
+				finding.detail += owner.empty() ? DeclaredOf(declared.uses, event) : fmt::format("; the resource is '{}''s own", owner);
 				finding.kind = declared.thirdParty ? "third-party-write" : "command-undeclared";
 				Report(finding);
 				return;
@@ -842,8 +904,10 @@ public:
 				return;
 			}
 			// Lists with no pass: their accesses, when they declare any.
-			if (annotation->accesses.empty() || std::ranges::any_of(annotation->accesses, [&](const DeclaredUse& use) { return Covers(use, event); }))
+			const auto extent = ExtentOf(event.resource);
+			if (annotation->accesses.empty() || std::ranges::any_of(annotation->accesses, [&](const DeclaredUse& use) { return Covers(use, event, extent); }))
 				return;
+			finding.detail += DeclaredOf(annotation->accesses, event);
 			finding.kind = "command-undeclared";
 			finding.passes = annotation->label;
 			Report(finding);
@@ -1277,6 +1341,8 @@ public:
 			const auto found = resources.find(key);
 			if (found == resources.end()) continue;
 			auto& info = found->second;
+			// Any pass's shaders may write a feedback buffer.
+			if (info.feedback && annotation && annotation->kind == ListKind::Passes) continue;
 			const bool written = legal.writes.contains(key);
 			if (legal.starts.contains(key)) {
 				info.dead = false;
@@ -2180,6 +2246,12 @@ void h_passEnd(const CommandList& list, uint32_t pass) noexcept {
 uint64_t h_registerSubrange(ResourceHandle, uint64_t, uint64_t, uint64_t, const char*) noexcept { return 0; }
 void h_unregisterSubrange(uint64_t) noexcept {}
 
+void h_declareFeedback(ResourceHandle resource) noexcept { g_layer->Declare(resource, true, nullptr); }
+
+void h_declareOwner(ResourceHandle resource, const char* pass) noexcept {
+	if (pass) g_layer->Declare(resource, false, pass);
+}
+
 void o_placed(void*, HeapHandle heap, uint64_t offset, uint64_t size, uint64_t, uint64_t after) noexcept { g_layer->Placed(heap, offset, size, after); }
 void o_freed(void*, HeapHandle heap, uint64_t offset) noexcept { g_layer->Freed(heap, offset); }
 
@@ -2235,6 +2307,8 @@ bool Install(Device& device, const Config& config, std::string& reason) noexcept
 	hooks.passEnd = &h_passEnd;
 	hooks.registerSubrange = &h_registerSubrange;
 	hooks.unregisterSubrange = &h_unregisterSubrange;
+	hooks.declareFeedback = &h_declareFeedback;
+	hooks.declareOwner = &h_declareOwner;
 	hooks.allocatorMargin = (config.guardMargin + 255) & ~uint64_t(255);
 	hooks.allocatorObserver = hooks.allocatorMargin ? &layer->observer : nullptr;
 	hooks.serial = config.mode == Mode::Content;
