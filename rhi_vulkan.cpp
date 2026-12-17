@@ -85,6 +85,8 @@ namespace {
 #include <tracy/Tracy.hpp>
 #else
 #define ZoneScopedN(name) ((void)0)
+#define ZoneValue(value) ((void)0)
+#define ZoneText(text, size) ((void)0)
 #endif
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 #define TRACY_VK_USE_SYMBOL_TABLE
@@ -2038,6 +2040,7 @@ namespace rhi {
 		// vkFreeMemory, with the ledger's entry removed.
 		static void VkFreeDeviceMemory(VkDevice device, VkDeviceMemory memory) noexcept {
 			if (memory == VK_NULL_HANDLE) return;
+			ZoneScopedN("RHI.Vulkan.FreeMemory");
 			{
 				std::scoped_lock lock(g_liveMemoryMutex);
 				if (auto it = g_liveMemory.find(memory); it != g_liveMemory.end()) {
@@ -2235,7 +2238,12 @@ namespace rhi {
 			const char* name = t_nextAllocationName;
 			t_nextAllocationSite = kAllocOther;
 			t_nextAllocationName = nullptr;
-			const VkResult result = vkAllocateMemory(impl->device, info, nullptr, memory);
+			const VkResult result = [&] {
+				ZoneScopedN("RHI.Vulkan.AllocateMemory");
+				ZoneValue(info->allocationSize);
+				if (name) ZoneText(name, std::strlen(name));
+				return vkAllocateMemory(impl->device, info, nullptr, memory);
+			}();
 			if (result == VK_SUCCESS) {
 				g_memoryAllocations.fetch_add(1, std::memory_order_relaxed);
 				g_memoryAllocationBytes.fetch_add(info->allocationSize, std::memory_order_relaxed);
@@ -6089,12 +6097,18 @@ namespace rhi {
 			} destroyingName(name.data());
 			if (buffer != VK_NULL_HANDLE || image != VK_NULL_HANDLE)
 				CountDriverCall(g_driverCalls.resourcesDestroyed);
-			if (buffer != VK_NULL_HANDLE)
+			if (buffer != VK_NULL_HANDLE) {
+				ZoneScopedN("RHI.Vulkan.DestroyResource.Buffer");
 				vkDestroyBuffer(impl->device, buffer, nullptr);
-			if (image != VK_NULL_HANDLE)
+			}
+			if (image != VK_NULL_HANDLE) {
+				ZoneScopedN("RHI.Vulkan.DestroyResource.Image");
 				vkDestroyImage(impl->device, image, nullptr);
-			if (memory != VK_NULL_HANDLE)
+			}
+			if (memory != VK_NULL_HANDLE) {
+				ZoneText(name.data(), std::strlen(name.data()));
 				VkFreeDeviceMemory(impl->device, memory);
+			}
 		}
 
 		static void VkReleaseSwapchainImageHandles(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
