@@ -37,6 +37,10 @@ using Clock = std::chrono::steady_clock;
 template <class H>
 uint64_t KeyOf(const H& handle) noexcept { return (uint64_t(handle.index) << 32) | handle.generation; }
 
+// Lists and queues by handle: a backend may give all of them the same impl.
+uint64_t ListKey(const CommandList& list) noexcept { return KeyOf(list.GetHandle()); }
+uint64_t QueueKey(const Queue& queue) noexcept { return KeyOf(queue.GetQueueHandle()) ^ (uint64_t(queue.GetKind()) << 62); }
+
 // ---- Hashing. HashWords mirrors memcheck_hash.hlsl bit for bit. ----------------------------------------------------------
 
 constexpr uint32_t Fmix(uint32_t h) noexcept {
@@ -224,7 +228,7 @@ struct Event {
 	uint32_t mip = 0, mips = 1, slice = 0, slices = 1;
 	uint32_t pass = 0;
 	const char* what = "";
-	void* secondary = nullptr;
+	uint64_t secondary = 0;  // ListKey of the secondary list
 };
 
 struct ListLog {
@@ -251,7 +255,7 @@ struct Op {
 };
 
 struct Lane {
-	void* key = nullptr;
+	uint64_t key = 0;
 	Queue backend;
 	QueueKind kind = QueueKind::Graphics;
 	TimelinePtr timeline;
@@ -379,9 +383,9 @@ public:
 	std::vector<Deferred> deferred;
 	std::mt19937 random{0x6D656D63u};
 
-	// Command logs, by list impl.
+	// Command logs, by ListKey. A backend may give all its lists one impl (Vulkan: the device), so the handle names the list.
 	std::shared_mutex logMutex;
-	std::unordered_map<void*, std::shared_ptr<ListLog>> logs;
+	std::unordered_map<uint64_t, std::shared_ptr<ListLog>> logs;
 	std::atomic<uint64_t> logEpoch{1};
 
 	// Reports.
@@ -414,7 +418,8 @@ public:
 	// The serializer.
 	std::mutex laneMutex;
 	std::condition_variable laneSignal;
-	std::unordered_map<void*, std::unique_ptr<Lane>> lanes;
+	// By QueueKey. Vulkan gives every queue the device as its impl, so the handle names the queue.
+	std::unordered_map<uint64_t, std::unique_ptr<Lane>> lanes;
 	bool armed = false;
 	// The next check takes every hash as the baseline instead of comparing.
 	std::atomic<bool> rebaseline{false};
@@ -447,32 +452,34 @@ public:
 
 	std::shared_ptr<ListLog> LogOf(const CommandList* list, bool create) {
 		if (!list || !list->impl) return {};
+		const uint64_t key = ListKey(*list);
 		{
 			std::shared_lock lock(logMutex);
-			if (const auto found = logs.find(list->impl); found != logs.end()) return found->second;
+			if (const auto found = logs.find(key); found != logs.end()) return found->second;
 		}
 		if (!create) return {};
 		std::unique_lock lock(logMutex);
-		auto& log = logs[list->impl];
+		auto& log = logs[key];
 		if (!log) log = std::make_shared<ListLog>();
 		return log;
 	}
 
 	ListLog* FastLog(const CommandList* list) {
-		struct Cache { void* impl = nullptr; std::shared_ptr<ListLog> log; uint64_t epoch = 0; };
+		struct Cache { uint64_t key = 0; std::shared_ptr<ListLog> log; uint64_t epoch = 0; };
 		thread_local Cache cache;
 		const auto epoch = logEpoch.load(std::memory_order_acquire);
-		if (cache.impl != list->impl || cache.epoch != epoch || !cache.log) {
+		const uint64_t key = ListKey(*list);
+		if (cache.key != key || cache.epoch != epoch || !cache.log) {
 			cache.log = LogOf(list, true);
-			cache.impl = list->impl;
+			cache.key = key;
 			cache.epoch = epoch;
 		}
 		return cache.log.get();
 	}
 
-	void DropLog(void* impl) {
+	void DropLog(uint64_t key) {
 		std::unique_lock lock(logMutex);
-		logs.erase(impl);
+		logs.erase(key);
 		logEpoch.fetch_add(1, std::memory_order_acq_rel);
 	}
 
@@ -1115,11 +1122,16 @@ public:
 		std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> writes;
 		std::unordered_set<uint64_t> starts;
 		bool thirdParty = false;
+		// A list with no passes that declares no accesses (an upload, an external client's untracked work) may write anything,
+		// as the command checks allow.
+		bool unrestricted = false;
 	};
 
 	Legal LegalOf(const ListLog& log) {
 		Legal legal;
 		const auto* annotation = log.annotation.get();
+		legal.unrestricted = annotation && annotation->kind != ListKind::Passes && annotation->kind != ListKind::EntryBarriers &&
+		                     annotation->accesses.empty();
 		std::vector<uint8_t> ran;
 		if (annotation) {
 			ran.assign(annotation->passes.size(), 0);
@@ -1246,6 +1258,7 @@ public:
 	void CheckContent(const ListLog& log, const Boundary& after, std::unordered_map<uint64_t, std::vector<uint32_t>>& changed,
 		const std::string& listNames) {
 		const auto legal = LegalOf(log);
+		if (legal.unrestricted) return;
 		const auto* annotation = log.annotation.get();
 		const std::string passes = PassesOf(log);
 		std::vector<std::pair<uint64_t, std::string>> reports;
@@ -1334,7 +1347,7 @@ public:
 
 	// ---- The serializer ----
 
-	Lane* LaneOf(void* key) {
+	Lane* LaneOf(uint64_t key) {
 		std::scoped_lock lock(laneMutex);
 		const auto found = lanes.find(key);
 		return found == lanes.end() ? nullptr : found->second.get();
@@ -1343,10 +1356,10 @@ public:
 	// `backend` is the backend's own queue (its table unwrapped).
 	Lane* AddLane(const Queue& backend) {
 		std::scoped_lock lock(laneMutex);
-		auto& lane = lanes[backend.impl];
+		auto& lane = lanes[QueueKey(backend)];
 		if (!lane) {
 			lane = std::make_unique<Lane>();
-			lane->key = backend.impl;
+			lane->key = QueueKey(backend);
 			lane->backend = backend;
 			lane->kind = backend.GetKind();
 			if (Content()) {
@@ -1404,7 +1417,20 @@ public:
 			result = lane.backend.vt->submit(&lane.backend, {lists.data(), static_cast<uint32_t>(lists.size())}, submit);
 		}
 		if (result != Result::Ok) {
-			spdlog::error("[MEMCHECK] serialized submission failed on the {} queue", QueueName(lane.kind));
+			// The lists' work is lost: signal what the submission would have, so nothing waits for it forever, and stop.
+			spdlog::critical("[MEMCHECK] serialized submission of {} lists failed on the {} queue (result {}); its signals are sent without its work",
+				lists.size(), QueueName(lane.kind), static_cast<int>(result));
+			{
+				std::scoped_lock submitLock(lane.submitMutex);
+				lane.backend.vt->submit(&lane.backend, {}, submit);
+			}
+			submitted.store(value);
+			timeline->HostWait(value, 5000);
+			if (config.fatal && !stopped.exchange(true)) {
+				WriteSummaryFile();
+				config.fatal(fmt::format("the layer's serialized submission failed on the {} queue (result {})", QueueName(lane.kind),
+					static_cast<int>(result)).c_str());
+			}
 			return false;
 		}
 		submitted.store(value);
@@ -1808,7 +1834,7 @@ void cl_executeCommands(CommandList* list, Span<CommandList* const> secondaries)
 	for (uint32_t index = 0; index < secondaries.size; ++index) {
 		Event event;
 		event.kind = EventKind::Execute;
-		event.secondary = secondaries.data[index] ? secondaries.data[index]->impl : nullptr;
+		event.secondary = secondaries.data[index] ? ListKey(*secondaries.data[index]) : 0;
 		Log(list, event);
 	}
 	NextOf(list->vt)->executeCommands(list, secondaries);
@@ -1836,7 +1862,7 @@ void FillListTable(CommandListVTable& vt, const CommandListVTable& next) {
 
 Lane& LaneFor(Queue* queue) {
 	auto& layer = *g_layer;
-	if (auto* lane = layer.LaneOf(queue->impl)) return *lane;
+	if (auto* lane = layer.LaneOf(QueueKey(*queue))) return *lane;
 	Queue backend = *queue;
 	backend.vt = NextOf(queue->vt);
 	return *layer.AddLane(backend);
@@ -1908,7 +1934,7 @@ Result q_wait(Queue* queue, const TimelinePoint& point) noexcept { return QueueP
 
 QueueProgress q_progress(const Queue* queue) noexcept {
 	auto& layer = *g_layer;
-	auto* lane = layer.LaneOf(queue->impl);
+	auto* lane = layer.LaneOf(QueueKey(*queue));
 	if (!lane || !lane->timeline) {
 		const auto* next = NextOf(queue->vt);
 		return next->abi_version >= 4 && next->progress ? next->progress(queue) : QueueProgress{};
@@ -1967,7 +1993,7 @@ Result d_createSecondaryCommandList(Device* device, QueueKind kind, CommandAlloc
 }
 
 void d_destroyCommandList(DeviceDeletionContext* context, CommandList* list) noexcept {
-	if (list && list->impl) g_layer->DropLog(list->impl);
+	if (list && list->impl) g_layer->DropLog(ListKey(*list));
 	g_layer->next->destroyCommandList(context, list);
 }
 
