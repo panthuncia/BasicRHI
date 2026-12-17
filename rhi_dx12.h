@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include "rhi.h"
 #include "rhi_pipeline_cache.h"
+#include "rhi_deferred_free.h"
 #include "rhi_reshape_shared.h"
 #include "rhi_dx12_headers.h"
 
@@ -927,6 +928,8 @@ namespace rhi {
 		Registry<Dx12CommandList> commandLists;
 		Registry<Dx12Timeline> timelines;
 		Registry<Dx12Heap> heaps;
+		// Heap and committed resource releases waiting for the client (Device::SetDeferredFrees). Entries hold one reference.
+		detail::DeferredFreeQueue deferredFrees;
 		Registry<Dx12QueryPool> queryPools;
 		Registry<Dx12AccelerationStructure> accelerationStructures;
 		Registry<Dx12Swapchain> swapchains; // For uniformity, not really part of device
