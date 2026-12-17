@@ -672,7 +672,7 @@ public:
 #if defined(_WIN32)
 			if (config.stop == Stop::Break && IsDebuggerPresent()) __debugbreak();
 #endif
-			if (config.fatal) config.fatal(fmt::format("memcheck: {} in '{}'", finding.kind, finding.passes).c_str());
+			if (config.fatal) config.fatal(fmt::format("{} in '{}'", finding.kind, finding.passes).c_str());
 		}
 	}
 
