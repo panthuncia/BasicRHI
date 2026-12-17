@@ -42,6 +42,19 @@ namespace {
 		return bytes;
 	}
 
+	// The file a device reads and writes for `path`. Vulkan adds the device's configuration (".dev<hash>") to its name.
+	// `known` is a path whose file exists.
+	std::filesystem::path DeviceFile(const std::filesystem::path& path, const std::filesystem::path& known) {
+		if (std::filesystem::exists(known)) return path;
+		const std::string prefix = known.stem().string() + ".dev";
+		for (const auto& entry : std::filesystem::directory_iterator(known.parent_path())) {
+			const std::string stem = entry.path().stem().string();
+			if (stem.starts_with(prefix) && entry.path().extension() == known.extension())
+				return path.parent_path() / (path.stem().string() + stem.substr(known.stem().string().size()) + path.extension().string());
+		}
+		return path;
+	}
+
 	struct Shaders {
 		std::vector<uint8_t> compute[kComputeVariants];
 		std::vector<uint8_t> vertex;
@@ -186,10 +199,13 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 
-	const std::filesystem::path cacheFile = std::filesystem::temp_directory_path() / ("BasicRHIPipelineCacheSmoke_" + backendName + ".bin");
-	const std::string cachePath = cacheFile.string();
+	// A folder of its own: the cache's other stores sit beside its file.
+	const std::filesystem::path folder = std::filesystem::temp_directory_path() / ("BasicRHIPipelineCacheSmoke_" + backendName);
+	const std::filesystem::path cacheBase = folder / "pipelines.bin";
+	const std::string cachePath = cacheBase.string();
 	std::error_code error;
-	std::filesystem::remove(cacheFile, error);
+	std::filesystem::remove_all(folder, error);
+	std::filesystem::create_directories(folder);
 
 	// Cold: an empty cache, every pipeline compiled, then saved.
 	{
@@ -200,7 +216,7 @@ int main(int argc, char** argv) {
 		if (!Check(device->SavePipelineCache(), "SavePipelineCache")) return 1;
 		rhi::PipelineCacheStats stats{};
 		device->GetPipelineCacheStats(stats);
-		if (stats.saves != 1 || stats.savedBytes == 0 || !std::filesystem::exists(cacheFile)) {
+		if (stats.saves != 1 || stats.savedBytes == 0 || !std::filesystem::exists(DeviceFile(cacheBase, cacheBase))) {
 			std::fprintf(stderr, "cold: the save wrote nothing\n");
 			return 1;
 		}
@@ -225,20 +241,20 @@ int main(int argc, char** argv) {
 		}
 
 		// A file for another device: rejected, and the cache starts empty.
-		const std::vector<uint8_t> good = ReadBytes(cacheFile);
+		const std::vector<uint8_t> good = ReadBytes(DeviceFile(cacheBase, cacheBase));
 		if (good.size() <= sizeof(rhi::detail::PipelineCacheFileHeader)) return 1;
 		std::vector<uint8_t> stale = good;
 		auto* header = reinterpret_cast<rhi::detail::PipelineCacheFileHeader*>(stale.data());
 		header->identity.deviceId ^= 0xFFFFu;
-		const std::filesystem::path staleFile = cacheFile.string() + ".stale";
-		std::ofstream(staleFile, std::ios::binary).write(reinterpret_cast<const char*>(stale.data()), static_cast<std::streamsize>(stale.size()));
+		const std::filesystem::path staleFile = folder / "stale.bin";
+		std::ofstream(DeviceFile(staleFile, cacheBase), std::ios::binary).write(reinterpret_cast<const char*>(stale.data()), static_cast<std::streamsize>(stale.size()));
 		if (!Check(device->OpenPipelineCache(staleFile.string().c_str()), "OpenPipelineCache (stale)")) return 1;
 		if (!ExpectStats(device.Get(), "stale file", rhi::PipelineCacheLoadResult::Stale, 0, 0)) return 1;
 		if (!CreateSet(device.Get(), shaders, 1)) return 1;
 
 		// A truncated file: rejected too.
-		const std::filesystem::path truncatedFile = cacheFile.string() + ".truncated";
-		std::ofstream(truncatedFile, std::ios::binary).write(reinterpret_cast<const char*>(good.data()), static_cast<std::streamsize>(good.size() / 2));
+		const std::filesystem::path truncatedFile = folder / "truncated.bin";
+		std::ofstream(DeviceFile(truncatedFile, cacheBase), std::ios::binary).write(reinterpret_cast<const char*>(good.data()), static_cast<std::streamsize>(good.size() / 2));
 		if (!Check(device->OpenPipelineCache(truncatedFile.string().c_str()), "OpenPipelineCache (truncated)")) return 1;
 		if (!ExpectStats(device.Get(), "truncated file", rhi::PipelineCacheLoadResult::Corrupt, 0, 0)) return 1;
 
@@ -247,8 +263,6 @@ int main(int argc, char** argv) {
 		if (!ExpectStats(device.Get(), "off", rhi::PipelineCacheLoadResult::Off, 0, 0)) return 1;
 		if (!CreateSet(device.Get(), shaders, 1)) return 1;
 		if (!ExpectStats(device.Get(), "off, after pipelines", rhi::PipelineCacheLoadResult::Off, 0, 0)) return 1;
-		std::filesystem::remove(staleFile, error);
-		std::filesystem::remove(truncatedFile, error);
 	}
 
 	// No path: the cache is off, as before this feature.
@@ -258,7 +272,7 @@ int main(int argc, char** argv) {
 		if (!CreateSet(device.Get(), shaders, 1)) return 1;
 		if (!ExpectStats(device.Get(), "no cache", rhi::PipelineCacheLoadResult::Off, 0, 0)) return 1;
 	}
-	std::filesystem::remove(cacheFile, error);
+	std::filesystem::remove_all(folder, error);
 
 	std::printf("BasicRHIPipelineCacheSmoke (%s): success\n", backendName.c_str());
 	return 0;

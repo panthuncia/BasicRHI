@@ -197,8 +197,8 @@ namespace rhi::vulkan {
     uint32_t GetBindingModel(rhi::Device device) noexcept;
 
     // Whether the device binds LayoutRangeSource::PushIndex constant buffers as real uniform buffers: the descriptor-sets model
-    // with push descriptors on a device BasicRHI created (BASICRHI_VK_BOUND_UBO=0 turns it off). The descriptor-heap model maps
-    // PushIndex natively, and the other cases read those constant buffers from the heap. False for a device of another backend.
+    // with push descriptors. The descriptor-heap model maps PushIndex natively, and the other cases read those constant
+    // buffers from the heap. False for a device of another backend.
     bool BoundUniformBuffers(rhi::Device device) noexcept;
 
     /// One memory heap's budget and usage (VK_EXT_memory_budget).
@@ -242,6 +242,21 @@ namespace rhi::vulkan {
     /// @return The number of marker lines logged; 0 when crash markers are off.
     uint32_t DumpCrashDiagnostics(rhi::Device device, bool deviceLost) noexcept;
 
+    /// Driver calls made so far, every Vulkan device together. The difference over a window shows what ran in it: a
+    /// graph teardown on one thread against the command buffer resets on the others, say.
+    struct DriverCallCounts {
+        uint64_t commandBufferResets = 0;
+        uint64_t commandBuffersFreed = 0;
+        uint64_t commandPoolsDestroyed = 0;
+        uint64_t pipelinesDestroyed = 0;
+        uint64_t queryPoolsDestroyed = 0;
+        uint64_t descriptorPoolsDestroyed = 0;
+        uint64_t semaphoresDestroyed = 0;
+        uint64_t resourcesDestroyed = 0;  // buffers and images
+        uint64_t memoryFreed = 0;
+    };
+    DriverCallCounts GetDriverCallCounts() noexcept;
+
     // Non-owning import of a host image. currentLayout is the layout the image is in
     // when BasicRHI first uses it; the host keeps ownership of image and memory.
     struct ImportedImageDesc {
@@ -268,13 +283,11 @@ namespace rhi::vulkan {
     };
     Result import_buffer(rhi::Device device, const ImportedBufferDesc& desc, rhi::ResourcePtr& out) noexcept;
 
-    // A check of a buffer view ref (rhi_shader_abi.h, BUFFER_VIEW_REF_*), for diagnostics: what its slot names, what the pair's
-    // descriptors were written with, and whether the heaps hold those bytes. Takes the views mutex: not for hot paths.
+    // A check of a buffer view ref (rhi_shader_abi.h), for diagnostics: what its slot names, what the pair's descriptors were
+    // written with, and whether the heap holds those bytes. Takes the views mutex: not for hot paths.
     struct BufferViewRefCheck {
-        uint32_t firstSlot = 0;          // the region's first slot
-        uint32_t slotCount = 0;          // its slots (0: the device has no region)
-        bool inRegion = false;           // the slot is an SRV slot of the region
-        uint32_t pair = 0;
+        bool heapSet = false;            // a pair heap is set (Device::SetBufferViewRefSlots)
+        bool isPair = false;             // the slot is a pair's first slot, live or released
         bool pairLive = false;           // a buffer holds the pair
         uint64_t pairKey = 0;            // that buffer's handle (generation << 32 | index), or the last one's
         uint64_t descriptorAddress = 0;  // what the pair's descriptors were written with (the last buffer's when released)
@@ -284,9 +297,9 @@ namespace rhi::vulkan {
         bool pairIsResource = false;     // the pair is that buffer's
         uint64_t resourceAddress = 0;    // its device address now
         uint64_t resourceSize = 0;       // its size
-        uint32_t heaps = 0;              // heaps holding the region
-        uint32_t heapsMismatched = 0;    // of them, those whose bytes for the pair differ from what was written, or of another capacity
-        uint32_t slotZeroNonzero = 0;    // of them, those whose slot 0 is not zeros (a load through a null ref reads it)
+        bool heapChecked = false;        // the heap's bytes could be read (not in the descriptor-sets model)
+        bool heapMismatched = false;     // the heap's bytes for the pair differ from what was written
+        bool slotZeroNonzero = false;    // the heap's slot 0 is not zeros (a load through a null ref reads it)
     };
     bool check_buffer_view_ref(rhi::Device device, uint32_t viewSlot, rhi::ResourceHandle resource, BufferViewRefCheck& out) noexcept;
 

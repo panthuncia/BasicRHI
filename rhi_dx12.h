@@ -99,6 +99,10 @@ namespace rhi {
 		D3D12_RESOURCE_FLAGS packedFlags = D3D12_RESOURCE_FLAG_NONE;  // the flags it was asked for (the shared buffer may have more)
 		std::shared_ptr<Dx12HeapSpan> span;  // the heap's shared buffers, for a packed buffer
 		std::string name;  // a packed buffer's name: the shared buffer cannot carry it
+		// Where a placed or packed resource sits: its heap and byte range (null heap for a committed one). The kept list check
+		// (BASICRHI_KEPT_LIST_CHECK) compares it with the resources placed later.
+		ID3D12Heap* placedHeap = nullptr;
+		uint64_t placedOffset = 0, placedSize = 0;
 
 		/** @brief Where the buffer starts in res. 0 for a texture or a buffer of its own. */
 		uint64_t BufferOffset() const noexcept { return kind == Dx12ResourceKind::Buffer ? buf.offset : 0; }
@@ -269,6 +273,8 @@ namespace rhi {
 		D3D12_COMMAND_LIST_TYPE type{};
 		// A secondary, recorded as a bundle (D3D12_COMMAND_LIST_TYPE_BUNDLE) from its allocator's bundleAlloc.
 		bool bundle = false;
+		// Its crash marker slot pair (Dx12CrashMarkers), given at its first marker; UINT32_MAX until then.
+		uint32_t crashMarkerSlot = UINT32_MAX;
 		// Recording: made open, or reset and not yet closed.
 		bool open = false;
 		// Its last Close failed: it cannot be executed until it is reset.
@@ -319,6 +325,56 @@ namespace rhi {
 		static constexpr uint32_t kMaxLabels = 1024;
 		std::vector<std::string> labels;
 		std::vector<uint32_t> openLabels;
+		// With the submit log on (Dx12SubmitLogEnabled): the list's first indirect commands since the reset, for a stall report. The
+		// argument buffer is held, so the report can read what a stuck command reads.
+		struct IndirectRecord {
+			Microsoft::WRL::ComPtr<ID3D12Resource> argument;
+			uint64_t offset = 0;        // in argument
+			uint32_t commandBytes = 0;  // one command's arguments
+			uint32_t maxCount = 0;
+			bool counted = false;       // with a count buffer
+			std::string label;          // the innermost open debug label
+			// For the stall report's GPU readback of buffers the CPU cannot read: the stride between commands and the count buffer.
+			uint32_t stride = 0;
+			Microsoft::WRL::ComPtr<ID3D12Resource> count;
+			uint64_t countOffset = 0;
+			// The first words of its arguments as the submission found them, when the buffer is CPU-visible (wordCount 0 otherwise).
+			std::array<uint32_t, 8> words{};
+			uint8_t wordCount = 0;
+		};
+		static constexpr uint32_t kIndirects = 64;
+		std::vector<IndirectRecord> indirects;
+		// BASICRHI_LIST_LIFETIME: the first fence its last submission signals, and that value (the queue's progress fence when
+		// the submission signals nothing else).
+		Microsoft::WRL::ComPtr<ID3D12Fence> lastSubmitFence;
+		uint64_t lastSubmitValue = 0;
+		int lastSubmitQueueKind = -1;
+		uint64_t submitCount = 0;
+		// BASICRHI_KEPT_LIST_CHECK: what the recording baked in, checked each time the list is submitted again without a reset.
+		struct KeptResource {
+			ResourceHandle handle{};
+			ID3D12Resource* res = nullptr;  // what the handle named at record time
+			ID3D12Heap* heap = nullptr;     // its placement then (null for a committed resource)
+			uint64_t offset = 0, size = 0;
+			const char* use = "";           // a literal: barrier, indirect arguments, ...
+			uint32_t label = UINT32_MAX;
+		};
+		struct KeptSlot {
+			SIZE_T cpu = 0;                 // the descriptor's CPU address
+			ID3D12Resource* res = nullptr;  // what the slot described at record time
+			uint32_t index = 0;             // the slot index (heap slot)
+			const char* use = "";           // a literal: render target, depth, push table, root constant
+			uint32_t label = UINT32_MAX;
+		};
+		std::vector<KeptResource> keptResources;
+		std::vector<KeptSlot> keptSlots;
+		D3D12_CPU_DESCRIPTOR_HANDLE csuHeapCpuStart{};  // the shader-visible CBV/SRV/UAV heap set, for its slots' CPU addresses
+		uint32_t csuHeapCapacity = 0;
+		uint64_t keptCloseSeq = 0;    // the check's event count when the list was closed
+		uint64_t keptCheckedSeq = 0;  // ... when it was last checked
+		uint32_t submitsSinceReset = 0;
+		DWORD recordThread = 0;  // the thread that last reset it, for the check's noting threads
+		uint32_t keptRootLookups = 0;  // root constant values looked up as slots since the reset
 		std::string instrumentationPassName;
 		std::string instrumentationTechniquePath;
 		std::vector<RootCbvScratchPage> rootCbvScratchPages;
@@ -393,22 +449,19 @@ namespace rhi {
 	};
 
 	/**
-	 * @brief Buffer view refs (rhi_shader_abi.h, BUFFER_VIEW_REF_*). A buffer gets a raw SRV/UAV pair in the reserved region the first
-	 * time its ref is asked for (Device::GetBufferViewRef) and gives it back when it is destroyed. The pairs are written in a CPU-only
-	 * staging heap and copied into every full-size shader-visible heap.
+	 * @brief Buffer view refs (rhi_shader_abi.h). A buffer gets a raw SRV/UAV pair in two adjacent slots of the client's heap
+	 * (Device::SetBufferViewRefSlots) the first time its ref is asked for, and gives the slots back to the client's allocator when it
+	 * is destroyed.
 	 */
-	struct Dx12ViewRefRegion {
+	struct Dx12ViewRefPairs {
 		std::shared_mutex lock;
 		bool ready = false;
-		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> staging;
-		D3D12_CPU_DESCRIPTOR_HANDLE stagingStart{};
+		DescriptorHeapHandle heap{};       // the client's heap, invalid until set
+		D3D12_CPU_DESCRIPTOR_HANDLE heapStart{};
+		uint32_t heapCapacity = 0;
 		UINT increment = 0;
-		uint32_t firstSlot = 0;  // the region's first heap slot: the full capacity
-		// The full-size shader-visible heaps the region is copied into (their start handles).
-		std::vector<std::pair<ID3D12DescriptorHeap*, D3D12_CPU_DESCRIPTOR_HANDLE>> heaps;
-		std::unordered_map<uint64_t, uint32_t> pairByResource;  // ResourceHandle index and generation -> pair
-		std::vector<uint32_t> freePairs;
-		uint32_t nextPair = 0;
+		BufferViewRefSlotSource source{};
+		std::unordered_map<uint64_t, uint32_t> pairByResource;  // ResourceHandle index and generation -> the pair's first slot
 		bool loggedFull = false;
 	};
 
@@ -440,10 +493,33 @@ namespace rhi {
 		std::string debugName;
 		std::deque<SignalRecord> recentSignals;
 		std::deque<WaitRecord> recentWaits;
+		// Queues that waited on or signalled it: the queue, its progress fence and the progress value after which that wait or
+		// signal is behind it, the timeline value, and whether it was a wait. Checked when the timeline is destroyed.
+		struct QueueRef {
+			ID3D12CommandQueue* queue = nullptr;
+			ID3D12Fence* progress = nullptr;
+			uint64_t progressValue = 0;
+			uint64_t value = 0;
+			bool wait = false;
+		};
+		std::vector<QueueRef> queueRefs;
 	};
 
 	// A queue's last submissions, waits and signals, for a stall report (rhi::dx12::DumpTimelineHistories). Written under the
 	// queue's progressMutex by q_submit, and by q_wait and q_signal.
+	// BASICRHI_DX12_SUBMIT_LOG=1: each queue keeps its last submissions (Dx12SubmitLog) and their indirect commands for a stall report.
+	inline bool Dx12SubmitLogEnabled() noexcept
+	{
+		static const bool enabled = [] {
+			char* value = nullptr;
+			size_t length = 0;
+			const bool on = _dupenv_s(&value, &length, "BASICRHI_DX12_SUBMIT_LOG") == 0 && value && value[0] == '1';
+			std::free(value);
+			return on;
+		}();
+		return enabled;
+	}
+
 	struct Dx12SubmitLog {
 		struct Entry {
 			uint64_t seq = 0;
@@ -452,20 +528,20 @@ namespace rhi {
 			const char* kind = "";
 			uint8_t waitCount = 0, signalCount = 0;
 			std::array<std::pair<uint32_t, uint64_t>, 6> waits{}, signals{};  // timeline index, value (the first six)
+			uint64_t progress = 0;  // the queue's progress value this submission signals (0: none)
+			std::vector<Dx12CommandList::IndirectRecord> indirects;  // its lists' indirect commands, the first kIndirects
+			// Its lists, for the kept list check's report (BASICRHI_KEPT_LIST_CHECK): read only for a submission the GPU has not
+			// finished, whose lists are still pending and so alive.
+			std::vector<Dx12CommandList*> commandLists;
 		};
 		static constexpr uint32_t kEntries = 64;
+		static constexpr uint32_t kIndirects = 1024;
 		std::array<Entry, kEntries> entries{};
 		uint64_t count = 0;
-		void Note(const char* a_kind, uint32_t a_lists, std::span<const TimelinePoint> a_waits, std::span<const TimelinePoint> a_signals) noexcept
+		void Note(const char* a_kind, uint32_t a_lists, std::span<const TimelinePoint> a_waits, std::span<const TimelinePoint> a_signals,
+			std::span<Dx12CommandList* const> a_commandLists = {}, uint64_t a_progress = 0) noexcept
 		{
-			static const bool enabled = [] {
-				char* value = nullptr;
-				size_t length = 0;
-				const bool on = _dupenv_s(&value, &length, "BASICRHI_DX12_SUBMIT_LOG") == 0 && value && value[0] == '1';
-				std::free(value);
-				return on;
-			}();
-			if (!enabled)
+			if (!Dx12SubmitLogEnabled())
 				return;
 			auto& entry = entries[count % kEntries];
 			entry = {};
@@ -473,6 +549,14 @@ namespace rhi {
 			entry.thread = GetCurrentThreadId();
 			entry.lists = a_lists;
 			entry.kind = a_kind;
+			entry.progress = a_progress;
+			try {
+				for (auto* list : a_commandLists)
+					for (const auto& record : list->indirects)
+						if (entry.indirects.size() < kIndirects) entry.indirects.push_back(record);
+				entry.commandLists.assign(a_commandLists.begin(), a_commandLists.end());
+			} catch (...) {
+			}
 			for (const auto& w : a_waits)
 				if (entry.waitCount < entry.waits.size()) entry.waits[entry.waitCount++] = { w.t.index, w.value };
 			for (const auto& s : a_signals)
@@ -491,12 +575,19 @@ namespace rhi {
 #endif
 		Dx12Device* dev = nullptr;
 		void* tracyGpuContext = nullptr;
-		// Queue::Progress: a timeline every submission signals, made at the first; the last value submitted. Under progressMutex,
+		// A timeline every submission signals, made at the first; the last value submitted. Under progressMutex,
 		// which also orders the queue's submissions (shared by the state's copies).
 		TimelineHandle progress{};
 		bool hasProgress = false;
 		uint64_t progressSubmitted = 0;
 		std::shared_ptr<std::mutex> progressMutex = std::make_shared<std::mutex>();
+		// What Queue::Progress reads, without progressMutex: a submission holds that through the driver's call. A submission under way
+		// counts from before it reaches the driver, so a reader can't miss work that may be running.
+		struct ProgressSeen {
+			std::atomic<bool> made{ false };  // `progress` is set, and stays
+			std::atomic<uint64_t> submitted{ 0 };
+		};
+		std::shared_ptr<ProgressSeen> progressSeen = std::make_shared<ProgressSeen>();
 		std::shared_ptr<Dx12SubmitLog> submitLog = std::make_shared<Dx12SubmitLog>();
 	};
 
@@ -668,15 +759,24 @@ namespace rhi {
 		// a preempted writer cannot make all recording workers spin and starve it.
 		std::shared_mutex mutex;
 
+		Registry() = default;
+		Registry(const Registry&) = delete;
+		Registry& operator=(const Registry&) = delete;
+		~Registry() { FreeIndex(); }
+
 		HandleT alloc(const T& v) {
 			std::lock_guard lock(mutex);
 			if (!freelist.empty()) {
 				const uint32_t i = freelist.back(); freelist.pop_back();
-				auto& s = slots[i]; s.obj = v; s.alive = true; ++s.generation;
+				auto& s = slots[i]; s.obj = v;
+				// The generation before alive: a reader that sees the slot alive sees its new generation (get).
+				std::atomic_ref(s.generation).store(s.generation + 1, std::memory_order_relaxed);
+				std::atomic_ref(s.alive).store(true, std::memory_order_release);
 				return HandleT{ i, s.generation };
 			}
 			const uint32_t i = (uint32_t)slots.size();
 			slots.push_back({ v, 1u, true });
+			Publish(i, &slots.back());
 			return HandleT{ i, 1u };
 		}
 
@@ -688,7 +788,7 @@ namespace rhi {
 				if (i >= slots.size()) return;
 				auto& s = slots[i];
 				if (!s.alive || s.generation != h.generation) return;
-				s.alive = false;
+				std::atomic_ref(s.alive).store(false, std::memory_order_relaxed);
 				using std::swap;
 				swap(retired, s.obj);
 				freelist.push_back(i);
@@ -697,25 +797,57 @@ namespace rhi {
 			// releasing the registry so unrelated recording reads never wait on it.
 		}
 
+		// Lock-free for every slot the index holds: the recording threads look handles up per command, and a shared lock's
+		// atomic word moved between their cores on every call. Slots past the index's capacity take the lock.
 		T* get(HandleT h) {
-			T* result = nullptr;
-			{
-				std::shared_lock lock(mutex);
-				uint32_t i = h.index;
-				if (i < slots.size()) {
-					auto& s = slots[i];
-					if (s.alive && s.generation == h.generation) result = &s.obj;
-				}
-			}
-			return result;
+			Slot<T>* s = Find(h.index);
+			if (!s) return nullptr;
+			if (!std::atomic_ref(s->alive).load(std::memory_order_acquire) ||
+				std::atomic_ref(s->generation).load(std::memory_order_relaxed) != h.generation)
+				return nullptr;
+			return &s->obj;
 		}
 
 		void clear() {
 			std::lock_guard lock(mutex);
+			FreeIndex();
 			slots.clear();
 			freelist.clear();
 		}
 
+	private:
+		// The index: chunks of slot pointers that never move (a deque's elements keep their address when it grows). Readers take
+		// no lock: published bounds the indices whose pointers are written. Written under mutex.
+		static constexpr uint32_t kChunkBits = 12;
+		static constexpr uint32_t kChunkSize = 1u << kChunkBits;
+		static constexpr uint32_t kChunks = 1024;
+		std::array<std::atomic<Slot<T>**>, kChunks> chunks{};
+		std::atomic<uint32_t> published{ 0 };
+
+		void Publish(uint32_t i, Slot<T>* s) {
+			const uint32_t chunk = i >> kChunkBits;
+			if (chunk >= kChunks) return;  // past the index: get() takes the lock for it
+			Slot<T>** pointers = chunks[chunk].load(std::memory_order_relaxed);
+			if (!pointers) {
+				pointers = new Slot<T>*[kChunkSize]{};
+				chunks[chunk].store(pointers, std::memory_order_release);
+			}
+			pointers[i & (kChunkSize - 1)] = s;
+			published.store(i + 1, std::memory_order_release);
+		}
+
+		Slot<T>* Find(uint32_t i) {
+			if (i < published.load(std::memory_order_acquire))
+				return chunks[i >> kChunkBits].load(std::memory_order_acquire)[i & (kChunkSize - 1)];
+			if ((i >> kChunkBits) < kChunks) return nullptr;  // never allocated
+			std::shared_lock lock(mutex);
+			return i < slots.size() ? &slots[i] : nullptr;
+		}
+
+		void FreeIndex() {
+			published.store(0, std::memory_order_release);
+			for (auto& chunk : chunks) delete[] chunk.exchange(nullptr, std::memory_order_acq_rel);
+		}
 	};
 
 	/**
@@ -732,6 +864,26 @@ namespace rhi {
 		std::mutex mutex;
 		std::unordered_map<SIZE_T, Slot> slots;
 		std::unordered_map<uint64_t, std::shared_ptr<const rhi::dx12::PipelineCaptureInfo>> pipelines;  // by handle index and generation
+	};
+
+	/**
+	 * @brief AMD's D3D12 driver extension (amdxc64.dll) as RGP reads markers from it: the factory AmdExtD3DCreateInterface returns,
+	 * and the device interface whose PushMarker, PopMarker and SetMarker name a command list's work. Declared from the ABI of AMD's
+	 * AmdExtD3D.h and AmdExtD3DDeviceApi.h; the interface IDs are AMD's.
+	 */
+	MIDL_INTERFACE("014937EC-9288-446F-A9AC-D75A8E3A984F")
+	Dx12AmdExtFactory : public IUnknown {
+	public:
+		virtual HRESULT CreateInterface(IUnknown* outer, REFIID riid, void** object) = 0;
+	};
+	MIDL_INTERFACE("4BBCAF68-EAF7-4FA4-B653-CB458C334A4E")
+	Dx12AmdExtDevice1 : public IUnknown {
+	public:
+		// IAmdExtD3DDevice's one method, kept for the vtable's layout.
+		virtual HRESULT CreateGraphicsPipelineState(const void* amdCreateInfo, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pipeline) = 0;
+		virtual void PushMarker(ID3D12GraphicsCommandList* list, const char* marker) = 0;
+		virtual void PopMarker(ID3D12GraphicsCommandList* list) = 0;
+		virtual void SetMarker(ID3D12GraphicsCommandList* list, const char* marker) = 0;
 	};
 
 	struct Dx12Device {
@@ -753,9 +905,11 @@ namespace rhi {
 		// could not be told from its neighbours' (BF-14). With it on, each buffer keeps a resource of its own.
 		bool packSmallBuffers = true;
 		ComPtr<IDXGIAdapter4>  adapter;
+		// DeviceCreateInfo::enableDebugLabels on an AMD driver: debug labels also go here, where RGP reads them.
+		ComPtr<Dx12AmdExtDevice1> amdMarkers;
 
 		Registry<Dx12Resource> resources;
-		Dx12ViewRefRegion viewRefs;
+		Dx12ViewRefPairs viewRefs;
 		Dx12CaptureTables capture;
 		Registry<Dx12Sampler> samplers;
 		Registry<Dx12PipelineLayout> pipelineLayouts;
@@ -781,9 +935,11 @@ namespace rhi {
 
 		// The on-disk pipeline cache (Device::OpenPipelineCache): an ID3D12PipelineLibrary that keys each pipeline by a hash
 		// of its description. Creation reads `library` under a shared lock, so threads create pipelines in parallel. Opening,
-		// closing and saving take it exclusively: Serialize must not race StorePipeline.
+		// closing and a save's serialization take it exclusively: Serialize must not race StorePipeline. The save writes the
+		// file after dropping it.
 		struct PipelineCacheState {
 			mutable std::shared_mutex mutex;
+			std::mutex saveMutex; // one save at a time; taken before `mutex`
 			ComPtr<ID3D12PipelineLibrary1> library;
 			// The file's payload: the stored keys, then the serialized library. The library reads its part in place, so the
 			// bytes live as long as the library.

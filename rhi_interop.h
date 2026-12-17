@@ -210,14 +210,14 @@ namespace rhi::dx12 {
 	/**
 	 * @brief For a stall report: logs every D3D12 timeline's completed value and its recent signals and waits, with the queue of each.
 	 * A queue stuck on a GPU wait shows as a wait whose value is past its timeline's completed one. Reads the histories racily.
+	 * With the crash markers on, also logs each queue's submitted recordings that did not finish, with the label each stopped after.
 	 * @return The number of timelines logged; 0 on another backend.
 	 */
 	uint32_t DumpTimelineHistories(Device device) noexcept;
 	/** @brief Whether the capture tables are on. */
 	bool CaptureTablesEnabled(Device device) noexcept;
 	/**
-	 * @brief The view or sampler at a_slot of a_heap. A slot of the buffer view refs' region (past a full-size heap's capacity)
-	 * reads the region's staging copy. False when nothing was recorded there.
+	 * @brief The view or sampler at a_slot of a_heap, buffer view ref pairs included. False when nothing was recorded there.
 	 */
 	bool DescribeDescriptorSlot(Device device, DescriptorHeapHandle heap, uint32_t slot, DescriptorSlotInfo& out) noexcept;
 	/** @brief A graphics pipeline's bytecode and state. False when it was not recorded. */

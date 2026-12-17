@@ -88,6 +88,7 @@ int main() {
 
 	for (const auto format : { rhi::Format::R8G8B8A8_UNorm, rhi::Format::R16G16B16A16_Float }) {
 		rhi::ResourceDesc textureDesc{};
+		textureDesc.contentLifetime = rhi::ContentLifetime::Transient;
 		textureDesc.type = rhi::ResourceType::Texture2D;
 		textureDesc.heapType = rhi::HeapType::DeviceLocal;
 		textureDesc.heapFlags = rhi::HeapFlags::Shared;
@@ -108,6 +109,7 @@ int main() {
 		if (!Check(textureImport, "Import shared texture")) return 1;
 	}
 	rhi::ResourceDesc unsupportedTexture{};
+	unsupportedTexture.contentLifetime = rhi::ContentLifetime::Transient;
 	unsupportedTexture.type = rhi::ResourceType::Texture2D;
 	unsupportedTexture.heapType = rhi::HeapType::DeviceLocal;
 	unsupportedTexture.texture.format = rhi::Format::R8G8B8A8_UNorm;
@@ -131,14 +133,14 @@ int main() {
 	if (!Check(rhi::dx12::export_shared_heap(d3d.Get(), d3Heap.Get(), heapHandle), "Export shared heap")) return 1;
 	const auto heapImport = rhi::vulkan::import_d3d12_heap(vk.Get(), heapHandle, sharedHeapDesc, vkHeap);
 	if (!Check(heapImport, "Import shared heap")) return 1;
-	auto aliasDesc = rhi::helpers::ResourceDesc::Buffer(4096, rhi::HeapType::DeviceLocal);
+	auto aliasDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 4096, rhi::HeapType::DeviceLocal);
 	rhi::ResourcePtr d3AliasA, d3AliasB, vkAliasA, vkAliasB;
 	if (!Check(d3d->CreatePlacedResource(d3Heap->GetHandle(), 0, aliasDesc, d3AliasA), "Create D3D alias A") ||
 		!Check(d3d->CreatePlacedResource(d3Heap->GetHandle(), 0, aliasDesc, d3AliasB), "Create D3D alias B") ||
 		!Check(vk->CreatePlacedResource(vkHeap->GetHandle(), 0, aliasDesc, vkAliasA), "Create Vulkan alias A") ||
 		!Check(vk->CreatePlacedResource(vkHeap->GetHandle(), 0, aliasDesc, vkAliasB), "Create Vulkan alias B")) return 1;
 
-    auto sharedDesc = rhi::helpers::ResourceDesc::Buffer(byteCount, rhi::HeapType::DeviceLocal, {}, "InteropSharedBuffer");
+    auto sharedDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, byteCount, rhi::HeapType::DeviceLocal, {}, "InteropSharedBuffer");
     sharedDesc.heapFlags = rhi::HeapFlags::Shared;
     rhi::ResourcePtr d3dA, d3dB, vkA, vkB;
     if (!Check(d3d->CreateCommittedResource(sharedDesc, d3dA), "Create shared buffer A") ||
@@ -152,8 +154,8 @@ int main() {
     }
 
     rhi::ResourcePtr upload, readback;
-    if (!Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(byteCount, rhi::HeapType::Upload), upload), "Create upload") ||
-        !Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(byteCount, rhi::HeapType::Readback), readback), "Create readback")) return 1;
+    if (!Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, byteCount, rhi::HeapType::Upload), upload), "Create upload") ||
+        !Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, byteCount, rhi::HeapType::Readback), readback), "Create readback")) return 1;
     void* mapped = nullptr;
     upload->Map(&mapped, 0, byteCount);
     if (!mapped) return 1;
@@ -214,6 +216,7 @@ int main() {
     constexpr uint32_t textureExtent = 16;
     constexpr uint32_t textureRowPitch = 256;
     rhi::ResourceDesc transferTextureDesc{};
+    transferTextureDesc.contentLifetime = rhi::ContentLifetime::Transient;
     transferTextureDesc.type = rhi::ResourceType::Texture2D;
     transferTextureDesc.heapType = rhi::HeapType::DeviceLocal;
     transferTextureDesc.heapFlags = rhi::HeapFlags::Shared;
@@ -231,8 +234,8 @@ int main() {
         if (!Check(import, "Import transfer texture")) return 1;
     }
     rhi::ResourcePtr textureUpload, textureReadback;
-    if (!Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(byteCount, rhi::HeapType::Upload), textureUpload), "Create texture upload") ||
-        !Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(byteCount, rhi::HeapType::Readback), textureReadback), "Create texture readback")) return 1;
+    if (!Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, byteCount, rhi::HeapType::Upload), textureUpload), "Create texture upload") ||
+        !Check(d3d->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, byteCount, rhi::HeapType::Readback), textureReadback), "Create texture readback")) return 1;
     textureUpload->Map(&mapped, 0, byteCount);
     std::memset(mapped, 0, byteCount);
     for (uint32_t y = 0; y < textureExtent; ++y) {

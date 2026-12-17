@@ -67,7 +67,7 @@ namespace {
 	};
 
 	rhi::Resource MakeBuffer(Context& c, uint64_t bytes, rhi::HeapType heap, rhi::ResourceFlags flags, const char* name) {
-		const auto desc = rhi::helpers::ResourceDesc::Buffer(bytes, heap, flags, name);
+		const auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, bytes, heap, flags, name);
 		rhi::ResourcePtr buffer;
 		if (!Check(c.device->CreateCommittedResource(desc, buffer), name)) return {};
 		c.keepAlive.push_back(std::move(buffer));

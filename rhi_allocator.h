@@ -154,6 +154,53 @@ namespace rhi::ma
         uint64_t budgetBytes = 0;
     };
 
+    /** \brief The blocks of one memory segment group, default and custom pools together. Dedicated (committed) allocations
+    are not blocks and are not counted. */
+    struct BlockCensus
+    {
+        uint32_t blocks = 0;
+        uint64_t blockBytes = 0;
+        uint64_t usedBytes = 0;        // what the blocks' allocations take
+        uint32_t emptyBlocks = 0;      // blocks with no allocation
+        uint64_t emptyBytes = 0;
+        uint64_t largestFreeRange = 0; // the largest free range in any block
+    };
+
+    class Allocation;
+
+    class Pool;
+
+    /** \brief One block, as Allocator::VisitBlocks reports it. */
+    struct BlockVisit
+    {
+        uint32_t vector = 0;    // the block vector's number in this visit. Blocks with the same number share a pool.
+        HeapHandle heap{};      // the block's heap: Allocation::GetHeap of every allocation in it
+        uint64_t size = 0;
+        uint64_t usedBytes = 0; // what its allocations take
+        const Pool* pool = nullptr; // null for the allocator's default pools
+        bool spillPool = false; // the block is the spill pool's (AllocationFlagSpillable)
+        bool draining = false;  // Allocator::SetDrainingBlocks chose it: new allocations avoid it, and it is freed once empty
+        double drainingSeconds = 0; // how long it has been draining without a break
+    };
+
+    /** \brief One allocation in a block, as Allocator::VisitBlocks reports it. The pointer is valid only during the call. */
+    struct BlockAllocationVisit
+    {
+        Allocation* allocation = nullptr;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+    };
+
+    /** \brief Allocator::VisitBlocks's callback: one block and its allocations. */
+    using BlockVisitor = void (*)(void* context, const BlockVisit& block, const BlockAllocationVisit* allocations, uint32_t count);
+
+    /** \brief Blocks freed by Allocator::ReleaseEmptyBlocks. */
+    struct ReleasedBlocks
+    {
+        uint32_t blocks = 0;
+        uint64_t bytes = 0;
+    };
+
     // ---------------- Forward declarations ----------------
     class Allocator; struct AllocatorVTable;
     class Pool;      struct PoolVTable;
@@ -176,6 +223,10 @@ namespace rhi::ma
         over budget. Only for allocations of heap type DeviceLocal without a custom pool. Allocation::GetPlacement
         says where it landed. */
         AllocationFlagSpillable = 0x20,
+        /** The new place of an allocation that moves so its block can be freed: its owner makes a copy and lets the old one
+        go. Only a block that already holds something and isn't draining (Allocator::SetDrainingBlocks) takes it. It fails
+        rather than open a block, make committed memory or go to system memory. Works for every pool. */
+        AllocationFlagCompaction = 0x40,
 
         AllocationFlagStrategyMinMemory = 0x00010000,
         AllocationFlagStrategyMinTime = 0x00020000,
@@ -387,14 +438,20 @@ namespace rhi::ma
         CopyRetain = 3
     };
 
-    /** heapsFreed and bytesFreed count only the blocks EndPass frees itself. A block emptied by CopyRetain is freed
-    later, when its last retained allocation goes, and is not counted here. */
+    /** heapsFreed and bytesFreed count only the blocks EndPass and FinishMove free themselves. A block emptied by
+    CopyRetain is freed later, when its last retained allocation goes, and is not counted here.
+
+    The planning figures time BeginPass's hold of each block vector's write lock, which blocks every allocation and
+    free in that vector: the longest single hold and the sum, over planningPasses BeginPass calls. */
     struct DefragmentationStats
     {
         uint64_t bytesMoved = 0;
         uint64_t bytesFreed = 0;
         uint32_t allocationsMoved = 0;
         uint32_t heapsFreed = 0;
+        uint64_t planningLockMaxMicros = 0;
+        uint64_t planningLockTotalMicros = 0;
+        uint32_t planningPasses = 0;
     };
 
     // ---------------- Virtual allocator ----------------
@@ -516,6 +573,9 @@ namespace rhi::ma
         const char* GetOwner() const noexcept;
         /// Where the memory is.
         AllocationPlacement GetPlacement() const noexcept { return m_placement; }
+        /// True while the allocation's block is draining (Allocator::SetDrainingBlocks): its owner may move it out with
+        /// AllocationFlagCompaction. Any thread; the answer can change at any time.
+        bool InDrainingBlock() const noexcept;
     protected:
         void ReleaseThis();
     private:
@@ -671,7 +731,8 @@ namespace rhi::ma
         DefragmentationMove* pMoves;
         /** rief Caller-owned array of at least `moveCount` elements, set before DefragmentationContext::EndPass().
 
-        Needed when any move uses DefragmentationMoveOperation::CopyRetain; EndPass fails with InvalidArgument and
+        Needed when any move EndPass finishes uses DefragmentationMoveOperation::CopyRetain (a move FinishMove finished
+        does not count); EndPass fails with InvalidArgument and
         changes nothing otherwise. For a CopyRetain move at index i, EndPass stores the old resource and range in
         element i. Other elements are left as they are. Dropping an element frees its range, and its block when the
         block is empty then, by the block vector's usual empty-block rule. BeginPass does not touch it.
@@ -704,6 +765,14 @@ namespace rhi::ma
         ~DefragmentationContext();
 
         rhi::Result BeginPass(DefragmentationPassMoveInfo* outInfo) noexcept;
+        /** Finishes the pass's move at index now, with operation, instead of at EndPass, so a caller can finish moves
+        one at a time as each is ready. The operations mean what they mean at EndPass. With CopyRetain, retained receives
+        the old resource and range (required then; ignored otherwise). The move then counts as finished: EndPass skips
+        it and its pRetained element, and a second FinishMove of it fails. InvalidArgument, changing nothing, for an
+        index outside the pass, a finished move, or CopyRetain without retained. */
+        rhi::Result FinishMove(DefragmentationPassMoveInfo* inOutInfo, uint32_t index, DefragmentationMoveOperation operation,
+            AllocationPtr* retained = nullptr) noexcept;
+        /** Finishes every move FinishMove has not, each with its operation, and ends the pass. */
         rhi::Result EndPass(DefragmentationPassMoveInfo* inOutInfo) noexcept;
 
         void GetStats(DefragmentationStats* s) noexcept;
@@ -799,6 +868,27 @@ namespace rhi::ma
         /** \brief For testing: caps the budget the allocator sees for a segment group (0 removes the cap), so the
         WithinBudget and spillable decisions behave as on a smaller GPU. */
         void SetBudgetLimit(MemorySegmentGroup segmentGroup, uint64_t bytes) noexcept;
+        /** \brief Fetches the device's usage and budget now. GetBudget otherwise reuses the last fetch until 30 allocator
+        operations have passed, so with no allocations it does not see a budget that changed. */
+        void RefreshBudget() noexcept;
+        /** \brief The blocks of each segment group (index 0 local, 1 non-local), default and custom pools. Any thread. */
+        void GetBlockCensus(BlockCensus census[2]) noexcept;
+        /** \brief Calls visit for each block of the segment group, default and custom pools, with the block's allocations.
+        Holds the block's vector's read lock while it lists and visits one block: allocations from the vector wait meanwhile, so
+        the callback must be short, and must not call into the allocator or free an allocation. Blocks freed while the visit runs
+        are skipped. Returns the longest hold, in microseconds. Any thread. */
+        uint64_t VisitBlocks(MemorySegmentGroup segmentGroup, BlockVisitor visit, void* context) noexcept;
+        /** \brief Frees every block of the segment group that has no allocation, in the default and custom pools, including
+        the empty block each keeps to avoid freeing and creating blocks in turn, down to each pool's minimum block count. An
+        empty block holds nothing the GPU can use. The caller makes sure no defragmentation context is open (its passes keep
+        block indices). Any thread. */
+        ReleasedBlocks ReleaseEmptyBlocks(MemorySegmentGroup segmentGroup) noexcept;
+        /** \brief Names the blocks to empty, by their heaps (BlockVisit::heap), in any pool. Exactly these drain from now on:
+        a block named before and not now takes allocations again. New allocations avoid a draining block and take it only when
+        no other block fits, before a new block is made, and it is freed as soon as it is empty. The owners of its allocations
+        move them out with AllocationFlagCompaction. A heap that is gone is ignored. Holds each pool's write lock for one pass
+        over its blocks. Any thread. */
+        void SetDrainingBlocks(const HeapHandle* heaps, uint32_t count) noexcept;
 
         AllocatorPimpl* m_Pimpl{};
 

@@ -14,8 +14,9 @@
 namespace {
 	using rhi::ma::AllocationPtr;
 
-	constexpr uint64_t kBufferBytes = 1ull << 20;
-	constexpr uint32_t kTextureSize = 512; // RGBA8: 1 MiB
+	// Over 1 MiB: up to that size an allocation may open a block over budget, so it never spills.
+	constexpr uint64_t kBufferBytes = 2ull << 20;
+	constexpr uint32_t kTextureSize = 1024; // RGBA8: 4 MiB
 
 	bool Check(rhi::Result result, const char* operation) {
 		if (rhi::IsOk(result)) {
@@ -38,7 +39,7 @@ namespace {
 		desc.flags = flags;
 		desc.heapType = heapType;
 		desc.owner = owner;
-		const auto resourceDesc = rhi::helpers::ResourceDesc::Buffer(kBufferBytes, heapType, resourceFlags, "AllocatorPlacementSmoke buffer");
+		const auto resourceDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBufferBytes, heapType, resourceFlags, "AllocatorPlacementSmoke buffer");
 		return allocator.CreateResource(&desc, &resourceDesc, 0, nullptr, out);
 	}
 
@@ -46,7 +47,7 @@ namespace {
 		rhi::ma::AllocationDesc desc{};
 		desc.flags = flags;
 		desc.owner = owner;
-		const auto resourceDesc = rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, kTextureSize, kTextureSize,
+		const auto resourceDesc = rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, kTextureSize, kTextureSize,
 			1, 1, 1, rhi::ResourceLayout::Undefined, nullptr, rhi::RF_None, "AllocatorPlacementSmoke texture");
 		return allocator.CreateResource(&desc, &resourceDesc, 0, nullptr, out);
 	}
@@ -233,6 +234,114 @@ namespace {
 		const uint32_t remaining = allocator.GetOwnerReport(nullptr, 0);
 		return Expect(remaining == 0, "the report is empty once everything is freed");
 	}
+
+	struct Blocks {
+		const rhi::ma::Pool* pool = nullptr;
+		uint32_t count = 0, draining = 0, empty = 0;
+	};
+	Blocks Count(rhi::ma::Allocator& allocator, const rhi::ma::Pool* pool) {
+		Blocks blocks{pool};
+		allocator.VisitBlocks(rhi::MemorySegmentGroup::Local, [](void* context, const rhi::ma::BlockVisit& block, const rhi::ma::BlockAllocationVisit*, uint32_t count) {
+			auto& out = *static_cast<Blocks*>(context);
+			if (block.pool != out.pool) return;
+			++out.count;
+			out.draining += block.draining;
+			out.empty += count == 0;
+		}, &blocks);
+		return blocks;
+	}
+
+	// A pool of blocks that hold four buffers each. New buffers avoid a draining block while another has room, and a compaction move
+	// takes only a hole in a block that stays.
+	bool RunDrain(rhi::ma::Allocator& allocator) {
+		rhi::ma::PoolDesc poolDesc{};
+		poolDesc.heapType = rhi::HeapType::DeviceLocal;
+		poolDesc.blockSize = 4 * kBufferBytes;
+		poolDesc.heapFlags = rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
+		rhi::ma::Pool* pool = nullptr;
+		if (!Check(allocator.CreatePool(&poolDesc, &pool), "CreatePool")) return false;
+		const auto make = [&](rhi::ma::AllocationFlags flags, AllocationPtr& out) {
+			rhi::ma::AllocationDesc desc{};
+			desc.customPool = pool;
+			desc.flags = flags;
+			const auto resourceDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBufferBytes, rhi::HeapType::DeviceLocal, rhi::RF_None, "AllocatorPlacementSmoke drain");
+			return allocator.CreateResource(&desc, &resourceDesc, 0, nullptr, out);
+		};
+		const auto same = [](const AllocationPtr& a, rhi::HeapHandle heap) { return a->GetHeap().index == heap.index && a->GetHeap().generation == heap.generation; };
+		bool ok = true;
+		{
+			std::vector<AllocationPtr> buffers(12);
+			for (auto& buffer : buffers) ok = ok && Check(make(rhi::ma::AllocationFlagNone, buffer), "pool buffer");
+			ok = ok && Expect(Count(allocator, pool).count == 3, "twelve buffers fill three blocks");
+			if (ok) {
+				// The first block keeps one buffer, the second has one hole, the third is full.
+				const auto sparse = buffers[0]->GetHeap(), other = buffers[4]->GetHeap();
+				for (int i = 1; i < 5; ++i) buffers[i].Reset();
+				allocator.SetDrainingBlocks(&sparse, 1);
+				AllocationPtr hole, fallback, moved;
+				ok = Expect(buffers[0]->InDrainingBlock() && Count(allocator, pool).draining == 1, "the named block drains") &&
+					Check(make(rhi::ma::AllocationFlagNone, hole), "buffer beside a draining block") && Expect(same(hole, other), "a new buffer avoids the draining block") &&
+					Check(make(rhi::ma::AllocationFlagNone, fallback), "buffer with only a draining block left") &&
+					Expect(same(fallback, sparse) && Count(allocator, pool).count == 3, "a draining block is used before a new one is made") &&
+					Expect(rhi::Failed(make(rhi::ma::AllocationFlagCompaction, moved)) && !moved && Count(allocator, pool).count == 3, "a move opens no block");
+				if (ok) {
+					hole.Reset();
+					fallback.Reset();
+					ok = Check(make(rhi::ma::AllocationFlagCompaction, moved), "move into a hole") && Expect(same(moved, other), "a move goes into a block that stays");
+					buffers[0].Reset();
+					ok = ok && Expect(Count(allocator, pool).count == 2, "a draining block is freed as soon as it is empty");
+					for (int i = 8; i < 12; ++i) buffers[i].Reset();
+					ok = ok && Expect(Count(allocator, pool).empty == 1, "the pool keeps an empty block");
+					AllocationPtr into;
+					ok = ok && Expect(rhi::Failed(make(rhi::ma::AllocationFlagCompaction, into)), "a move doesn't fill an empty block");
+				}
+				allocator.SetDrainingBlocks(nullptr, 0);
+				ok = ok && Expect(Count(allocator, pool).draining == 0, "no block drains once none is named");
+			}
+		}
+		pool->ReleaseThis();
+		// The default pools and the spill pool, with every committed way out closed.
+		AllocationPtr alone;
+		ok = ok && Expect(rhi::Failed(CreateTexture(allocator, rhi::ma::AllocationFlagCompaction | rhi::ma::AllocationFlagSpillable, nullptr, alone)), "a spillable move takes no system memory");
+		const auto large = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 96ull << 20, rhi::HeapType::DeviceLocal, rhi::RF_None, "AllocatorPlacementSmoke large");
+		rhi::ma::AllocationDesc desc{};
+		desc.flags = rhi::ma::AllocationFlagCompaction;
+		return ok && Expect(rhi::Failed(allocator.CreateResource(&desc, &large, 0, nullptr, alone)), "a move makes no committed memory");
+	}
+
+	// Small buffers of uneven sizes leave many free pieces that fit no request at its alignment. A hole that does fit is found
+	// behind them, in a full pool that can't grow.
+	bool RunUnevenSizes(rhi::ma::Allocator& allocator) {
+		rhi::ma::PoolDesc poolDesc{};
+		poolDesc.heapType = rhi::HeapType::DeviceLocal;
+		poolDesc.blockSize = 1ull << 20;
+		poolDesc.minBlockCount = poolDesc.maxBlockCount = 1;
+		poolDesc.heapFlags = rhi::HeapFlags::DenyRtDsTextures | rhi::HeapFlags::DenyNonRtDsTextures;
+		rhi::ma::Pool* pool = nullptr;
+		if (!Check(allocator.CreatePool(&poolDesc, &pool), "CreatePool")) return false;
+		bool ok = true;
+		{
+			const auto make = [&](uint64_t bytes, AllocationPtr& out) {
+				rhi::ma::AllocationDesc desc{};
+				desc.customPool = pool;
+				desc.flags = rhi::ma::AllocationFlagNeverAllocate;
+				const auto resourceDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, bytes, rhi::HeapType::DeviceLocal, rhi::RF_None, "AllocatorPlacementSmoke uneven");
+				return allocator.CreateResource(&desc, &resourceDesc, 0, nullptr, out);
+			};
+			std::vector<AllocationPtr> buffers;
+			for (AllocationPtr buffer; rhi::IsOk(make(buffers.size() < 2 ? 256 : 100, buffer));) buffers.push_back(std::move(buffer));
+			ok = Expect(buffers.size() > 2, "the pool takes small buffers");
+			if (ok) {
+				// The first two leave nothing beside them, so the second one's hole is as small as the next request can use.
+				AllocationPtr again;
+				const auto offset = buffers[1]->GetOffset();
+				buffers[1].Reset();
+				ok = Check(make(100, again), "a small buffer into the one hole") && Expect(again->GetOffset() == offset, "it takes the hole");
+			}
+		}
+		pool->ReleaseThis();
+		return ok;
+	}
 }
 
 int main(int argc, char** argv) {
@@ -252,7 +361,11 @@ int main(int argc, char** argv) {
 	if (!Check(rhi::ma::CreateAllocator(&allocatorDesc, &allocator), "CreateAllocator")) {
 		return 1;
 	}
-	const bool ok = Run(device.Get(), *allocator);
+	const bool drained = RunDrain(*allocator);
+	std::printf(" draining blocks: %s\n", drained ? "ok" : "FAILED");
+	std::fflush(stdout);
+	const bool uneven = RunUnevenSizes(*allocator);
+	const bool ok = Run(device.Get(), *allocator) && drained && uneven;
 	allocator->ReleaseThis();
 	device->CheckDebugMessages();
 	if (!ok) {

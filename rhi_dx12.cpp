@@ -1,11 +1,12 @@
 #include "rhi_dx12.h"
 #include "rhi_interop_dx12.h"
-#include <atlbase.h>
+// No ATL (atlbase.h): clang-cl cross toolchains lack it. ComPtr is WRL's, from rhi_dx12.h.
 #include <d3d12sdklayers.h>   // ID3D12DebugDevice + D3D12_RLDO_*
 #include <initguid.h>   // defines INITGUID
 #include <dxgidebug.h>  // DXGI live object reporting
 #include <debugapi.h>   // OutputDebugStringA
 #include <chrono>
+#include <format>
 #include <thread>
 
 #if BASICRHI_ENABLE_STREAMLINE
@@ -46,14 +47,19 @@
 #include <filesystem>
 #include <future>
 #include <deque>
+#include <map>
 #include <queue>
 #include <cstring>
 #include <charconv>
 #include <new>
 #include <atomic>
 
-#if BASICRHI_ENABLE_TRACY_GPU_PROFILING
+#if BASICRHI_ENABLE_TRACY_GPU_PROFILING || BASICRHI_ENABLE_TRACY_CPU_PROFILING
 #include <tracy/Tracy.hpp>
+#else
+#define ZoneScopedN(name) ((void)0)
+#endif
+#if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 // Tracy's D3D12 context does not expose the query allocator used by its zone
 // helper. BasicRHI needs that allocator so timestamp recording can remain
 // parallel while zone metadata is deferred until queue submission order is
@@ -484,9 +490,324 @@ namespace rhi {
 	// ---- DRED (Device Removed Extended Data) support ----
 
 	static ID3D12Device* g_dredDevice = nullptr;
+	// The device's state, for the submit log's indirect commands in the DRED report (Dx12LogQueueIndirects).
+	static Dx12Device* g_dredImpl = nullptr;
+	static void (*g_logQueueIndirects)(Dx12Device* impl) noexcept = nullptr;
 	// Device removal is observed from several queue/device polling paths. Keep
 	// the report single-writer so concurrent threads cannot interleave copies.
 	static std::atomic_uint32_t g_dredReportState{ 0 }; // 0=ready, 1=writing, 2=written
+
+	// ---- Crash markers ----
+	// DeviceCreateInfo::enableCrashMarkers: each recording of a list gets a slot pair of a system-memory buffer, and writes into it
+	// with WriteBufferImmediate the id of the marker the GPU began (top of pipe) and the last it finished (bottom of pipe), at its
+	// begin and end and at every debug label. A submission stamps the slots of the recordings it carries. The buffer stays
+	// readable after a removal, so the report names, per queue, the first submitted recording that did not finish and the label it
+	// stopped after, when DRED gives nothing (AMD's driver reports no breadcrumbs). A slot is per recording, not per list, because
+	// a list may be reset while its last submission still runs. A slot stays its recording's while the list may still submit it
+	// (kept lists are submitted again for many frames); the list's next reset or its destruction frees it, and freed slots are
+	// taken oldest first. As the Vulkan backend's crash markers.
+	struct Dx12CrashMarkers {
+		static constexpr uint32_t kSlots = 16384;       // recordings remembered at once
+		static constexpr uint32_t kSlotMarkers = 4096;  // the markers a recording remembers
+		struct Slot {
+			const char* name = nullptr;
+			std::vector<std::pair<uint32_t, const char*>> markers;
+			uint32_t endId = 0;       // its "command list end" marker; 0 while it records
+			uint64_t submitSeq = 0;   // the last submission that carried it; 0 if none did
+			std::chrono::steady_clock::time_point submitted{};  // when it was last submitted
+			std::chrono::steady_clock::time_point recorded{};   // when it began recording
+			int queueKind = -1;
+			ID3D12CommandQueue* queue = nullptr;
+			bool live = false;        // its list may still submit it
+			D3D12_COMMAND_LIST_TYPE type{};
+		};
+		std::atomic<bool> enabled{ false };
+		std::once_flag created;
+		Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+		D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
+		volatile uint32_t* mapped = nullptr;  // kSlots pairs of { begun, finished }
+		std::mutex mutex;  // guards everything below
+		std::deque<uint32_t> freeSlots;  // oldest freed first
+		uint64_t recordings = 0;
+		uint64_t forcedReuse = 0;  // slots taken from a live recording because none was free
+		uint64_t nextSubmit = 1;
+		uint32_t nextId = 1;
+		std::unordered_set<std::string> names;  // interned, so the pointers below stay valid
+		std::vector<Slot> slots;
+	};
+	static Dx12CrashMarkers g_dx12Markers;
+
+	/** @brief Makes the marker buffer once, in system memory the CPU reads back (a custom heap, write-back, L0). */
+	static bool Dx12EnsureCrashMarkers(ID3D12Device* a_device) noexcept {
+		std::call_once(g_dx12Markers.created, [&] {
+			if (!a_device) return;
+			D3D12_HEAP_PROPERTIES heap{};
+			heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+			heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+			heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+			D3D12_RESOURCE_DESC desc{};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			desc.Width = Dx12CrashMarkers::kSlots * 2 * sizeof(uint32_t);
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.SampleDesc.Count = 1;
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+			if (FAILED(a_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)))) {
+				spdlog::warn("D3D12 crash markers: the marker buffer could not be made; markers are off");
+				return;
+			}
+			void* mapped = nullptr;
+			if (FAILED(buffer->Map(0, nullptr, &mapped)) || !mapped) {
+				spdlog::warn("D3D12 crash markers: the marker buffer could not be mapped; markers are off");
+				return;
+			}
+			std::memset(mapped, 0, static_cast<size_t>(desc.Width));
+			buffer->SetName(L"BasicRHI crash markers");
+			try {
+				const std::lock_guard lock(g_dx12Markers.mutex);
+				g_dx12Markers.slots.resize(Dx12CrashMarkers::kSlots);
+				for (uint32_t slot = 0; slot < Dx12CrashMarkers::kSlots; ++slot)
+					g_dx12Markers.freeSlots.push_back(slot);
+			} catch (...) {
+				spdlog::warn("D3D12 crash markers: no memory for the slots; markers are off");
+				return;
+			}
+			g_dx12Markers.buffer = buffer;
+			g_dx12Markers.gpu = buffer->GetGPUVirtualAddress();
+			g_dx12Markers.mapped = static_cast<volatile uint32_t*>(mapped);
+			spdlog::info("D3D12 crash markers on: {} recording slots", Dx12CrashMarkers::kSlots);
+		});
+		return g_dx12Markers.mapped != nullptr;
+	}
+
+	/** @brief The list's recording no longer submits (caller holds the mutex): its slot goes to the back of the free slots. */
+	static void Dx12FreeCrashMarkerSlot(Dx12CommandList& a_list) {
+		auto& markers = g_dx12Markers;
+		if (a_list.crashMarkerSlot == UINT32_MAX)
+			return;
+		auto& own = markers.slots[a_list.crashMarkerSlot];
+		if (own.live) {
+			own.live = false;
+			markers.freeSlots.push_back(a_list.crashMarkerSlot);
+		}
+		a_list.crashMarkerSlot = UINT32_MAX;
+	}
+
+	/** @brief Gives the list's recording a slot of its own (caller holds the mutex): the oldest free slot, its pair zeroed. */
+	static void Dx12TakeCrashMarkerSlot(Dx12CommandList& a_list) {
+		auto& markers = g_dx12Markers;
+		Dx12FreeCrashMarkerSlot(a_list);
+		uint32_t slot = 0;
+		if (!markers.freeSlots.empty()) {
+			slot = markers.freeSlots.front();
+			markers.freeSlots.pop_front();
+		} else {
+			slot = static_cast<uint32_t>(markers.recordings % Dx12CrashMarkers::kSlots);
+			++markers.forcedReuse;
+		}
+		++markers.recordings;
+		auto& own = markers.slots[slot];
+		own.name = nullptr;
+		own.markers.clear();
+		own.endId = 0;
+		own.submitSeq = 0;
+		own.queueKind = -1;
+		own.queue = nullptr;
+		own.live = true;
+		own.recorded = std::chrono::steady_clock::now();
+		own.type = a_list.type;
+		markers.mapped[slot * 2] = 0;
+		markers.mapped[slot * 2 + 1] = 0;
+		a_list.crashMarkerSlot = slot;
+	}
+
+	/** @brief Writes a marker into the list: its recording's slot pair gets the begun (top of pipe) and finished (bottom of pipe) id. */
+	static void Dx12WriteCrashMarker(Dx12CommandList& a_list, std::string_view a_name, bool a_end = false) noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.enabled.load(std::memory_order_relaxed) || !a_list.cl || a_list.bundle || !a_list.dev || !a_list.dev->pNativeDevice)
+			return;
+		if (!Dx12EnsureCrashMarkers(a_list.dev->pNativeDevice.Get()))
+			return;
+		try {
+			uint32_t id = 0;
+			{
+				const std::lock_guard lock(markers.mutex);
+				if (a_list.crashMarkerSlot == UINT32_MAX)
+					Dx12TakeCrashMarkerSlot(a_list);
+				id = markers.nextId++;
+				if (id == 0) id = markers.nextId++;
+				const char* stored = markers.names.emplace(a_name.empty() ? std::string_view("(unnamed)") : a_name).first->c_str();
+				auto& own = markers.slots[a_list.crashMarkerSlot];
+				if (own.markers.size() < Dx12CrashMarkers::kSlotMarkers) own.markers.emplace_back(id, stored);
+				if (a_end) {
+					own.endId = id;
+					own.name = markers.names.emplace(a_list.debugName).first->c_str();
+				}
+			}
+			const D3D12_GPU_VIRTUAL_ADDRESS pair = markers.gpu + uint64_t(a_list.crashMarkerSlot) * 2 * sizeof(uint32_t);
+			const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = { { pair, id }, { pair + sizeof(uint32_t), id } };
+			const D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2] = { D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT };
+			a_list.cl->WriteBufferImmediate(2, params, modes);
+		} catch (...) {
+		}
+	}
+
+	/** @brief A list begins a recording: it takes a new slot, so a submission of its last recording that still runs keeps its own. */
+	static void Dx12BeginCrashMarkerRecording(Dx12CommandList& a_list) noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped || a_list.bundle)
+			return;
+		try {
+			const std::lock_guard lock(markers.mutex);
+			Dx12TakeCrashMarkerSlot(a_list);
+		} catch (...) {
+		}
+	}
+
+	/** @brief A list is destroyed: its recording's slot is free again. */
+	static void Dx12ReleaseCrashMarkerSlot(Dx12CommandList& a_list) noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped)
+			return;
+		try {
+			const std::lock_guard lock(markers.mutex);
+			Dx12FreeCrashMarkerSlot(a_list);
+		} catch (...) {
+		}
+	}
+
+	/** @brief A submission to a queue of the given kind carries these recordings: their slots get its sequence number. */
+	static void Dx12StampCrashMarkerSubmit(Span<CommandList> a_lists, int a_queueKind, ID3D12CommandQueue* a_queue) noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped)
+			return;
+		try {
+			const std::lock_guard lock(markers.mutex);
+			const uint64_t seq = markers.nextSubmit++;
+			for (auto& list : a_lists) {
+				auto* state = dx12_detail::CL(&list);
+				if (!state || state->crashMarkerSlot == UINT32_MAX)
+					continue;
+				auto& own = markers.slots[state->crashMarkerSlot];
+				// A recording submitted again: its last execution is done (a list is never pending twice), so its pair starts over.
+				if (own.submitSeq != 0) {
+					markers.mapped[state->crashMarkerSlot * 2] = 0;
+					markers.mapped[state->crashMarkerSlot * 2 + 1] = 0;
+				}
+				own.submitSeq = seq;
+				own.submitted = std::chrono::steady_clock::now();
+				own.queueKind = a_queueKind;
+				own.queue = a_queue;
+			}
+		} catch (...) {
+		}
+	}
+
+	// Guards Dx12Timeline::queueRefs: queues submit on their own threads.
+	static std::mutex g_dx12TimelineRefMutex;
+
+	/** @brief A queue's debug name, for the report. */
+	static std::string Dx12QueueName(ID3D12CommandQueue* a_queue) {
+		if (!a_queue) return "(none)";
+		wchar_t wide[128]{};
+		UINT bytes = sizeof(wide) - sizeof(wchar_t);
+		if (FAILED(a_queue->GetPrivateData(WKPDID_D3DDebugObjectNameW, &bytes, wide)))
+			return std::format("queue {}", static_cast<void*>(a_queue));
+		std::string name;
+		for (const wchar_t* c = wide; *c; ++c) name += static_cast<char>(*c < 128 ? *c : '?');
+		return name;
+	}
+
+	/**
+	 * @brief At a removal: per queue, the newest submission whose recording finished and the submitted recordings that did not, in
+	 * submission order, with their markers. A value in a slot older than its recording's first marker was written by another
+	 * recording that once held the slot (counted, not printed).
+	 */
+	static void Dx12DumpCrashMarkers() noexcept {
+		auto& markers = g_dx12Markers;
+		if (!markers.mapped)
+			return;
+		try {
+			const std::lock_guard lock(markers.mutex);
+			struct Entry {
+				uint32_t slot;
+				uint32_t begun;
+				uint32_t finished;
+			};
+			struct QueueState {
+				uint64_t lastDone = 0;
+				std::chrono::steady_clock::time_point lastDoneAt{};
+				std::vector<Entry> unfinished;
+			};
+			std::map<ID3D12CommandQueue*, QueueState> queues;
+			const auto now = std::chrono::steady_clock::now();
+			uint32_t done = 0, foreign = 0;
+			for (uint32_t slot = 0; slot < Dx12CrashMarkers::kSlots; ++slot) {
+				const auto& own = markers.slots[slot];
+				if (own.submitSeq == 0 || own.markers.empty())
+					continue;
+				const uint32_t begun = markers.mapped[slot * 2];
+				const uint32_t finished = markers.mapped[slot * 2 + 1];
+				auto& queue = queues[own.queue];
+				if (own.endId != 0 && finished == own.endId) {
+					++done;
+					if (own.submitSeq > queue.lastDone) {
+						queue.lastDone = own.submitSeq;
+						queue.lastDoneAt = own.submitted;
+					}
+					continue;
+				}
+				const uint32_t first = own.markers.front().first;
+				if ((begun != 0 && begun < first) || (finished != 0 && finished < first)) {
+					++foreign;
+					continue;
+				}
+				queue.unfinished.push_back({ slot, begun, finished });
+			}
+			spdlog::error("D3D12 crash markers: {} recordings made ({} took a live slot), {} submitted ones in the slots finished, {} slots hold another "
+						  "recording's marker",
+				markers.recordings, markers.forcedReuse, done, foreign);
+			const auto nameOf = [&](const Dx12CrashMarkers::Slot& a_own, uint32_t a_id) -> const char* {
+				if (a_id == 0) return "(none)";
+				const auto found = std::lower_bound(a_own.markers.begin(), a_own.markers.end(), a_id, [](const auto& a, uint32_t b) { return a.first < b; });
+				return found != a_own.markers.end() && found->first == a_id ? found->second : "(not this recording's)";
+			};
+			for (auto& [queuePtr, queue] : queues) {
+				std::sort(queue.unfinished.begin(), queue.unfinished.end(),
+					[&](const Entry& a, const Entry& b) { return markers.slots[a.slot].submitSeq < markers.slots[b.slot].submitSeq; });
+				spdlog::error("D3D12 crash markers: queue '{}': newest finished submission #{} (submitted {:.1f} ms before this report), {} submitted "
+							  "recordings unfinished",
+					Dx12QueueName(queuePtr), queue.lastDone, std::chrono::duration<double, std::milli>(now - queue.lastDoneAt).count(), queue.unfinished.size());
+				uint32_t unstarted = 0;
+				for (const auto& entry : queue.unfinished) {
+					const auto& own = markers.slots[entry.slot];
+					const bool started = entry.begun != 0 || entry.finished != 0;
+					if (!started && unstarted++ >= 6)
+						continue;
+					const auto ago = [&](std::chrono::steady_clock::time_point a_at) { return std::chrono::duration<double, std::milli>(now - a_at).count(); };
+					spdlog::error("D3D12 crash markers:  submission #{} list '{}': {}; began #{} '{}', finished #{} '{}' ({} markers; submitted {:.1f} ms "
+								  "and recorded {:.1f} ms before this report)",
+						own.submitSeq, own.name ? own.name : "", started ? "STARTED, NOT FINISHED" : "not started", entry.begun, nameOf(own, entry.begun),
+						entry.finished, nameOf(own, entry.finished), own.markers.size(), ago(own.submitted), ago(own.recorded));
+					const auto at = [&](uint32_t id) {
+						return static_cast<size_t>(std::lower_bound(own.markers.begin(), own.markers.end(), id, [](const auto& a, uint32_t b) { return a.first < b; }) - own.markers.begin());
+					};
+					// A started recording: the markers around where it stopped. An unstarted one: its first markers.
+					const size_t from = started ? at((std::min)(entry.begun, entry.finished)) : 0;
+					const size_t to = started ? (std::min)(own.markers.size(), at((std::max)(entry.begun, entry.finished)) + 6) : (std::min)(own.markers.size(), size_t(8));
+					for (size_t i = from >= 6 ? from - 6 : 0; i < to && i < from + 96; ++i)
+						spdlog::error("D3D12 crash markers:    #{} '{}'{}", own.markers[i].first, own.markers[i].second ? own.markers[i].second : "",
+							own.markers[i].first == entry.begun && own.markers[i].first == entry.finished ? " <- began, finished" :
+							own.markers[i].first == entry.begun                                         ? " <- began" :
+							own.markers[i].first == entry.finished                                      ? " <- finished" :
+																										  "");
+				}
+			}
+		} catch (...) {
+		}
+	}
 
 	static const char* BreadcrumbOpToString(D3D12_AUTO_BREADCRUMB_OP op) noexcept {
 		switch (op) {
@@ -655,7 +976,10 @@ namespace rhi {
 		return result;
 	}
 
-	static bool Dx12IsUsableHardwareAdapter(IDXGIAdapter1* adapter) noexcept {
+	// A hardware adapter with a feature level 12_0 device. With a_enhancedBarriers, also enhanced barriers: this backend records
+	// ID3D12GraphicsCommandList7::Barrier only, with no ResourceBarrier path, so an adapter without them is no candidate when
+	// BasicRHI picks one. The adapter a host names is taken without that check, and MissingRequiredFeatures names what it lacks.
+	static bool Dx12IsUsableHardwareAdapter(IDXGIAdapter1* adapter, bool a_enhancedBarriers = true) noexcept {
 		if (!adapter) {
 			return false;
 		}
@@ -669,11 +993,10 @@ namespace rhi {
 		if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
 			return false;
 		}
+		if (!a_enhancedBarriers) {
+			return true;
+		}
 
-		// This backend records ID3D12GraphicsCommandList7::Barrier exclusively; there is
-		// no legacy ResourceBarrier fallback.  Accepting a feature-level-12 adapter that
-		// lacks enhanced barriers creates command lists which compile but are rejected at
-		// execution, leaving uploads and render targets inaccessible.
 		D3D12_FEATURE_DATA_D3D12_OPTIONS12 options12{};
 		return SUCCEEDED(device->CheckFeatureSupport(
 			D3D12_FEATURE_D3D12_OPTIONS12,
@@ -742,7 +1065,7 @@ namespace rhi {
 		luid.HighPart = static_cast<LONG>((encodedLuid >> 32u) & 0xffffffffull);
 		ComPtr<IDXGIAdapter4> adapter4;
 		if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter4))) && adapter4 &&
-			Dx12IsUsableHardwareAdapter(adapter4.Get())) {
+			Dx12IsUsableHardwareAdapter(adapter4.Get(), false)) {
 			adapter4.As(&selected);
 		}
 		return selected;
@@ -796,6 +1119,7 @@ namespace rhi {
 		}
 
 		spdlog::error("======== DEVICE REMOVED (reason 0x{:08X}) – DRED Report ========", static_cast<unsigned>(reason));
+		Dx12DumpCrashMarkers();
 		// The host's loss callback once the report is logged, however it ends.
 		struct NotifyOnExit {
 			HRESULT reason;
@@ -942,6 +1266,7 @@ namespace rhi {
 		spdlog::default_logger()->flush();
 
 		Dx12LogInfoQueueMessagesSince(g_dredDevice, 0, 256);
+		if (g_logQueueIndirects) g_logQueueIndirects(g_dredImpl);
 
 		spdlog::error("======== END DRED Report ========");
 		g_dredReportState.store(2, std::memory_order_release);
@@ -1474,12 +1799,17 @@ namespace rhi {
 				const std::lock_guard keysLock(state.keysMutex);
 				stored = state.keys.contains(key);
 			}
+			using Clock = std::chrono::steady_clock;
+			const auto since = [](Clock::time_point start) {
+				return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+			};
+			const auto start = Clock::now();
 			if (stored) {
 				D3D12_PIPELINE_STATE_STREAM_DESC loadStream = stream;
 				const std::lock_guard stripe(state.keyStripes[key % state.keyStripes.size()]);
 				// A description that differs from the stored one under the same key fails here and is compiled below.
 				if (SUCCEEDED(state.library->LoadPipeline(name, &loadStream, IID_PPV_ARGS(&pso)))) {
-					++state.counters.hits;
+					state.counters.Count(true, since(start));
 					return S_OK;
 				}
 			}
@@ -1487,7 +1817,7 @@ namespace rhi {
 			if (FAILED(hr)) {
 				return hr;
 			}
-			++state.counters.misses;
+			state.counters.Count(false, since(start));
 			if (stored) {
 				return S_OK;
 			}
@@ -1595,42 +1925,51 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			auto& state = impl->pipelineCache;
-			const std::unique_lock lock(state.mutex);
-			if (!state.library) {
-				return Result::Ok;
-			}
-			const uint64_t added = state.counters.added.exchange(0);
-			if (added == 0) {
-				return Result::Ok;
-			}
+			// One save at a time; the file write runs after the exclusive lock is dropped, so pipeline creation waits only for
+			// the serialization.
+			const std::lock_guard saveLock(state.saveMutex);
+			std::vector<uint8_t> data;
+			std::string path;
+			detail::PipelineCacheIdentity identity{};
+			uint64_t added = 0;
 			try {
+				const std::unique_lock lock(state.mutex);
+				if (!state.library) {
+					return Result::Ok;
+				}
+				added = state.counters.added.exchange(0);
+				if (added == 0) {
+					return Result::Ok;
+				}
 				// Stores take the shared lock, so the keys and the library are consistent here.
 				const uint64_t keyCount = state.keys.size();
 				const size_t libraryOffset = sizeof(keyCount) + static_cast<size_t>(keyCount) * sizeof(uint64_t);
-				std::vector<uint8_t> data(libraryOffset + state.library->GetSerializedSize());
+				data.resize(libraryOffset + state.library->GetSerializedSize());
 				std::memcpy(data.data(), &keyCount, sizeof(keyCount));
 				size_t keyOffset = sizeof(keyCount);
 				for (const uint64_t key : state.keys) {
 					std::memcpy(data.data() + keyOffset, &key, sizeof(key));
 					keyOffset += sizeof(key);
 				}
-				HRESULT hr = state.library->Serialize(data.data() + libraryOffset, data.size() - libraryOffset);
-				Result written = ToRHI(hr);
-				if (SUCCEEDED(hr)) {
-					written = detail::WritePipelineCacheFile(state.path.c_str(), state.identity, data.data(), data.size());
-				}
-				if (written != Result::Ok) {
+				if (const HRESULT hr = state.library->Serialize(data.data() + libraryOffset, data.size() - libraryOffset); FAILED(hr)) {
 					state.counters.added += added;
-					spdlog::warn("DX12 pipeline cache '{}': save failed", state.path);
-					return written;
+					spdlog::warn("DX12 pipeline cache '{}': Serialize failed (hr=0x{:08X})", state.path, static_cast<uint32_t>(hr));
+					return ToRHI(hr);
 				}
-				state.counters.savedBytes = data.size();
-				++state.counters.saves;
-				return Result::Ok;
+				path = state.path;
+				identity = state.identity;
 			} catch (...) {
 				state.counters.added += added;
 				RHI_FAIL(Result::OutOfMemory);
 			}
+			if (const Result written = detail::WritePipelineCacheFile(path.c_str(), identity, data.data(), data.size()); written != Result::Ok) {
+				state.counters.added += added;
+				spdlog::warn("DX12 pipeline cache '{}': save failed", path);
+				return written;
+			}
+			state.counters.savedBytes = data.size();
+			++state.counters.saves;
+			return Result::Ok;
 		}
 
 		static Result d_openPipelineCache(Device* d, const char* path) noexcept {
@@ -1982,14 +2321,173 @@ namespace rhi {
 			return Result::Ok;
 		}
 
+		// ---- Kept list check (BASICRHI_KEPT_LIST_CHECK) ----
+		// A list submitted again without a reset runs what its recording baked in: the native resources its handles named then, the
+		// render target and depth descriptors it copied, and the heap slots it reads. The graph host's thread notes them while it
+		// records (its inline late lists, the ones ORG keeps). A stall or lost-device report then compares the stuck submission's kept
+		// lists with what happened since each was closed: resources freed, handles naming other resources, resources placed over the
+		// same heap bytes, and slots written again. Nothing is compared at submission, which would change the submission's timing.
+
+		static int Dx12KeptListCheckMode() noexcept {
+			static const int mode = [] {
+				char value[16]{};
+				const DWORD n = GetEnvironmentVariableA("BASICRHI_KEPT_LIST_CHECK", value, sizeof(value));
+				if (n && n < sizeof(value))
+					return std::atoi(value);
+				// Also BASICRHI_DX12_SUBMIT_LOG=1k (the submit log with the check), for test labs whose schema lacks the switch.
+				const DWORD m = GetEnvironmentVariableA("BASICRHI_DX12_SUBMIT_LOG", value, sizeof(value));
+				return m && m < sizeof(value) && value[0] == '1' && std::strchr(value, 'k') ? 1 : 0;
+			}();
+			return mode;
+		}
+
+		struct Dx12KeptCheckState {
+			struct Placement {
+				ID3D12Heap* heap = nullptr;
+				uint64_t offset = 0, size = 0, seq = 0;
+				ID3D12Resource* res = nullptr;
+				std::string name;
+			};
+			struct Freed {
+				ResourceHandle handle{};
+				ID3D12Resource* res = nullptr;
+				uint64_t seq = 0;
+				std::string name;
+			};
+			struct Slot {
+				uint64_t seq = 0;
+				ID3D12Resource* res = nullptr;
+				const char* kind = "";
+			};
+			// Every event bumps it. A list closed at count c sees the events numbered above c.
+			std::atomic<uint64_t> seq{ 1 };
+			// The numbers of the last placement or free, and of the last slot write: a check skips what has not moved.
+			std::atomic<uint64_t> resourceSeq{ 0 }, slotSeq{ 0 };
+			std::mutex mutex;
+			std::deque<Placement> placements;  // the last kKept placements
+			std::deque<Freed> freed;           // the last kKept frees
+			std::unordered_map<SIZE_T, Slot> slots;  // by descriptor CPU address
+			static constexpr size_t kKept = 16384;
+		};
+		// The threads that recorded a list later submitted again without a reset. The check notes only lists recorded on them: ORG
+		// records its kept lists on a few threads. Noting every list would slow the recording workers enough to change the timing.
+		// A thread is learned at the first resubmission of a list it recorded, so its later recordings are noted.
+		static constexpr size_t kDx12KeptThreads = 32;
+		static std::atomic<DWORD> g_dx12KeptThreads[kDx12KeptThreads]{};
+		static bool Dx12KeptNotes() noexcept {
+			if (Dx12KeptListCheckMode() <= 0)
+				return false;
+			const DWORD self = GetCurrentThreadId();
+			for (const auto& thread : g_dx12KeptThreads)
+				if (thread.load(std::memory_order_relaxed) == self)
+					return true;
+			return false;
+		}
+		static void Dx12KeptLearnThread(DWORD a_thread) noexcept {
+			if (!a_thread)
+				return;
+			for (auto& thread : g_dx12KeptThreads) {
+				DWORD expected = thread.load(std::memory_order_relaxed);
+				if (expected == a_thread)
+					return;
+				if (expected == 0 && thread.compare_exchange_strong(expected, a_thread, std::memory_order_relaxed)) {
+					spdlog::info("BasicRHI kept list check: noting the lists recorded on thread {}", a_thread);
+					return;
+				}
+				if (expected == a_thread)
+					return;
+			}
+		}
+
+		static Dx12KeptCheckState& Dx12KeptCheck() noexcept {
+			static Dx12KeptCheckState state;
+			return state;
+		}
+
+		static std::string Dx12KeptName(ID3D12Object* a_object) noexcept {
+			if (!a_object)
+				return "(null)";
+			wchar_t name[128]{};
+			UINT size = sizeof(name) - sizeof(wchar_t);
+			if (FAILED(a_object->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name)) || size == 0)
+				return "(unnamed)";
+			std::string out;
+			for (const wchar_t* c = name; *c; ++c)
+				out.push_back(*c < 128 ? static_cast<char>(*c) : '?');
+			return out;
+		}
+
+		static std::string Dx12KeptResourceName(const Dx12Resource& a_resource) noexcept {
+			try {
+				if (a_resource.packed)
+					return a_resource.name.empty() ? std::string("(packed, unnamed)") : a_resource.name;
+			} catch (...) {
+			}
+			return Dx12KeptName(a_resource.res.Get());
+		}
+
+		/** @brief Notes a resource placed in a heap (or packed into one) at [offset, offset + size). */
+		static void Dx12KeptNotePlacement(Dx12Resource& a_resource, ID3D12Heap* a_heap, uint64_t a_offset, uint64_t a_size) noexcept {
+			a_resource.placedHeap = a_heap;
+			a_resource.placedOffset = a_offset;
+			a_resource.placedSize = a_size;
+			if (Dx12KeptListCheckMode() <= 0)
+				return;
+			auto& check = Dx12KeptCheck();
+			try {
+				std::lock_guard lock(check.mutex);
+				const uint64_t at = check.seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+				check.placements.push_back({ a_heap, a_offset, a_size, at, a_resource.res.Get(), Dx12KeptResourceName(a_resource) });
+				check.resourceSeq.store(at, std::memory_order_release);
+				if (check.placements.size() > Dx12KeptCheckState::kKept)
+					check.placements.pop_front();
+			} catch (...) {
+			}
+		}
+
+		/** @brief Notes a resource freed (its handle goes). */
+		static void Dx12KeptNoteFreed(Dx12Device* a_impl, ResourceHandle a_handle) noexcept {
+			if (Dx12KeptListCheckMode() <= 0 || !a_impl)
+				return;
+			auto* resource = a_impl->resources.get(a_handle);
+			if (!resource)
+				return;
+			auto& check = Dx12KeptCheck();
+			try {
+				std::lock_guard lock(check.mutex);
+				const uint64_t at = check.seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+				check.freed.push_back({ a_handle, resource->res.Get(), at, Dx12KeptResourceName(*resource) });
+				check.resourceSeq.store(at, std::memory_order_release);
+				if (check.freed.size() > Dx12KeptCheckState::kKept)
+					check.freed.pop_front();
+			} catch (...) {
+			}
+		}
+
+		/** @brief Notes a descriptor written at a CPU address (a view made, or descriptors copied there). */
+		static void Dx12KeptNoteSlot(SIZE_T a_cpu, ID3D12Resource* a_resource, const char* a_kind) noexcept {
+			if (Dx12KeptListCheckMode() <= 0)
+				return;
+			auto& check = Dx12KeptCheck();
+			try {
+				std::lock_guard lock(check.mutex);
+				const uint64_t at = check.seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+				check.slots[a_cpu] = { at, a_resource, a_kind };
+				check.slotSeq.store(at, std::memory_order_release);
+			} catch (...) {
+			}
+		}
+
 		static void Dx12ReleaseViewRef(Dx12Device* impl, ResourceHandle handle) noexcept;
 		static void d_destroyBuffer(DeviceDeletionContext* d, ResourceHandle h) noexcept
 		{
+			Dx12KeptNoteFreed(dx12_detail::Dev(d), h);
 			Dx12ReleaseViewRef(dx12_detail::Dev(d), h);
 			dx12_detail::Dev(d)->resources.free(h);
 		}
 		static void d_destroyTexture(DeviceDeletionContext* d, ResourceHandle h) noexcept
 		{
+			Dx12KeptNoteFreed(dx12_detail::Dev(d), h);
 			dx12_detail::Dev(d)->resources.free(h);
 		}
 		static void d_destroySampler(DeviceDeletionContext* d, SamplerHandle h) noexcept
@@ -2244,6 +2742,8 @@ namespace rhi {
 				return;
 			}
 			auto* impl = dx12_detail::Dev(d);
+			if (auto* state = impl->commandLists.get(p->GetHandle()))
+				Dx12ReleaseCrashMarkerSlot(*state);
 			impl->commandLists.free(p->GetHandle());
 			p->Reset();
 		}
@@ -3045,6 +3545,44 @@ namespace rhi {
 			return D3D_SHADER_MODEL_6_0;
 		}
 
+		// What BasicRHI's D3D12 backend cannot run without, past device creation (feature level 12_0 and ID3D12Device10):
+		// - enhanced barriers: every barrier is recorded with ID3D12GraphicsCommandList7::Barrier, with no ResourceBarrier path.
+		// - Shader Model 6.6 and resource binding tier 3: every root signature indexes the descriptor heaps directly
+		//   (CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), and the shaders read ResourceDescriptorHeap and SamplerDescriptorHeap.
+		// The host's requirements add Int64ShaderOps. Depth clip off is core D3D12.
+		static Result d_missingRequiredFeatures(const Device* d, const DeviceRequirements& requirements, std::vector<std::string>& out) noexcept
+		{
+			auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr;
+			if (!impl || !impl->pNativeDevice) RHI_FAIL(Result::InvalidArgument);
+			try {
+				ID3D12Device* dev = impl->pNativeDevice.Get();
+				D3D12_FEATURE_DATA_D3D12_OPTIONS opt0{};
+				D3D12_FEATURE_DATA_D3D12_OPTIONS1 opt1{};
+				D3D12_FEATURE_DATA_D3D12_OPTIONS12 opt12{};
+				(void)dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opt0, sizeof(opt0));
+				(void)dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opt1, sizeof(opt1));
+				(void)dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &opt12, sizeof(opt12));
+				const D3D_SHADER_MODEL model = getHighestShaderModel(dev);
+				std::string checks;
+				const auto check = [&](bool present, std::string name) {
+					checks += std::format("{}{} {}", checks.empty() ? "" : ", ", name, present ? "yes" : "MISSING");
+					if (!present) out.push_back(std::move(name));
+				};
+				check(opt12.EnhancedBarriersSupported != FALSE, "enhanced barriers");
+				check(model >= D3D_SHADER_MODEL_6_6, model >= D3D_SHADER_MODEL_6_6 ? std::string("Shader Model 6.6") :
+					std::format("Shader Model 6.6 (the driver reports {}.{})", static_cast<uint32_t>(model) >> 4, static_cast<uint32_t>(model) & 0xF));
+				check(opt0.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3, opt0.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3
+					? std::string("resource binding tier 3") : std::format("resource binding tier 3 (the device has tier {})", static_cast<int>(opt0.ResourceBindingTier)));
+				if (requirements.int64ShaderOps) check(opt1.Int64ShaderOps != FALSE, "64-bit integer shader operations (Int64ShaderOps)");
+				DXGI_ADAPTER_DESC1 adapterDesc{};
+				if (impl->adapter) impl->adapter->GetDesc1(&adapterDesc);
+				spdlog::info("D3D12 required features on '{}': {}", Dx12WideToUtf8(adapterDesc.Description), checks);
+				return Result::Ok;
+			} catch (...) {
+				RHI_FAIL(Result::OutOfMemory);
+			}
+		}
+
 		template<class T>
 		concept HasPerPrimitiveVrs = requires(T t) { t.PerPrimitiveShadingRateSupportedWithViewportIndexing; };
 
@@ -3231,9 +3769,7 @@ namespace rhi {
 					if (h->structVersion >= 2) {
 						// D3D12's shader-visible heap limits: 1,000,000 CBV/SRV/UAV descriptors on every resource binding tier (tier 3 allows more, the
 						// preferred capacity is this) and D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE samplers.
-						// The buffer view refs' region sits past this capacity in the same heap (rhi_shader_abi.h), so the device reports its
-						// slots fewer: a heap of the full capacity plus the region stays within the limit (NVIDIA refuses one above it).
-						out->maxShaderVisibleResourceDescriptors = 1000000u - BUFFER_VIEW_REF_SLOTS;
+						out->maxShaderVisibleResourceDescriptors = 1000000u;
 						out->maxShaderVisibleSamplerDescriptors = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
 					}
 				} break;
@@ -3353,6 +3889,11 @@ namespace rhi {
 					auto* out = reinterpret_cast<ResourceAllocationFeatureInfo*>(h);
 
 					out->gpuUploadHeapSupported = gpuUploadHeapSupported;
+					// A GPU upload heap is video memory the CPU can map, all of it (D3D12 needs resizable BAR for it).
+					out->gpuUploadHeapBytes = 0;
+					DXGI_ADAPTER_DESC3 adapterDesc{};
+					if (gpuUploadHeapSupported && impl->adapter && SUCCEEDED(impl->adapter->GetDesc3(&adapterDesc)))
+						out->gpuUploadHeapBytes = adapterDesc.DedicatedVideoMemory;
 					out->tightAlignmentSupported = tightAlignmentSupported;
 					out->createNotZeroedHeapSupported = createNotZeroedSupported;
 					// Small buffers are packed when placed (Dx12Packs), so the allocator places them like any other resource. A committed
@@ -3361,12 +3902,13 @@ namespace rhi {
 					static std::atomic_flag logged;
 					if (!logged.test_and_set()) {
 						if (impl->packSmallBuffers)
-							spdlog::info("DX12 resource allocation: tight alignment {}, GPU upload heaps {}; buffers up to {} KiB are packed at {}-byte starts",
+							spdlog::info("DX12 resource allocation: tight alignment {}, GPU upload heaps {} ({} MB); buffers up to {} KiB are packed at {}-byte starts",
 								tightAlignmentSupported ? "supported" : "not supported", gpuUploadHeapSupported ? "supported" : "not supported",
-								kPackedBufferMaxBytes / 1024, kPackedBufferAlignment);
+								out->gpuUploadHeapBytes >> 20, kPackedBufferMaxBytes / 1024, kPackedBufferAlignment);
 						else
-							spdlog::info("DX12 resource allocation: tight alignment {}, GPU upload heaps {}; small buffers are not packed (debug layer)",
-								tightAlignmentSupported ? "supported" : "not supported", gpuUploadHeapSupported ? "supported" : "not supported");
+							spdlog::info("DX12 resource allocation: tight alignment {}, GPU upload heaps {} ({} MB); small buffers are not packed",
+								tightAlignmentSupported ? "supported" : "not supported", gpuUploadHeapSupported ? "supported" : "not supported",
+								out->gpuUploadHeapBytes >> 20);
 					}
 				} break;
 				case FeatureInfoStructType::WorkGraphs: {
@@ -3752,6 +4294,7 @@ namespace rhi {
 		/** @brief Records what a descriptor write put at a_dst, when the capture tables are on. */
 		static void Dx12NoteSlot(Dx12Device* impl, D3D12_CPU_DESCRIPTOR_HANDLE a_dst, rhi::dx12::DescriptorSlotKind a_kind, ID3D12Resource* a_resource,
 			const void* a_desc, size_t a_bytes) noexcept {
+			Dx12KeptNoteSlot(a_dst.ptr, a_resource, "view");
 			auto& tables = impl->capture;
 			if (!tables.enabled.load(std::memory_order_relaxed))
 				return;
@@ -3774,7 +4317,7 @@ namespace rhi {
 			Dx12NoteSlot(impl, a_dst, rhi::dx12::DescriptorSlotKind::Uav, a_resource, a_desc, sizeof(*a_desc));
 		}
 
-		// ---- Buffer view refs (rhi_shader_abi.h, BUFFER_VIEW_REF_*) ----
+		// ---- Buffer view refs (rhi_shader_abi.h) ----
 
 		static void Dx12RawBufferViews(Dx12Device* impl, ID3D12Resource* resource, uint64_t bytes, bool unordered,
 			D3D12_CPU_DESCRIPTOR_HANDLE srv, D3D12_CPU_DESCRIPTOR_HANDLE uav, uint64_t start = 0) noexcept {
@@ -3792,44 +4335,67 @@ namespace rhi {
 			u.Buffer.FirstElement = s.Buffer.FirstElement;
 			u.Buffer.NumElements = s.Buffer.NumElements;
 			u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-			// Without UAV access the slot holds a null view, so every slot of the region is a valid descriptor to copy.
+			// Without UAV access the slot holds a null view: a store through it is dropped.
 			Dx12CreateUav(impl, unordered ? resource : nullptr, nullptr, &u, uav);
 		}
 
-		static D3D12_CPU_DESCRIPTOR_HANDLE Dx12ViewRefStaging(const Dx12ViewRefRegion& r, uint32_t a_slot) noexcept {
-			D3D12_CPU_DESCRIPTOR_HANDLE handle = r.stagingStart;
-			handle.ptr += SIZE_T(a_slot) * r.increment;
-			return handle;
-		}
-
-		/** @brief The staging heap, at device creation, with a null pair in every slot. Without it no buffer has a ref. */
+		/** @brief Device creation: pairs can be written once the client sets its heap (Device::SetBufferViewRefSlots). */
 		static void Dx12InitViewRefs(Dx12Device* impl) noexcept {
 			auto& r = impl->viewRefs;
-			D3D12_DESCRIPTOR_HEAP_DESC staging{};
-			staging.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-			staging.NumDescriptors = BUFFER_VIEW_REF_SLOTS;
-			if (FAILED(impl->pNativeDevice->CreateDescriptorHeap(&staging, IID_PPV_ARGS(&r.staging)))) {
-				spdlog::warn("DX12 buffer view refs: the staging heap could not be made; no buffer has a view ref");
-				return;
-			}
-			r.stagingStart = r.staging->GetCPUDescriptorHandleForHeapStart();
 			r.increment = impl->pNativeDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-			r.firstSlot = 1000000u - BUFFER_VIEW_REF_SLOTS;  // ShaderFeatureInfo::maxShaderVisibleResourceDescriptors
-			for (uint32_t pair = 0; pair < BUFFER_VIEW_REF_PAIRS; ++pair)
-				Dx12RawBufferViews(impl, nullptr, 4, false, Dx12ViewRefStaging(r, 2 * pair), Dx12ViewRefStaging(r, 2 * pair + 1));
 			r.ready = true;
-			spdlog::info("DX12 buffer view refs: {} pairs at heap slot {}", BUFFER_VIEW_REF_PAIRS, r.firstSlot);
+			spdlog::info("DX12 buffer view refs: pairs go in the client's heap (Device::SetBufferViewRefSlots)");
 		}
 
-		/** @brief Copies a pair from the staging heap into every full-size heap. Under the write lock. */
-		static void Dx12PublishViewRefPair(Dx12Device* impl, uint32_t a_pair) noexcept {
+		/**
+		 * @brief Writes the pair at `slot` in the client's heap: raw views of `resource`, or null views for a null resource.
+		 * Under the write lock.
+		 */
+		static void Dx12WriteViewRefPair(Dx12Device* impl, uint32_t slot, ID3D12Resource* resource, uint64_t bytes, bool unordered, uint64_t start = 0) noexcept {
 			auto& r = impl->viewRefs;
-			const D3D12_CPU_DESCRIPTOR_HANDLE from = Dx12ViewRefStaging(r, 2 * a_pair);
-			for (const auto& [heap, start] : r.heaps) {
-				D3D12_CPU_DESCRIPTOR_HANDLE to = start;
-				to.ptr += SIZE_T(r.firstSlot + 2 * a_pair) * r.increment;
-				impl->pNativeDevice->CopyDescriptorsSimple(2, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			D3D12_CPU_DESCRIPTOR_HANDLE srv = r.heapStart;
+			srv.ptr += SIZE_T(slot) * r.increment;
+			D3D12_CPU_DESCRIPTOR_HANDLE uav = srv;
+			uav.ptr += r.increment;
+			Dx12RawBufferViews(impl, resource, bytes, unordered, srv, uav, start);
+		}
+
+		/** @brief Forgets every pair and the heap, without giving slots back. Under the write lock. */
+		static void Dx12DropViewRefs(Dx12Device* impl, const char* why) noexcept {
+			auto& r = impl->viewRefs;
+			if (!r.pairByResource.empty())
+				spdlog::warn("DX12 buffer view refs: {} pairs dropped ({}); refs already handed out no longer name their buffers", r.pairByResource.size(), why);
+			r.pairByResource.clear();
+			r.heap = {};
+			r.heapStart = {};
+			r.heapCapacity = 0;
+			r.source = {};
+			r.loggedFull = false;
+		}
+
+		static bool Dx12SameHeap(DescriptorHeapHandle a, DescriptorHeapHandle b) noexcept {
+			return a.index == b.index && a.generation == b.generation;
+		}
+
+		static Result Dx12SetViewRefSlots(Dx12Device* impl, DescriptorHeapHandle heap, const BufferViewRefSlotSource& source) noexcept {
+			if (!impl || !impl->viewRefs.ready)
+				return Result::Unsupported;
+			auto& r = impl->viewRefs;
+			const Dx12DescriptorHeap* H = heap.valid() ? impl->descHeaps.get(heap) : nullptr;
+			if (heap.valid() && (!H || H->type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !H->shaderVisible || !source.allocatePair || !source.releasePair)) {
+				spdlog::error("DX12 SetBufferViewRefSlots: not a shader-visible resource heap, or a source without both functions");
+				RHI_FAIL(Result::InvalidArgument);
 			}
+			std::unique_lock write(r.lock);
+			Dx12DropViewRefs(impl, heap.valid() ? "the pair heap changed" : "the pair heap was cleared");
+			if (H) {
+				r.heap = heap;
+				r.heapStart = H->cpuStart;
+				r.heapCapacity = H->heap->GetDesc().NumDescriptors;
+				r.source = source;
+				spdlog::info("DX12 buffer view refs: pairs go in heap {}:{} ({} descriptors)", heap.index, heap.generation, r.heapCapacity);
+			}
+			return Result::Ok;
 		}
 
 		static uint64_t Dx12ViewRefKey(ResourceHandle handle) noexcept {
@@ -3861,48 +4427,62 @@ namespace rhi {
 			return out.width != 0;
 		}
 
-		/** @brief A buffer's pair, made the first time it is asked for. Readback buffers have no shader views and get none. */
+		/**
+		 * @brief A buffer's pair, made the first time it is asked for. Readback buffers have no shader views and get none. The slots
+		 * come from the client's allocator, called outside the lock.
+		 */
 		static BufferViewRef Dx12ViewRef(Dx12Device* impl, GpuBufferAddress address) noexcept {
 			if (!impl || !impl->viewRefs.ready || !address.buffer.valid() || address.offset > UINT32_MAX)
 				return {};
 			auto& r = impl->viewRefs;
 			const uint64_t key = Dx12ViewRefKey(address.buffer);
-			const auto refAt = [&](uint32_t pair) { return BufferViewRef{ r.firstSlot + 2 * pair, static_cast<uint32_t>(address.offset) }; };
+			const auto refAt = [&](uint32_t slot) { return BufferViewRef{ slot, static_cast<uint32_t>(address.offset) }; };
+			DescriptorHeapHandle heap{};
+			BufferViewRefSlotSource source{};
 			{
 				std::shared_lock read(r.lock);
 				if (const auto found = r.pairByResource.find(key); found != r.pairByResource.end())
 					return refAt(found->second);
+				if (!r.heap.valid())
+					return {};
+				heap = r.heap;
+				source = r.source;
 			}
-			Dx12ViewRefSource source{};
-			if (!Dx12ViewRefSourceOf(impl, address.buffer, source))
+			Dx12ViewRefSource view{};
+			if (!Dx12ViewRefSourceOf(impl, address.buffer, view))
 				return {};
-
-			std::unique_lock write(r.lock);
-			if (const auto found = r.pairByResource.find(key); found != r.pairByResource.end())
-				return refAt(found->second);
-			uint32_t pair = 0;
-			if (!r.freePairs.empty()) {
-				pair = r.freePairs.back();
-				r.freePairs.pop_back();
-			} else if (r.nextPair < BUFFER_VIEW_REF_PAIRS) {
-				pair = r.nextPair++;
-			} else {
+			const uint32_t slot = source.allocatePair(source.user);
+			if (slot == 0) {
+				std::unique_lock write(r.lock);
 				if (!r.loggedFull) {
 					r.loggedFull = true;
-					spdlog::error("DX12 buffer view refs: all {} pairs are in use; further buffers have no view ref", BUFFER_VIEW_REF_PAIRS);
+					spdlog::error("DX12 buffer view refs: the heap has no two adjacent free slots; further buffers have no view ref until slots are freed");
 				}
 				return {};
 			}
-			Dx12RawBufferViews(impl, source.resource, source.width, source.unordered, Dx12ViewRefStaging(r, 2 * pair),
-				Dx12ViewRefStaging(r, 2 * pair + 1), source.start);
-			Dx12PublishViewRefPair(impl, pair);
-			r.pairByResource.emplace(key, pair);
-			return refAt(pair);
+			BufferViewRef ref{};
+			bool kept = false;
+			{
+				std::unique_lock write(r.lock);
+				if (!Dx12SameHeap(r.heap, heap) || slot + 1 >= r.heapCapacity) {
+					// The heap changed while the slots were allocated (they belong to the old source), or the allocator overran it.
+				} else if (const auto found = r.pairByResource.find(key); found != r.pairByResource.end()) {
+					ref = refAt(found->second);  // another thread made it meanwhile
+				} else {
+					Dx12WriteViewRefPair(impl, slot, view.resource, view.width, view.unordered, view.start);
+					r.pairByResource.emplace(key, slot);
+					kept = true;
+					ref = refAt(slot);
+				}
+			}
+			if (!kept)
+				source.releasePair(source.user, slot);
+			return ref;
 		}
 
 		/**
-		 * @brief Gives `from`'s pair to `to`. The views are written for `to` in staging and copied into every full-size heap, and the
-		 * key moves. The caller guarantees no GPU work reads the pair meanwhile.
+		 * @brief Gives `from`'s pair to `to`. The views are written for `to` in place, and the key moves. The caller guarantees no
+		 * GPU work reads the pair meanwhile.
 		 */
 		static Result Dx12RetargetViewRef(Dx12Device* impl, ResourceHandle from, ResourceHandle to) noexcept {
 			if (!impl || !impl->viewRefs.ready)
@@ -3921,19 +4501,17 @@ namespace rhi {
 			if (found == r.pairByResource.end())
 				return Result::Ok;
 			if (!sourced) {
-				spdlog::error("DX12 buffer view refs: retarget to a buffer that cannot have views; pair {} stays with the old buffer", found->second);
+				spdlog::error("DX12 buffer view refs: retarget to a buffer that cannot have views; the pair at slot {} stays with the old buffer", found->second);
 				return Result::InvalidArgument;
 			}
 			if (r.pairByResource.contains(toKey)) {
-				spdlog::error("DX12 buffer view refs: retarget to a buffer that already has a pair; pair {} stays with the old buffer", found->second);
+				spdlog::error("DX12 buffer view refs: retarget to a buffer that already has a pair; the pair at slot {} stays with the old buffer", found->second);
 				return Result::InvalidArgument;
 			}
-			const uint32_t pair = found->second;
+			const uint32_t slot = found->second;
 			r.pairByResource.erase(found);
-			Dx12RawBufferViews(impl, source.resource, source.width, source.unordered, Dx12ViewRefStaging(r, 2 * pair),
-				Dx12ViewRefStaging(r, 2 * pair + 1), source.start);
-			Dx12PublishViewRefPair(impl, pair);
-			r.pairByResource.emplace(toKey, pair);
+			Dx12WriteViewRefPair(impl, slot, source.resource, source.width, source.unordered, source.start);
+			r.pairByResource.emplace(toKey, slot);
 			return Result::Ok;
 		}
 
@@ -3945,21 +4523,34 @@ namespace rhi {
 			return r.pairByResource.contains(Dx12ViewRefKey(handle));
 		}
 
-		/** @brief A destroyed buffer's pair goes back, null again. The deferred destruction has waited for the frames that read it. */
+		/**
+		 * @brief A destroyed buffer's pair goes back to the client, null again. The deferred destruction has waited for the frames that
+		 * read it.
+		 */
 		static void Dx12ReleaseViewRef(Dx12Device* impl, ResourceHandle handle) noexcept {
-			if (!impl || !impl->viewRefs.ready)
+			if (!impl || !impl->viewRefs.ready || !handle.valid())
 				return;
 			auto& r = impl->viewRefs;
-			const uint64_t key = (uint64_t(handle.generation) << 32) | handle.index;
-			std::unique_lock write(r.lock);
-			const auto found = r.pairByResource.find(key);
-			if (found == r.pairByResource.end())
-				return;
-			const uint32_t pair = found->second;
-			r.pairByResource.erase(found);
-			Dx12RawBufferViews(impl, nullptr, 4, false, Dx12ViewRefStaging(r, 2 * pair), Dx12ViewRefStaging(r, 2 * pair + 1));
-			Dx12PublishViewRefPair(impl, pair);
-			r.freePairs.push_back(pair);
+			const uint64_t key = Dx12ViewRefKey(handle);
+			{
+				std::shared_lock read(r.lock);
+				if (!r.pairByResource.contains(key))
+					return;
+			}
+			uint32_t slot = 0;
+			BufferViewRefSlotSource source{};
+			{
+				std::unique_lock write(r.lock);
+				const auto found = r.pairByResource.find(key);
+				if (found == r.pairByResource.end())
+					return;
+				slot = found->second;
+				r.pairByResource.erase(found);
+				Dx12WriteViewRefPair(impl, slot, nullptr, 4, false);
+				r.loggedFull = false;
+				source = r.source;
+			}
+			source.releasePair(source.user, slot);
 		}
 
 		static Result d_createDescriptorHeap(Device* d, const DescriptorHeapDesc& hd, DescriptorHeapPtr& out) noexcept {
@@ -3969,32 +4560,11 @@ namespace rhi {
 			desc.Type = ToDX(hd.type);
 			desc.NumDescriptors = hd.capacity;
 			desc.Flags = hd.shaderVisible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-			// A shader-visible resource heap of the device's full capacity also holds the buffer view refs' reserved region, past
-			// the capacity the client indexes (rhi_shader_abi.h).
-			const bool addressRegion = hd.shaderVisible && hd.type == DescriptorHeapType::CbvSrvUav && impl->viewRefs.ready &&
-				hd.capacity == impl->viewRefs.firstSlot;
-			if (addressRegion)
-				desc.NumDescriptors += BUFFER_VIEW_REF_SLOTS;
 
 			Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-			HRESULT created = impl->pNativeDevice->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
-			bool withRegion = addressRegion && SUCCEEDED(created);
-			if (FAILED(created) && addressRegion) {
-				spdlog::warn("DX12 buffer view refs: a heap of {} descriptors was refused (hr=0x{:08X}); this heap has no view refs",
-					desc.NumDescriptors, static_cast<uint32_t>(created));
-				desc.NumDescriptors = hd.capacity;
-				created = impl->pNativeDevice->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
-			}
+			const HRESULT created = impl->pNativeDevice->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap));
 			if (FAILED(created)) {
 				RHI_FAIL(ToRHI(created));
-			}
-			if (withRegion) {
-				auto& r = impl->viewRefs;
-				std::unique_lock write(r.lock);
-				r.heaps.emplace_back(heap.Get(), heap->GetCPUDescriptorHandleForHeapStart());
-				D3D12_CPU_DESCRIPTOR_HANDLE to = heap->GetCPUDescriptorHandleForHeapStart();
-				to.ptr += SIZE_T(r.firstSlot) * r.increment;
-				impl->pNativeDevice->CopyDescriptorsSimple(BUFFER_VIEW_REF_SLOTS, to, r.stagingStart, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 			}
 
 			const auto descriptorSize = impl->pNativeDevice->GetDescriptorHandleIncrementSize(desc.Type);
@@ -4012,10 +4582,10 @@ namespace rhi {
 		}
 		static void d_destroyDescriptorHeap(DeviceDeletionContext* d, DescriptorHeapHandle h) noexcept {
 			auto* impl = dx12_detail::Dev(d);
-			if (auto* H = impl->descHeaps.get(h)) {
-				auto& r = impl->viewRefs;
-				std::unique_lock write(r.lock);
-				std::erase_if(r.heaps, [&](const auto& entry) { return entry.first == H->heap.Get(); });
+			if (impl->viewRefs.ready) {
+				std::unique_lock write(impl->viewRefs.lock);
+				if (Dx12SameHeap(impl->viewRefs.heap, h))
+					Dx12DropViewRefs(impl, "the pair heap was destroyed");
 			}
 			impl->descHeaps.free(h);
 		}
@@ -4673,6 +5243,7 @@ namespace rhi {
 				return Result::Unsupported;
 			}
 			impl->pNativeDevice->CreateRenderTargetView(pRes, &r, dst);
+			Dx12KeptNoteSlot(dst.ptr, pRes, "render target view");
 			return Result::Ok;
 		}
 
@@ -4743,6 +5314,7 @@ namespace rhi {
 			}
 
 			impl->pNativeDevice->CreateDepthStencilView(T->res.Get(), &z, dst);
+			Dx12KeptNoteSlot(dst.ptr, T->res.Get(), "depth stencil view");
 			return Result::Ok;
 		}
 
@@ -5021,7 +5593,15 @@ namespace rhi {
 			return Result::Ok;
 		}
 
+		// A created resource must state how long its contents live (ResourceDesc::contentLifetime).
+		static bool RequireContentLifetime(const ResourceDesc& desc) noexcept {
+			if (desc.contentLifetime != ContentLifetime::Unspecified) return true;
+			spdlog::error("BasicRHI: '{}' was created without a content lifetime (ResourceDesc::contentLifetime)",
+				desc.debugName ? desc.debugName : "(unnamed)");
+			return false;
+		}
 		static Result d_createCommittedResource(Device* d, const ResourceDesc& td, ResourcePtr& out) noexcept {
+			if (!RequireContentLifetime(td)) return Result::InvalidArgument;
 			switch (td.type) {
 			case ResourceType::Buffer:  return d_createCommittedBuffer(d, td, out);
 			case ResourceType::Texture3D:
@@ -5065,6 +5645,20 @@ namespace rhi {
 
 
 		static void d_destroyTimeline(DeviceDeletionContext* d, TimelineHandle t) noexcept {
+			// A queue that has not yet passed a wait or signal on the fence still references it when it is released.
+			if (auto* TL = dx12_detail::Dev(d)->timelines.get(t)) {
+				try {
+					const std::lock_guard lock(g_dx12TimelineRefMutex);
+					const uint64_t completed = TL->fence ? TL->fence->GetCompletedValue() : 0;
+					for (const auto& ref : TL->queueRefs) {
+						const uint64_t progress = ref.progress ? ref.progress->GetCompletedValue() : UINT64_MAX;
+						if (progress != UINT64_MAX && progress < ref.progressValue)
+							spdlog::error("D3D12 timeline '{}' destroyed while queue '{}' has not passed its {} of value {} (fence at {}; queue progress {} of {})",
+								TL->debugName, Dx12QueueName(ref.queue), ref.wait ? "wait" : "signal", ref.value, completed, progress, ref.progressValue);
+					}
+				} catch (...) {
+				}
+			}
 			dx12_detail::Dev(d)->timelines.free(t);
 		}
 
@@ -5246,6 +5840,8 @@ namespace rhi {
 					: D3D12_RESOURCE_DIMENSION_TEXTURE1D),
 				(td.type == ResourceType::Texture3D) ? td.texture.depthOrLayers : 1,
 				impl);
+			Dx12KeptNotePlacement(T, H->heap.Get(), offset,
+				Dx12KeptListCheckMode() > 0 ? impl->pNativeDevice->GetResourceAllocationInfo2(0, 1, &desc, nullptr).SizeInBytes : 0);
 
 			const auto handle = impl->resources.alloc(T);
 			Resource ret(handle, true);
@@ -5288,6 +5884,7 @@ namespace rhi {
 			B.span = H->span;
 			if (bd.debugName)
 				B.name = bd.debugName;
+			Dx12KeptNotePlacement(B, H->heap.Get(), offset, bd.buffer.sizeBytes);
 			const auto handle = impl->resources.alloc(std::move(B));
 			Resource ret{ handle, false };
 			ret.impl = impl;
@@ -5335,7 +5932,8 @@ namespace rhi {
 				RHI_FAIL(ToRHI(hr));
 			}
 			if (bd.debugName) res->SetName(std::wstring(bd.debugName, bd.debugName + ::strlen(bd.debugName)).c_str());
-			const Dx12Resource B(std::move(res), bd.buffer.sizeBytes, impl);
+			Dx12Resource B(std::move(res), bd.buffer.sizeBytes, impl);
+			Dx12KeptNotePlacement(B, H->heap.Get(), offset, bd.buffer.sizeBytes);
 			const auto handle = impl->resources.alloc(B);
 			Resource ret{ handle, false };
 			ret.impl = impl;
@@ -5345,6 +5943,7 @@ namespace rhi {
 		}
 
 		static Result d_createPlacedResource(Device* d, const HeapHandle hh, const uint64_t offset, const ResourceDesc& rd, ResourcePtr& out) noexcept {
+			if (!RequireContentLifetime(rd)) return Result::InvalidArgument;
 			auto* impl = static_cast<Dx12Device*>(d->impl);
 			if (!impl) {
 				RHI_FAIL(Result::InvalidArgument);
@@ -5869,6 +6468,10 @@ namespace rhi {
 			return Dx12HasViewRef(static_cast<Dx12Device*>(d ? d->impl : nullptr), handle);
 		}
 
+		static Result d_setBufferViewRefSlots(Device* d, DescriptorHeapHandle heap, const BufferViewRefSlotSource& source) noexcept {
+			return Dx12SetViewRefSlots(static_cast<Dx12Device*>(d ? d->impl : nullptr), heap, source);
+		}
+
 		static Result d_getRayTracingAccelerationStructureOperationPrebuildInfo(Device* d, const RayTracingRtasOperationInputs& inputs, RayTracingRtasPrebuildInfo* out) noexcept {
 			auto* impl = static_cast<Dx12Device*>(d ? d->impl : nullptr);
 			if (!impl || !out) {
@@ -6283,6 +6886,28 @@ namespace rhi {
 			timeline.lastSubmittedSignalValue = (std::max)(timeline.lastSubmittedSignalValue, value);
 		}
 
+		/** @brief Hang mode: the queue waits on or signals the timeline in its next submission, noted for the check at its destruction. */
+		static void Dx12NoteTimelineQueueRef(Dx12Device* dev, Dx12QueueState* qs, Dx12Timeline& timeline, uint64_t value, bool wait) noexcept {
+			// Hang mode only (with the crash markers): it takes a lock at every wait and signal.
+			if (!dev || !qs || !qs->hasProgress || !g_dx12Markers.enabled.load(std::memory_order_relaxed))
+				return;
+			auto* progress = dev->timelines.get(qs->progress);
+			if (!progress || !progress->fence)
+				return;
+			try {
+				const std::lock_guard lock(g_dx12TimelineRefMutex);
+				const uint64_t after = qs->progressSubmitted + 1;
+				for (auto& ref : timeline.queueRefs)
+					if (ref.queue == qs->pNativeQueue.Get() && ref.wait == wait) {
+						ref.progressValue = (std::max)(ref.progressValue, after);
+						ref.value = (std::max)(ref.value, value);
+						return;
+					}
+				timeline.queueRefs.push_back({ qs->pNativeQueue.Get(), progress->fence.Get(), after, value, wait });
+			} catch (...) {
+			}
+		}
+
 		static void Dx12RecordTimelineWait(
 			Dx12Timeline& timeline,
 			const Queue& queue,
@@ -6381,16 +7006,226 @@ namespace rhi {
 		}
 #endif
 
+		/** @brief Copies the first words of an indirect command's arguments when its buffer is CPU-visible (upload, GPU upload, readback). */
+		static void Dx12ReadIndirectWords(Dx12CommandList::IndirectRecord& a_record) noexcept {
+			a_record.wordCount = 0;
+			D3D12_HEAP_PROPERTIES heap{};
+			D3D12_HEAP_FLAGS flags{};
+			if (!a_record.argument || FAILED(a_record.argument->GetHeapProperties(&heap, &flags)) ||
+				!(heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK))
+				return;
+			void* mapped = nullptr;
+			if (FAILED(a_record.argument->Map(0, nullptr, &mapped)) || !mapped)
+				return;
+			const uint32_t count = (std::min)(a_record.commandBytes / 4u, static_cast<uint32_t>(a_record.words.size()));
+			std::memcpy(a_record.words.data(), static_cast<const uint8_t*>(mapped) + a_record.offset, count * 4u);
+			a_record.wordCount = static_cast<uint8_t>(count);
+			const D3D12_RANGE none{ 0, 0 };
+			a_record.argument->Unmap(0, &none);
+		}
+
+		/** @brief One indirect command of a submit log entry, with the words its submission read. */
+		static void Dx12LogIndirectRecord(const Dx12CommandList::IndirectRecord& a_record) noexcept {
+			std::string words = a_record.wordCount ? "" : "not CPU-visible";
+			for (uint32_t w = 0; w < a_record.wordCount; ++w)
+				words += std::format("{}{}", w ? " " : "", a_record.words[w]);
+			// The same words read again now, from the buffer itself: a difference means the host rewrote them after the submission.
+			Dx12CommandList::IndirectRecord now = a_record;
+			Dx12ReadIndirectWords(now);
+			std::string current = now.wordCount ? "" : "unreadable";
+			for (uint32_t w = 0; w < now.wordCount; ++w)
+				current += std::format("{}{}", w ? " " : "", now.words[w]);
+			const bool changed = now.wordCount != a_record.wordCount || now.words != a_record.words;
+			spdlog::critical("  '{}' resource {} offset {} max count {}{}: {}; now {}{}", a_record.label, static_cast<const void*>(a_record.argument.Get()), a_record.offset,
+				a_record.maxCount, a_record.counted ? " (counted)" : "", words, current, changed ? " (CHANGED since the submission)" : "");
+		}
+
+		/**
+		 * @brief For a stall or a lost device: each queue's logged indirect commands (BASICRHI_DX12_SUBMIT_LOG=1). With a_unfinishedOnly,
+		 * those of the first three submissions the queue has not finished, which a stuck queue runs. Otherwise every logged command
+		 * whose first words reach 2^24 (counts past any real work), since a removed device reports no progress.
+		 */
+		static void Dx12KeptReportList(Dx12Device* a_dev, Dx12CommandList& a_list, int a_queue) noexcept;
+
+		/**
+		 * @brief For a stall report: the indirect commands of a stuck submission whose buffers the CPU cannot read, copied on a copy
+		 * queue (idle while the graphics queue is stuck) into a readback buffer. Logs each command's count and the largest of each
+		 * argument word over its commands, so a count or instance number past any real work shows. Waits at most a second.
+		 */
+		static void Dx12ReadBackIndirects(Dx12Device* impl, const std::vector<Dx12CommandList::IndirectRecord>& a_records) noexcept {
+			try {
+				constexpr uint64_t kMaxArgumentBytes = 64 * 1024;
+				struct Item { const Dx12CommandList::IndirectRecord* record; uint64_t argumentAt, argumentBytes, countAt; };
+				std::vector<Item> items;
+				uint64_t total = 0;
+				for (const auto& record : a_records) {
+					if (record.wordCount || !record.argument || !record.maxCount) continue;
+					const uint64_t bytes = (std::min)(uint64_t(record.stride) * (record.maxCount - 1) + record.commandBytes, kMaxArgumentBytes);
+					Item item{ &record, total, bytes, UINT64_MAX };
+					total += (bytes + 255) & ~uint64_t(255);
+					if (record.count) {
+						item.countAt = total;
+						total += 256;
+					}
+					items.push_back(item);
+				}
+				if (items.empty()) return;
+				ID3D12CommandQueue* copyQueue = nullptr;
+				for (const auto& slot : impl->queues.slots)
+					if (slot.alive && slot.obj.pNativeQueue && slot.obj.pNativeQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COPY) {
+						copyQueue = slot.obj.pNativeQueue.Get();
+						break;
+					}
+				if (!copyQueue) {
+					spdlog::critical("DX12 stall readback: no copy queue");
+					return;
+				}
+				auto* device = impl->pNativeDevice.Get();
+				D3D12_HEAP_PROPERTIES heap{};
+				heap.Type = D3D12_HEAP_TYPE_READBACK;
+				D3D12_RESOURCE_DESC desc{};
+				desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				desc.Width = total;
+				desc.Height = 1;
+				desc.DepthOrArraySize = 1;
+				desc.MipLevels = 1;
+				desc.SampleDesc.Count = 1;
+				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+				Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+				Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+				Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+				if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+					FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&allocator))) ||
+					FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+					FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+					spdlog::critical("DX12 stall readback: the copy could not be set up");
+					return;
+				}
+				for (const auto& item : items) {
+					list->CopyBufferRegion(readback.Get(), item.argumentAt, item.record->argument.Get(), item.record->offset, item.argumentBytes);
+					if (item.countAt != UINT64_MAX) list->CopyBufferRegion(readback.Get(), item.countAt, item.record->count.Get(), item.record->countOffset, 4);
+				}
+				if (FAILED(list->Close())) {
+					spdlog::critical("DX12 stall readback: the copy list did not close");
+					return;
+				}
+				ID3D12CommandList* lists[] = { list.Get() };
+				copyQueue->ExecuteCommandLists(1, lists);
+				copyQueue->Signal(fence.Get(), 1);
+				const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+				while (fence->GetCompletedValue() < 1 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				if (fence->GetCompletedValue() < 1) {
+					spdlog::critical("DX12 stall readback: the copy queue did not finish in a second");
+					return;
+				}
+				void* mapped = nullptr;
+				const D3D12_RANGE all{ 0, static_cast<SIZE_T>(total) };
+				if (FAILED(readback->Map(0, &all, &mapped)) || !mapped) return;
+				const auto* bytes = static_cast<const uint8_t*>(mapped);
+				for (const auto& item : items) {
+					const auto& record = *item.record;
+					uint32_t count = record.maxCount;
+					if (item.countAt != UINT64_MAX) std::memcpy(&count, bytes + item.countAt, 4);
+					const uint32_t read = (std::min)(count, record.maxCount);
+					const uint32_t words = (std::min)(record.commandBytes / 4u, 8u);
+					std::array<uint32_t, 8> largest{};
+					uint32_t at = 0;  // the command with the largest second word (instances or groups y)
+					for (uint32_t c = 0; c < read; ++c) {
+						const uint64_t offset = uint64_t(c) * record.stride;
+						if (offset + words * 4u > item.argumentBytes) break;
+						for (uint32_t w = 0; w < words; ++w) {
+							uint32_t v;
+							std::memcpy(&v, bytes + item.argumentAt + offset + w * 4u, 4);
+							if (w == 1 && v > largest[1]) at = c;
+							largest[w] = (std::max)(largest[w], v);
+						}
+					}
+					std::string text;
+					for (uint32_t w = 0; w < words; ++w) text += std::format("{}{}", w ? " " : "", largest[w]);
+					spdlog::critical("  GPU readback '{}': count {}{} of max {}; largest words {} (second word largest at command {})", record.label, count,
+						item.countAt != UINT64_MAX ? "" : " (no count buffer)", record.maxCount, text, at);
+				}
+				const D3D12_RANGE none{ 0, 0 };
+				readback->Unmap(0, &none);
+			} catch (...) {
+			}
+		}
+
+		static void Dx12LogQueueIndirects(Dx12Device* impl, bool a_unfinishedOnly) noexcept {
+			if (!impl || !Dx12SubmitLogEnabled())
+				return;
+			try {
+				std::shared_lock queueLock(impl->queues.mutex);
+				for (uint32_t q = 0; q < impl->queues.slots.size(); ++q) {
+					const auto& queue = impl->queues.slots[q];
+					if (!queue.alive || !queue.obj.submitLog || queue.obj.submitLog->count == 0)
+						continue;
+					// Under the queue's lock, which q_submit holds while it writes the log; skipped while a submission holds it.
+					std::unique_lock submitLock(*queue.obj.progressMutex, std::try_to_lock);
+					if (!submitLock.owns_lock())
+						continue;
+					const auto& log = *queue.obj.submitLog;
+					const uint64_t first = log.count > Dx12SubmitLog::kEntries ? log.count - Dx12SubmitLog::kEntries : 0;
+					uint64_t done = 0;
+					if (queue.obj.hasProgress && queue.obj.progress.index < impl->timelines.slots.size() && impl->timelines.slots[queue.obj.progress.index].alive)
+						if (const auto& fence = impl->timelines.slots[queue.obj.progress.index].obj.fence) done = fence->GetCompletedValue();
+					uint32_t shown = 0;
+					for (uint64_t seq = first; seq < log.count; ++seq) {
+						const auto& e = log.entries[seq % Dx12SubmitLog::kEntries];
+						if (a_unfinishedOnly) {
+							if (shown >= 3 || !e.progress || e.progress <= done)
+								continue;
+							++shown;
+							spdlog::critical("DX12 queue {}: submission #{} is not done (queue progress {} of {}); its {} indirect commands, with the words it read:", q,
+								e.seq, done, e.progress, e.indirects.size());
+							for (const auto& record : e.indirects)
+								Dx12LogIndirectRecord(record);
+							Dx12ReadBackIndirects(impl, e.indirects);
+							if (Dx12KeptListCheckMode() > 0)
+								for (auto* list : e.commandLists)
+									if (list && list->submitsSinceReset > 1)
+										Dx12KeptReportList(impl, *list, static_cast<int>(q));
+							continue;
+						}
+						// A lost device reports no progress: the kept list check reports the lists of the queue's last three submissions.
+						if (Dx12KeptListCheckMode() > 0 && seq + 3 >= log.count)
+							for (auto* list : e.commandLists)
+								if (list && list->submitsSinceReset > 1)
+									Dx12KeptReportList(impl, *list, static_cast<int>(q));
+						for (const auto& record : e.indirects) {
+							bool large = false;
+							for (uint32_t w = 0; w < (std::min)(static_cast<uint32_t>(record.wordCount), 4u); ++w)
+								large = large || record.words[w] >= (1u << 24);
+							// Or, in the queue's last four submissions, words the host rewrote since the submission (read again now).
+							bool changed = false;
+							if (seq + 4 >= log.count) {
+								Dx12CommandList::IndirectRecord now = record;
+								Dx12ReadIndirectWords(now);
+								changed = now.wordCount == record.wordCount && now.words != record.words;
+							}
+							if (!large && !changed)
+								continue;
+							spdlog::critical("DX12 queue {} submission #{}: an indirect command with {} words:", q, e.seq, large ? "large" : "changed");
+							Dx12LogIndirectRecord(record);
+						}
+					}
+				}
+			} catch (...) {
+			}
+		}
+
+		static void Dx12LogQueueIndirectsForReport(Dx12Device* impl) noexcept { Dx12LogQueueIndirects(impl, false); }
+
 		static QueueProgress q_progress(const Queue* q) noexcept {
 			auto* qs = dx12_detail::QState(const_cast<Queue*>(q));
 			if (!qs || !qs->dev) return {};
-			std::lock_guard lock(*qs->progressMutex);
-			if (!qs->hasProgress) return {};
+			if (!qs->progressSeen->made.load(std::memory_order_acquire)) return {};
 			QueueProgress progress{};
 			progress.timeline = Timeline{ qs->progress };
 			progress.timeline.impl = qs->dev;
 			progress.timeline.vt = &g_tlvt;
-			progress.submitted = qs->progressSubmitted;
+			progress.submitted = qs->progressSeen->submitted.load(std::memory_order_acquire);
 			return progress;
 		}
 
@@ -6421,6 +7256,171 @@ namespace rhi {
 			}
 		}
 
+		/**
+		 * @brief BASICRHI_LIST_LIFETIME: 0 off, 1 log each list submitted again, or its allocator reset, before its last submission
+		 * completed, 2 log and end the process. D3D12 allows neither.
+		 */
+		static int Dx12ListLifetimeMode() noexcept {
+			static const int mode = [] {
+				char value[16]{};
+				const DWORD n = GetEnvironmentVariableA("BASICRHI_LIST_LIFETIME", value, sizeof(value));
+				return n && n < sizeof(value) ? std::atoi(value) : 0;
+			}();
+			return mode;
+		}
+
+		/** @brief Whether the list's last submission is still pending. Writes the completed value to a_completed. */
+		static bool Dx12ListPending(const Dx12CommandList& a_list, uint64_t& a_completed) noexcept {
+			a_completed = 0;
+			if (!a_list.lastSubmitFence || !a_list.lastSubmitValue)
+				return false;
+			a_completed = a_list.lastSubmitFence->GetCompletedValue();
+			return a_completed != UINT64_MAX && a_completed < a_list.lastSubmitValue;
+		}
+
+		static std::string Dx12DescribeAddress(void* a_address) noexcept;
+
+		/** @brief Logs a list lifetime violation (BASICRHI_LIST_LIFETIME): the list, its passes (debug labels) and both fence values. */
+		static void Dx12ListLifetimeViolation(const char* a_what, const Dx12CommandList& a_list, uint64_t a_completed, int a_queueKind, bool a_fatal = true) noexcept {
+			static std::atomic<uint64_t> count{ 0 };
+			const uint64_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 256 || (n & (n - 1)) == 0) {
+				std::string passes;
+				try {
+					for (size_t i = 0; i < a_list.labels.size() && i < 8; ++i)
+						passes += std::format("{}'{}'", i ? ", " : "", a_list.labels[i]);
+					if (a_list.labels.size() > 8)
+						passes += std::format(" and {} more", a_list.labels.size() - 8);
+				} catch (...) {
+				}
+				spdlog::critical("BasicRHI list lifetime #{}: {}: list '{}' (submitted {} times) last submitted on queue kind {} with signal {}, "
+								 "that fence has completed {}{}; passes: {}",
+					n, a_what, a_list.debugName, a_list.submitCount, a_list.lastSubmitQueueKind, a_list.lastSubmitValue, a_completed,
+					a_queueKind >= 0 ? std::format(", now on queue kind {}", a_queueKind) : std::string{}, passes.empty() ? "none" : passes);
+				if (n <= 32) {
+					std::array<void*, 24> stack{};
+					const USHORT depth = CaptureStackBackTrace(1, static_cast<DWORD>(stack.size()), stack.data(), nullptr);
+					for (USHORT i = 0; i < depth; ++i)
+						spdlog::critical("BasicRHI list lifetime #{}:   #{} {}", n, i, Dx12DescribeAddress(stack[i]));
+				}
+				spdlog::default_logger()->flush();
+			}
+			if (a_fatal && Dx12ListLifetimeMode() >= 2) {
+				spdlog::critical("BasicRHI list lifetime: BASICRHI_LIST_LIFETIME=2 ends the process");
+				spdlog::default_logger()->flush();
+				std::abort();
+			}
+		}
+
+		static const char* Dx12LabelName(const Dx12CommandList& l, uint32_t a_label) noexcept;
+
+		/**
+		 * @brief BASICRHI_KEPT_LIST_CHECK, for a stall or a lost device: what a list of an unfinished submission baked in, checked against the
+		 * events since it was closed (see Dx12KeptCheckState). Each change is logged with the list, the pass (label) that named the
+		 * resource or slot, and what changed. Nothing is checked at submission, which would change the submission thread's timing.
+		 */
+		static void Dx12KeptReportList(Dx12Device* a_dev, Dx12CommandList& a_list, int a_queue) noexcept {
+			auto& check = Dx12KeptCheck();
+			const uint64_t since = a_list.keptCloseSeq;
+			const uint64_t lastChecked = since;
+			uint32_t changes = 0;
+			const auto report = [&](const std::string& a_what) {
+				if (++changes <= 64)
+					spdlog::critical("BasicRHI kept list check: queue {} list '{}' (submitted {} times since its reset, closed at event {}): {}", a_queue,
+						a_list.debugName, a_list.submitsSinceReset, since, a_what);
+			};
+			const bool resourcesMoved = check.resourceSeq.load(std::memory_order_acquire) > lastChecked;
+			const bool slotsMoved = check.slotSeq.load(std::memory_order_acquire) > lastChecked;
+			static const std::vector<Dx12CommandList::KeptResource> noResources;
+			static const std::vector<Dx12CommandList::KeptSlot> noSlots;
+			const auto& resources = resourcesMoved ? a_list.keptResources : noResources;
+			const auto& slots = slotsMoved ? a_list.keptSlots : noSlots;
+			try {
+				for (const auto& kept : resources) {
+					const char* pass = Dx12LabelName(a_list, kept.label);
+					auto* resource = a_dev->resources.get(kept.handle);
+					if (!resource || !resource->res) {
+						std::string name = "(not in the log)";
+						uint64_t at = 0;
+						{
+							std::lock_guard lock(check.mutex);
+							for (auto it = check.freed.rbegin(); it != check.freed.rend(); ++it)
+								if (it->handle.index == kept.handle.index && it->handle.generation == kept.handle.generation) {
+									name = it->name;
+									at = it->seq;
+									break;
+								}
+						}
+						if (at == 0 || at > lastChecked)
+							report(std::format("{} of pass '{}': resource {} ({}, {}) '{}' was freed at event {}; heap {} [{}, {})", kept.use, pass,
+								static_cast<const void*>(kept.res), kept.handle.index, kept.handle.generation, name, at, static_cast<const void*>(kept.heap),
+								kept.offset, kept.offset + kept.size));
+						continue;
+					}
+					if (resource->res.Get() != kept.res) {
+						report(std::format("{} of pass '{}': handle ({}, {}) named {} at record time and names {} '{}' now", kept.use, pass, kept.handle.index,
+							kept.handle.generation, static_cast<const void*>(kept.res), static_cast<const void*>(resource->res.Get()), Dx12KeptResourceName(*resource)));
+						continue;
+					}
+					if (!kept.heap || !kept.size)
+						continue;
+					std::lock_guard lock(check.mutex);
+					// Newest first, down to the last check.
+					for (auto it = check.placements.rbegin(); it != check.placements.rend() && it->seq > lastChecked; ++it) {
+						const auto& placed = *it;
+						if (placed.heap != kept.heap || placed.res == kept.res)
+							continue;
+						if (placed.offset >= kept.offset + kept.size || kept.offset >= placed.offset + placed.size)
+							continue;
+						// Named after the placement (SetName comes later): through the pointer only while no free names it since.
+						std::string placedName = placed.name;
+						bool freedSince = false;
+						for (const auto& freed : check.freed)
+							if (freed.res == placed.res && freed.seq > placed.seq) {
+								freedSince = true;
+								placedName = freed.name;
+							}
+						if (!freedSince)
+							placedName = Dx12KeptName(placed.res);
+						report(std::format("{} of pass '{}': resource '{}' at heap {} [{}, {}) shares bytes with '{}'{} placed at [{}, {}) at event {}", kept.use, pass,
+							Dx12KeptResourceName(*resource), static_cast<const void*>(kept.heap), kept.offset, kept.offset + kept.size, placedName,
+							freedSince ? " (freed since)" : "", placed.offset, placed.offset + placed.size, placed.seq));
+					}
+				}
+				for (const auto& kept : slots) {
+					const char* pass = Dx12LabelName(a_list, kept.label);
+					Dx12KeptCheckState::Slot slot{};
+					{
+						std::lock_guard lock(check.mutex);
+						const auto found = check.slots.find(kept.cpu);
+						if (found == check.slots.end())
+							continue;
+						slot = found->second;
+					}
+					if (slot.seq <= lastChecked)
+						continue;
+					// The resources may be gone: named from the logs, never through the pointers.
+					const auto nameOf = [&](ID3D12Resource* a_res) -> std::string {
+						if (!a_res)
+							return "(null)";
+						std::lock_guard lock(check.mutex);
+						for (auto it = check.placements.rbegin(); it != check.placements.rend(); ++it)
+							if (it->res == a_res)
+								return it->name;
+						for (auto it = check.freed.rbegin(); it != check.freed.rend(); ++it)
+							if (it->res == a_res)
+								return it->name + " (freed)";
+						return "(committed or not in the log)";
+					};
+					report(std::format("{} slot {} of pass '{}': written again ({}) at event {}, now {} '{}'", kept.use, kept.index, pass, slot.kind, slot.seq,
+						static_cast<const void*>(slot.res), nameOf(slot.res)));
+				}
+			} catch (...) {
+			}
+			spdlog::critical("BasicRHI kept list check: queue {} list '{}' (submitted {} times since its reset): {} resources and {} slots baked, {} changed since "
+				"it was closed", a_queue, a_list.debugName, a_list.submitsSinceReset, a_list.keptResources.size(), a_list.keptSlots.size(), changes);
+		}
+
 		static Result q_submit(Queue* q, Span<CommandList> lists, const SubmitDesc& s) noexcept {
 			auto* qs = dx12_detail::QState(q);
 			auto* dev = qs->dev;
@@ -6438,6 +7438,7 @@ namespace rhi {
 					timeline.debugName = "BasicRHI.QueueProgress";
 					qs->progress = dev->timelines.alloc(timeline);
 					qs->hasProgress = true;
+					qs->progressSeen->made.store(true, std::memory_order_release);
 				}
 			}
 			for (auto& list : lists) {
@@ -6479,6 +7480,7 @@ namespace rhi {
 				}
 				const uint64_t completedBefore = TL->fence ? TL->fence->GetCompletedValue() : 0;
 				Dx12RecordTimelineWait(*TL, *q, w.value, completedBefore, "q_submit");
+				Dx12NoteTimelineQueueRef(dev, qs, *TL, w.value, true);
 				if (completedBefore == UINT64_MAX) {
 					Dx12LogTimelineHistory("q_submit pre-wait saw UINT64_MAX", w.t, *TL, completedBefore);
 					LogDredData();
@@ -6488,6 +7490,35 @@ namespace rhi {
 					RHI_FAIL(Result::InvalidArgument);
 				}
 			}
+
+			if (Dx12ListLifetimeMode() > 0) {
+				for (uint32_t i = 0; i < lists.size; ++i) {
+					auto* listState = dx12_detail::CL(&lists.data[i]);
+					uint64_t completed = 0;
+					if (Dx12ListPending(*listState, completed))
+						Dx12ListLifetimeViolation("submitted while its last submission is pending", *listState, completed, static_cast<int>(q->GetKind()));
+					for (uint32_t j = 0; j < i; ++j)
+						if (dx12_detail::CL(&lists.data[j]) == listState)
+							Dx12ListLifetimeViolation("submitted twice in one submission", *listState, completed, static_cast<int>(q->GetKind()));
+				}
+			}
+
+			if (Dx12KeptListCheckMode() > 0) {
+				for (uint32_t i = 0; i < lists.size; ++i) {
+					auto* list = dx12_detail::CL(&lists.data[i]);
+					if (++list->submitsSinceReset == 2)
+						Dx12KeptLearnThread(list->recordThread);
+				}
+			}
+
+			// Queue::Progress counts this submission from here on. One that ends without its signal is taken back.
+			struct UnderWay {
+				Dx12QueueState& queue;
+				explicit UnderWay(Dx12QueueState& state) noexcept : queue(state) {
+					if (queue.hasProgress) queue.progressSeen->submitted.store(queue.progressSubmitted + 1, std::memory_order_release);
+				}
+				~UnderWay() { queue.progressSeen->submitted.store(queue.progressSubmitted, std::memory_order_release); }
+			} underWay(*qs);
 
 			// Execute command lists
 			std::vector<ID3D12CommandList*> native; native.reserve(lists.size);
@@ -6504,6 +7535,7 @@ namespace rhi {
 						static_cast<int>(q->GetKind()),
 						commandList ? commandList->debugName : "<null>");
 				}
+				Dx12StampCrashMarkerSubmit(lists, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
 				qs->pNativeQueue->ExecuteCommandLists(static_cast<uint32_t>(native.size()), native.data());
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 				for (auto& L : lists) {
@@ -6548,20 +7580,48 @@ namespace rhi {
 					qs->lastSignaledValue[sgn.t] = sgn.value;
 				}
 #endif
+				Dx12NoteTimelineQueueRef(dev, qs, *TL, sgn.value, false);
 				if (const auto hr = qs->pNativeQueue->Signal(TL->fence.Get(), sgn.value); FAILED(hr)) {
 					RHI_FAIL(ToRHI(hr));
 				}
 				Dx12RecordTimelineSignal(*TL, *q, sgn.value, completedBefore, lists.size, "q_submit");
 			}
-			if (qs->submitLog)
+			if (qs->submitLog) {
+				std::vector<Dx12CommandList*> submitted;
+				if (Dx12SubmitLogEnabled())
+					for (auto& L : lists) {
+						auto* list = dx12_detail::CL(&L);
+						for (auto& record : list->indirects)
+							Dx12ReadIndirectWords(record);
+						submitted.push_back(list);
+					}
 				qs->submitLog->Note("submit", static_cast<uint32_t>(lists.size), std::span<const TimelinePoint>(s.waits.data, s.waits.size),
-					std::span<const TimelinePoint>(s.signals.data, s.signals.size));
+					std::span<const TimelinePoint>(s.signals.data, s.signals.size), submitted, qs->hasProgress ? qs->progressSubmitted + 1 : 0);
+			}
 			if (qs->hasProgress) {
 				if (auto* progress = dev->timelines.get(qs->progress)) {
 					const uint64_t value = qs->progressSubmitted + 1;
 					if (SUCCEEDED(qs->pNativeQueue->Signal(progress->fence.Get(), value))) {
 						qs->progressSubmitted = value;
 						progress->lastSubmittedSignalValue = value;
+						if (Dx12ListLifetimeMode() > 0) {
+							// The submission's first signal: the GPU signals it once the lists are done, before the later ones.
+							// A caller that waits on it may reuse the lists before the queue's progress fence follows.
+							ID3D12Fence* doneFence = progress->fence.Get();
+							uint64_t doneValue = value;
+							if (s.signals.size)
+								if (auto* first = dev->timelines.get(s.signals.data[0].t); first && first->fence) {
+									doneFence = first->fence.Get();
+									doneValue = s.signals.data[0].value;
+								}
+							for (auto& L : lists) {
+								auto* listState = dx12_detail::CL(&L);
+								listState->lastSubmitFence = doneFence;
+								listState->lastSubmitValue = doneValue;
+								listState->lastSubmitQueueKind = static_cast<int>(q->GetKind());
+								++listState->submitCount;
+							}
+						}
 					}
 				}
 			}
@@ -9142,6 +10202,7 @@ namespace rhi {
 			}
 			qs->lastSignaledValue[p.t] = p.value;
 #endif
+			Dx12NoteTimelineQueueRef(qs->dev, qs, *TL, p.value, false);
 			const HRESULT hr = qs->pNativeQueue->Signal(TL->fence.Get(), p.value);
 			if (FAILED(hr)) {
 				return Result::Failed;
@@ -9172,6 +10233,7 @@ namespace rhi {
 			}
 			const uint64_t completedBefore = TL->fence ? TL->fence->GetCompletedValue() : 0;
 			Dx12RecordTimelineWait(*TL, *q, p.value, completedBefore, "q_wait");
+			Dx12NoteTimelineQueueRef(qs->dev, qs, *TL, p.value, true);
 			if (completedBefore == UINT64_MAX) {
 				Dx12LogTimelineHistory("q_wait saw UINT64_MAX before wait", p.t, *TL, completedBefore);
 				LogDredData();
@@ -9365,6 +10427,44 @@ namespace rhi {
 			return Dx12LabelName(l, l.openLabels.empty() ? UINT32_MAX : l.openLabels.back());
 		}
 
+		/** @brief BASICRHI_KEPT_LIST_CHECK: notes a resource the recording names, as its handle resolves now. */
+		static void Dx12KeptBake(Dx12CommandList* l, ResourceHandle a_handle, const Dx12Resource* a_resource, const char* a_use) noexcept {
+			if (!l || !a_resource || !a_resource->res || !Dx12KeptNotes())
+				return;
+			ID3D12Resource* res = a_resource->res.Get();
+			// Only the last few are compared for repeats, so a list of many barriers costs little to note.
+			const size_t count = l->keptResources.size();
+			for (size_t i = count > 8 ? count - 8 : 0; i < count; ++i) {
+				const auto& kept = l->keptResources[i];
+				if (kept.handle.index == a_handle.index && kept.handle.generation == a_handle.generation && kept.res == res)
+					return;
+			}
+			if (count >= 512)
+				return;
+			try {
+				l->keptResources.push_back({ a_handle, res, a_resource->placedHeap, a_resource->placedOffset, a_resource->placedSize, a_use,
+					l->openLabels.empty() ? UINT32_MAX : l->openLabels.back() });
+			} catch (...) {
+			}
+		}
+
+		/** @brief BASICRHI_KEPT_LIST_CHECK: notes a descriptor slot the recording reads or copied, with what it describes now. */
+		static void Dx12KeptBakeSlot(Dx12CommandList* l, SIZE_T a_cpu, uint32_t a_index, const char* a_use) noexcept {
+			if (!l || !a_cpu || l->keptSlots.size() >= 256 || !Dx12KeptNotes())
+				return;
+			// Root constants are noted for the list's first 256 values only: a list of many draws pushes many plain values. A value that
+			// names no written slot is dropped by the report.
+			if (std::strcmp(a_use, "root constant") == 0 && ++l->keptRootLookups > 256)
+				return;
+			for (const auto& kept : l->keptSlots)
+				if (kept.cpu == a_cpu)
+					return;
+			try {
+				l->keptSlots.push_back({ a_cpu, nullptr, a_index, a_use, l->openLabels.empty() ? UINT32_MAX : l->openLabels.back() });
+			} catch (...) {
+			}
+		}
+
 		/** @brief A D3D12 object's debug name (SetName), or "(unnamed)". */
 		static std::string Dx12ObjectName(ID3D12Object* a_object) noexcept {
 			wchar_t name[128]{};
@@ -9383,6 +10483,16 @@ namespace rhi {
 			l.recordedCount = 0;
 			l.labels.clear();
 			l.openLabels.clear();
+			l.indirects.clear();
+			l.keptResources.clear();
+			l.keptSlots.clear();
+			l.keptCloseSeq = 0;
+			l.keptCheckedSeq = 0;
+			l.keptRootLookups = 0;
+			l.submitsSinceReset = 0;
+			l.recordThread = GetCurrentThreadId();
+			l.csuHeapCpuStart = {};
+			l.csuHeapCapacity = 0;
 		}
 
 		/**
@@ -9429,6 +10539,9 @@ namespace rhi {
 			if (!l || !l->cl)
 				return;
 			Dx12LabelEvent(l->cl.Get(), name, false);
+			if (auto* dev = dx12_detail::Dev(cl); dev && dev->amdMarkers)
+				dev->amdMarkers->PushMarker(l->cl.Get(), name ? name : "");
+			Dx12WriteCrashMarker(*l, name ? name : "");
 			uint32_t index = UINT32_MAX;
 			if (l->labels.size() < Dx12CommandList::kMaxLabels) {
 				try {
@@ -9448,17 +10561,27 @@ namespace rhi {
 			if (!l || !l->cl)
 				return;
 			l->cl->EndEvent();
-			if (!l->openLabels.empty())
+			if (auto* dev = dx12_detail::Dev(cl); dev && dev->amdMarkers)
+				dev->amdMarkers->PopMarker(l->cl.Get());
+			if (!l->openLabels.empty()) {
+				const uint32_t open = l->openLabels.back();
+				if (g_dx12Markers.enabled.load(std::memory_order_relaxed))
+					Dx12WriteCrashMarker(*l, std::string("end: ") + (open < l->labels.size() ? l->labels[open] : std::string()));
 				l->openLabels.pop_back();
+			}
 		}
 
 		static void cl_insertDebugLabel(CommandList* cl, const float /*rgba*/[4], const char* name) noexcept {
 			auto* l = dx12_detail::CL(cl);
-			if (l && l->cl)
-				Dx12LabelEvent(l->cl.Get(), name, true);
+			if (!l || !l->cl)
+				return;
+			Dx12LabelEvent(l->cl.Get(), name, true);
+			if (auto* dev = dx12_detail::Dev(cl); dev && dev->amdMarkers)
+				dev->amdMarkers->SetMarker(l->cl.Get(), name ? name : "");
 		}
 
 		static Result cl_endChecked(CommandList* cl) noexcept {
+			ZoneScopedN("RHI.DX12.EndList");
 			auto* w = dx12_detail::CL(cl);
 			if (!w || !w->cl) return Result::InvalidArgument;
 			while (w && !w->tracyGpuZoneStack.empty()) {
@@ -9481,9 +10604,14 @@ namespace rhi {
 #endif
 				w->tracyGpuZoneStack.pop_back();
 			}
+			Dx12WriteCrashMarker(*w, "command list end", true);
 			const auto closeResult = w->cl->Close();
 			w->open = false;
 			w->closeFailed = FAILED(closeResult);
+			if (Dx12KeptListCheckMode() > 0) {
+				w->keptCloseSeq = Dx12KeptCheck().seq.load(std::memory_order_acquire);
+				w->keptCheckedSeq = w->keptCloseSeq;
+			}
 			if (FAILED(closeResult) && w->dev && w->dev->pNativeDevice) {
 				const auto messageCount = Dx12GetInfoQueueMessageCount(w->dev->pNativeDevice.Get());
 				Dx12LogInfoQueueMessagesSince(w->dev->pNativeDevice.Get(),
@@ -9515,11 +10643,11 @@ namespace rhi {
 		static std::string Dx12DescribeAddress(void* a_address) noexcept {
 			HMODULE module = nullptr;
 			if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(a_address), &module) || !module)
-				return fmt::format("{}", a_address);
+				return std::format("{}", a_address);
 			char path[MAX_PATH]{};
 			GetModuleFileNameA(module, path, MAX_PATH);
 			const char* name = std::strrchr(path, '\\');
-			return fmt::format("{}+{:#x}", name ? name + 1 : path, reinterpret_cast<uintptr_t>(a_address) - reinterpret_cast<uintptr_t>(module));
+			return std::format("{}+{:#x}", name ? name + 1 : path, reinterpret_cast<uintptr_t>(a_address) - reinterpret_cast<uintptr_t>(module));
 		}
 
 		/** @brief Records the caller's stack as the list's last reset (BASICRHI_D3D12_RESET_TRACE=1). */
@@ -9544,6 +10672,7 @@ namespace rhi {
 		}
 
 		static void cl_reset(CommandList* cl, const CommandAllocator& ca) noexcept {
+			ZoneScopedN("RHI.DX12.ResetList");
 			auto* l = dx12_detail::CL(cl);
 			auto* a = dx12_detail::Alloc(&ca);
 #if BUILD_TYPE == BUILD_DEBUG
@@ -9585,6 +10714,9 @@ namespace rhi {
 			// The RHI lets a list be reset while it records (Vulkan resets a recording command buffer). D3D12 resets only a closed
 			// list, so a list still recording is closed first and its commands are dropped.
 			Dx12CloseRecording(*l);
+			// D3D12 lets a list be reset while its last submission runs (only its allocator must wait), so this is logged, never fatal.
+			if (uint64_t completed = 0; Dx12ListLifetimeMode() > 0 && Dx12ListPending(*l, completed))
+				Dx12ListLifetimeViolation("list reset while its last submission is pending (legal on D3D12 by itself)", *l, completed, -1, false);
 			// A secondary (a bundle) does not record after Recycle, as on Vulkan: D3D12's Reset would open it, so the Reset waits for
 			// BeginSecondary, which makes it record. Recycle -> not recording, BeginSecondary -> recording, End -> closed.
 			if (l->bundle) {
@@ -9608,6 +10740,8 @@ namespace rhi {
 				l->open = true;
 				l->closeFailed = false;
 				Dx12NoteReset(*l);
+				Dx12BeginCrashMarkerRecording(*l);
+				Dx12WriteCrashMarker(*l, "command list begin");
 				// Reset onto another allocator: that allocator's Reset closes it too.
 				const auto handle = cl->GetHandle();
 				auto* mutableAllocator = const_cast<Dx12Allocator*>(a);
@@ -9719,6 +10853,7 @@ namespace rhi {
 		}
 
 		static void cl_beginPass(CommandList* cl, const PassBeginInfo& p) noexcept {
+			ZoneScopedN("RHI.DX12.BeginPass");
 			if (DxRejectInBundle(cl, "BeginPass")) {
 				return;
 			}
@@ -9735,6 +10870,9 @@ namespace rhi {
 				D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
 				if (DxGetDstCpu(l->dev, p.colors.data[i].rtv, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
 					rtvs.push_back(cpu);
+					Dx12KeptBakeSlot(l, cpu.ptr, p.colors.data[i].rtv.index, "render target (copied at record)");
+					if (p.colors.data[i].resource.valid())
+						Dx12KeptBake(l, p.colors.data[i].resource, l->dev->resources.get(p.colors.data[i].resource), "render target");
 					if (p.colors.data[i].loadOp == LoadOp::Clear) {
 						if (!DxSafeClearRenderTargetView(l->cl.Get(), cpu, p.colors.data[i].clear.rgba)) {
 							spdlog::critical(
@@ -9779,6 +10917,9 @@ namespace rhi {
 			if (p.depth) {
 				if (DxGetDstCpu(l->dev, p.depth->dsv, dsv, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) {
 					pDsv = &dsv;
+					Dx12KeptBakeSlot(l, dsv.ptr, p.depth->dsv.index, "depth stencil (copied at record)");
+					if (p.depth->resource.valid())
+						Dx12KeptBake(l, p.depth->resource, l->dev->resources.get(p.depth->resource), "depth stencil");
 					if (p.depth->depthLoad == LoadOp::Clear || p.depth->stencilLoad == LoadOp::Clear) {
 						const auto& c = p.depth->clear;
 						l->cl->ClearDepthStencilView(
@@ -9843,6 +10984,8 @@ namespace rhi {
 				}
 				const uint64_t slot = static_cast<uint64_t>(entry->values[table.dword]) + table.slotOffset;
 				const D3D12_GPU_DESCRIPTOR_HANDLE handle{ l->csuHeapGpuStart.ptr + slot * l->csuHeapIncrement };
+				if (l->csuHeapCpuStart.ptr)
+					Dx12KeptBakeSlot(l, l->csuHeapCpuStart.ptr + SIZE_T(slot) * l->csuHeapIncrement, static_cast<uint32_t>(slot), "push-index table");
 				if (entry->graphics) {
 					l->cl->SetGraphicsRootDescriptorTable(table.rootIndex, handle);
 				}
@@ -9886,6 +11029,7 @@ namespace rhi {
 			Dx12SetPushIndexTables(impl);
 		}
 		static void cl_bindPipeline(CommandList* cl, PipelineHandle psoH) noexcept {
+			ZoneScopedN("RHI.DX12.BindPipeline");
 			auto* l = dx12_detail::CL(cl);
 			auto* dev = l->dev;
 			if (auto* P = dev->pipelines.get(psoH)) {
@@ -9964,6 +11108,7 @@ namespace rhi {
 			auto* dev = l->dev;
 			for (uint32_t i = 0; i < numViews; ++i) {
 				if (auto* B = dev->resources.get(pBufferViews[i].buffer)) {
+					Dx12KeptBake(l, pBufferViews[i].buffer, B, "vertex buffer");
 					views[i].BufferLocation = B->BufferAddress() + pBufferViews[i].offset;
 					views[i].SizeInBytes = pBufferViews[i].sizeBytes ? pBufferViews[i].sizeBytes : Dx12WholeViewBytes(*B, pBufferViews[i].offset);
 					views[i].StrideInBytes = pBufferViews[i].stride;
@@ -9975,6 +11120,7 @@ namespace rhi {
 			auto* l = dx12_detail::CL(cl);
 			auto* dev = l->dev;
 			if (auto* B = dev->resources.get(view.buffer)) {
+				Dx12KeptBake(l, view.buffer, B, "index buffer");
 				D3D12_INDEX_BUFFER_VIEW ibv{};
 				ibv.BufferLocation = B->BufferAddress() + view.offset;
 				ibv.SizeInBytes = view.sizeBytes ? view.sizeBytes : Dx12WholeViewBytes(*B, view.offset);
@@ -10308,6 +11454,7 @@ namespace rhi {
 			ResourceHandle cntBufH, uint64_t cntOff,
 			uint32_t maxCount) noexcept
 		{
+			ZoneScopedN("RHI.DX12.ExecuteIndirect");
 			if (!cl || !cl->impl) {
 				BreakIfDebugging();
 				return;
@@ -10372,6 +11519,21 @@ namespace rhi {
 #endif
 
 			Dx12NoteCommand(l, "ExecuteIndirect(argument offset, max count, count offset)", argOff, maxCount, cntRes ? cntOff : UINT64_MAX);
+			Dx12KeptBake(l, argBufH, argB, "indirect arguments");
+			if (cntRes)
+				Dx12KeptBake(l, cntBufH, dev->resources.get(cntBufH), "indirect count");
+			if (Dx12SubmitLogEnabled() && l->indirects.size() < Dx12CommandList::kIndirects) {
+				try {
+					auto& record = l->indirects.emplace_back(Dx12CommandList::IndirectRecord{ argB->res, argB->BufferOffset() + argOff, S->commandBytes, maxCount,
+						cntRes != nullptr, Dx12OpenLabel(*l) });
+					record.stride = S->stride;
+					if (cntRes) {
+						record.count = cntRes;
+						if (const auto* c = dev->resources.get(cntBufH)) record.countOffset = c->BufferOffset() + cntOff;
+					}
+				} catch (...) {
+				}
+			}
 			l->cl->ExecuteIndirect(
 				S->sig.Get(),
 				maxCount,
@@ -10395,6 +11557,7 @@ namespace rhi {
 			}
 		}
 		static void cl_setDescriptorHeaps(CommandList* cl, DescriptorHeapHandle csu, std::optional<DescriptorHeapHandle> samp) noexcept {
+			ZoneScopedN("RHI.DX12.SetDescriptorHeaps");
 			auto* l = dx12_detail::CL(cl);
 			auto* dev = l->dev;
 
@@ -10405,6 +11568,10 @@ namespace rhi {
 				if (H->shaderVisible && H->type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
 					l->csuHeapGpuStart = H->gpuStart;
 					l->csuHeapIncrement = H->inc;
+					if (Dx12KeptListCheckMode() > 0) {
+						l->csuHeapCpuStart = H->cpuStart;
+						l->csuHeapCapacity = H->heap->GetDesc().NumDescriptors;
+					}
 				}
 			}
 			if (samp.has_value()) {
@@ -10419,6 +11586,7 @@ namespace rhi {
 		}
 
 		static void cl_barrier(CommandList* cl, const BarrierBatch& b) noexcept {
+			ZoneScopedN("RHI.DX12.Barriers");
 			if (DxRejectInBundle(cl, "a barrier")) {
 				return;
 			}
@@ -10457,9 +11625,11 @@ namespace rhi {
 			// storage so parallel recording does not allocate and free several small
 			// vectors for every barrier call through the process heap.
 			static thread_local std::vector<D3D12_TEXTURE_BARRIER> tex;
+			static thread_local std::vector<D3D12_TEXTURE_BARRIER> initialise;
 			static thread_local std::vector<D3D12_BUFFER_BARRIER>  buf;
 			static thread_local std::vector<D3D12_GLOBAL_BARRIER>  glob;
 			tex.clear();
+			initialise.clear();
 			buf.clear();
 			glob.clear();
 
@@ -10526,6 +11696,7 @@ namespace rhi {
 				const auto& t = b.textures.data[i];
 				auto* T = dev->resources.get(t.texture);
 				if (!T || !T->res) continue;
+				Dx12KeptBake(l, t.texture, T, "texture barrier");
 				if (T->res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
 					BreakIfDebugging();
 					continue;
@@ -10582,6 +11753,23 @@ namespace rhi {
 					commonAccess(tb.LayoutBefore, tb.AccessBefore, "before");
 					commonAccess(tb.LayoutAfter, tb.AccessAfter, "after");
 				}
+				// A discard initialises a render or depth target only in a layout that writes it. Into any other layout (a first use
+				// that copies, and may not run) the target would stay uninitialised, and D3D12 allows no other use of it then. It is
+				// discarded as an attachment first and moved to its layout by a second barrier call.
+				const auto targetFlags = T->res->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+				if (nativeDiscard && targetFlags && l->type == D3D12_COMMAND_LIST_TYPE_DIRECT && tb.LayoutAfter != D3D12_BARRIER_LAYOUT_RENDER_TARGET &&
+					tb.LayoutAfter != D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE && tb.LayoutAfter != D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS) {
+					const bool depth = (targetFlags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+					auto discard = tb;
+					discard.SyncAfter = depth ? D3D12_BARRIER_SYNC_DEPTH_STENCIL : D3D12_BARRIER_SYNC_RENDER_TARGET;
+					discard.AccessAfter = depth ? D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE : D3D12_BARRIER_ACCESS_RENDER_TARGET;
+					discard.LayoutAfter = depth ? D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE : D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+					initialise.push_back(discard);
+					tb.SyncBefore = discard.SyncAfter;
+					tb.AccessBefore = discard.AccessAfter;
+					tb.LayoutBefore = discard.LayoutAfter;
+					tb.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
+				}
 				tex.push_back(tb);
 			}
 
@@ -10594,6 +11782,7 @@ namespace rhi {
 				if (br.queueOwnership != QueueOwnership::None) continue;
 				auto* B = dev->resources.get(br.buffer);
 				if (!B || !B->res) continue;
+				Dx12KeptBake(l, br.buffer, B, "buffer barrier");
 				const auto bufferDesc = B->res->GetDesc();
 				if (bufferDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
 					BreakIfDebugging();
@@ -10672,6 +11861,15 @@ namespace rhi {
 				globalAccess(gb.AccessAfter);
 				listTypeScope(gb);
 				glob.push_back(gb);
+			}
+
+			if (!initialise.empty()) {
+				D3D12_BARRIER_GROUP g{};
+				g.Type = D3D12_BARRIER_TYPE_TEXTURE;
+				g.NumBarriers = (UINT)initialise.size();
+				g.pTextureBarriers = initialise.data();
+				Dx12NoteCommand(l, "Barrier(discards)", initialise.size());
+				l->cl->Barrier(1, &g);
 			}
 
 			// There can be at most one group of each barrier kind. Keep this on the
@@ -10929,6 +12127,7 @@ namespace rhi {
 				return;
 			}
 
+
 			// Build D3D12 copy locations
 			D3D12_TEXTURE_COPY_LOCATION dxDst{};
 			dxDst.pResource = DstT->res.Get();
@@ -10961,13 +12160,17 @@ namespace rhi {
 
 			Dx12NoteCommand(rec, "CopyTextureRegion(dst subresource, src subresource, width << 32 | height)", dxDst.SubresourceIndex, dxSrc.SubresourceIndex,
 				(uint64_t(srcW) << 32) | srcH);
-			// Perform the copy
+			// A whole subresource (no offset, zero extent; a depth of 1 is the whole of a 2D one) is copied with no box: D3D12 then
+			// copies the subresource as stored, which for a block-compressed mip smaller than a block (2x2, 1x1) is the whole block.
+			// A box of the mip's own size is not a multiple of the block there, and the copy is invalid.
+			const bool whole = !src.x && !src.y && !src.z && !src.width && !src.height &&
+				(!src.depth || (src.depth == 1 && SrcT->dim != D3D12_RESOURCE_DIMENSION_TEXTURE3D));
 			// NOTE: Resources must already be in COPY_SOURCE / COPY_DEST layouts respectively.
 			rec->cl->CopyTextureRegion(
 				&dxDst,
 				dst.x, dst.y, dst.z,   // destination offsets
 				&dxSrc,
-				&srcBox);
+				whole ? nullptr : &srcBox);
 		}
 
 		static void cl_copyBufferRegion(CommandList* cl,
@@ -10997,6 +12200,8 @@ namespace rhi {
 				BreakIfDebugging();
 				return;
 			}
+			Dx12KeptBake(rec, dst, D, "copy destination");
+			Dx12KeptBake(rec, src, S, "copy source");
 
 			// Out of either buffer's bounds, D3D12 fails the whole list at Close: skipped and named instead.
 			if (D->kind == Dx12ResourceKind::Buffer && S->kind == Dx12ResourceKind::Buffer &&
@@ -11260,6 +12465,11 @@ namespace rhi {
 				}
 				std::memcpy(found->values.data() + dstOffset32, p32, static_cast<size_t>(num32) * sizeof(uint32_t));
 				found->written |= (num32 >= 64 ? ~0ull : ((1ull << num32) - 1ull)) << dstOffset32;
+				// A root constant may be a bindless heap index (ResourceDescriptorHeap[i]): any value inside the heap is noted as a slot.
+				if (impl->csuHeapCpuStart.ptr && Dx12KeptNotes())
+					for (uint32_t w = 0; w < num32; ++w)
+						if (p32[w] < impl->csuHeapCapacity && p32[w] > 0)
+							Dx12KeptBakeSlot(impl, impl->csuHeapCpuStart.ptr + SIZE_T(p32[w]) * impl->csuHeapIncrement, p32[w], "root constant");
 				found->graphics = found->graphics || graphics;
 				found->compute = found->compute || compute;
 				Dx12SetPushIndexTables(impl, rc->rootIndex, dstOffset32, num32);
@@ -11387,6 +12597,39 @@ namespace rhi {
 		static uint32_t sc_curr(Swapchain* sc) noexcept { return dx12_detail::SC(sc)->pSlProxySC->GetCurrentBackBufferIndex(); }
 		//static ViewHandle sc_rtv(Swapchain* sc, uint32_t i) noexcept { return dx12_detail::SC(sc)->rtvHandles[i]; }
 		static ResourceHandle sc_img(Swapchain* sc, uint32_t i) noexcept { return dx12_detail::SC(sc)->imageHandles[i]; }
+		// Every 300 presents: what BasicRHI holds by site and memory kind (count and bytes), and DXGI's local and non-local usage
+		// against their budgets, so a growth or a budget overrun shows before a device removal.
+		static void Dx12LogLiveMemory(Dx12Device* impl) noexcept {
+			try {
+				static const char* const names[] = { "root-constant pages", "preprocess pages", "descriptor heaps", "buffers", "textures", "heaps", "imports", "other" };
+				static const char* const kinds[] = { "device-local", "ReBAR", "system" };
+				static_assert(std::size(names) == kLiveSites && std::size(kinds) == kLiveKinds);
+				std::string text;
+				for (uint32_t kind = 0; kind < kLiveKinds; ++kind) {
+					std::string part;
+					uint64_t total = 0;
+					for (uint32_t site = 0; site < kLiveSites; ++site) {
+						const uint64_t n = g_dx12LiveCount[site][kind].load(std::memory_order_relaxed);
+						const uint64_t b = g_dx12LiveBytes[site][kind].load(std::memory_order_relaxed);
+						total += b;
+						if (n) part += std::format("{}{} {} ({:.1f} MiB)", part.empty() ? "" : ", ", names[site], n, b / 1048576.0);
+					}
+					if (!part.empty()) text += std::format("; {} {:.1f} MiB: {}", kinds[kind], total / 1048576.0, part);
+				}
+				std::string dxgi;
+				ComPtr<IDXGIAdapter3> a3;
+				if (impl && impl->adapter && SUCCEEDED(impl->adapter.As(&a3)) && a3) {
+					DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonLocal{};
+					if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+						SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocal)))
+						dxgi = std::format("; DXGI local {:.0f} of {:.0f} MiB, non-local {:.0f} of {:.0f} MiB", local.CurrentUsage / 1048576.0,
+							local.Budget / 1048576.0, nonLocal.CurrentUsage / 1048576.0, nonLocal.Budget / 1048576.0);
+				}
+				spdlog::info("BasicRHI D3D12: live memory{}{}", text, dxgi);
+			} catch (...) {
+			}
+		}
+
 		static Result sc_present(Swapchain* sc, bool vsync, const PresentSyncDesc* presentSync) noexcept {
 			auto* s = dx12_detail::SC(sc);
 			// The present goes out on the graphics queue the swapchain was made on. A frame finished on another queue is
@@ -11414,6 +12657,8 @@ namespace rhi {
 			Dx12LogInfoQueueMessagesSince(s->dev->pNativeDevice.Get(), infoQueueStart, 64);
 			if (SUCCEEDED(hr)) {
 				++s->presentCount;
+				if (s->presentCount % 300 == 0)
+					Dx12LogLiveMemory(s->dev);
 			}
 			if (FAILED(hr)) {
 				const uint64_t waitValue = presentSync ? presentSync->wait.value : 0;
@@ -11617,11 +12862,6 @@ namespace rhi {
 		static Result sc_resizeBuffersAfterFrames(Swapchain* sc, uint32_t numBuffers, uint32_t w, uint32_t h, Format newFormat, uint32_t flags) noexcept {
 			return Dx12ResizeSwapchainBuffers(sc, numBuffers, w, h, newFormat, flags, false);
 		}
-		static void sc_extent(Swapchain* sc, uint32_t* w, uint32_t* h) noexcept {
-			auto* s = dx12_detail::SC(sc);
-			if (w) *w = s ? s->w : 0;
-			if (h) *h = s ? s->h : 0;
-		}
 		static void sc_setName(Swapchain* sc, const char* n) noexcept {} // Cannot name IDXGISwapChain
 
 		static DXGI_COLOR_SPACE_TYPE Dx12ColorSpace(SwapchainColorSpace colorSpace) noexcept {
@@ -11774,6 +13014,20 @@ namespace rhi {
 		// DXGI orders the back buffer on the swapchain's queue: there is no acquire to wait on.
 		static TimelinePoint sc_acquirePoint(Swapchain*) noexcept {
 			return {};
+		}
+
+		static Format sc_format(Swapchain* sc) noexcept {
+			auto* s = dx12_detail::SC(sc);
+			if (!s) return Format::Unknown;
+			// DXGI makes the format asked for; the HDR colour spaces fix their own (as sc_setColorSpace does).
+			return s->colorSpace == SwapchainColorSpace::Hdr10St2084 ? Format::R10G10B10A2_UNorm
+				: s->colorSpace == SwapchainColorSpace::ScRgbLinear ? Format::R16G16B16A16_Float
+				: s->sdrFormat;
+		}
+		static void sc_extent(Swapchain* sc, uint32_t* width, uint32_t* height) noexcept {
+			auto* s = dx12_detail::SC(sc);
+			if (width) *width = s ? s->w : 0;
+			if (height) *height = s ? s->h : 0;
 		}
 		// ---------------- Resource vtable funcs ----------------
 
@@ -11928,6 +13182,8 @@ namespace rhi {
 					if (!list)
 						return true;
 					Dx12CloseRecording(*list);
+					if (uint64_t completed = 0; Dx12ListLifetimeMode() > 0 && Dx12ListPending(*list, completed))
+						Dx12ListLifetimeViolation("allocator reset while this list's last submission is pending", *list, completed, -1);
 					return false;
 				});
 			}
@@ -12309,6 +13565,24 @@ namespace rhi {
 			return value;
 		}
 
+		/**
+		 * @brief Signals the fence from the CPU. It does not add to recentSignals, so the submitted-signal guard skips a timeline
+		 * only the host signals: a GPU wait for a host value may be submitted before it.
+		 */
+		static Result tl_timelineHostSignal(Timeline* tl, uint64_t value) noexcept {
+			auto* TL = dx12_detail::TL(tl);
+			if (!TL || !TL->fence) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			if (FAILED(TL->fence->Signal(value))) {
+				RHI_FAIL(Result::Failed);
+			}
+			std::atomic_ref<uint64_t> submitted(TL->lastSubmittedSignalValue);
+			uint64_t seen = submitted.load(std::memory_order_relaxed);
+			while (seen < value && !submitted.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {}
+			return Result::Ok;
+		}
+
 		static Result tl_timelineHostWait(Timeline* tl, const uint64_t p, uint32_t timeout_ms) noexcept {
 			auto* TL = dx12_detail::TL(tl);
 			HANDLE e = CreateEvent(nullptr, FALSE, FALSE, nullptr);
@@ -12449,8 +13723,8 @@ namespace rhi {
 		// ---------------- Helpers ----------------
 
 		void EnableShaderBasedValidation() {
-			CComPtr<ID3D12Debug> spDebugController0;
-			CComPtr<ID3D12Debug1> spDebugController1;
+			ComPtr<ID3D12Debug> spDebugController0;
+			ComPtr<ID3D12Debug1> spDebugController1;
 			VERIFY(D3D12GetDebugInterface(IID_PPV_ARGS(&spDebugController0)));
 			VERIFY(spDebugController0->QueryInterface(IID_PPV_ARGS(&spDebugController1)));
 			spDebugController1->SetEnableGPUBasedValidation(true);
@@ -12618,6 +13892,7 @@ namespace rhi {
 
 		// Clear DRED globals before tearing down the device
 		g_dredDevice = nullptr;
+		g_dredImpl = nullptr;
 		g_dredReportState.store(0, std::memory_order_release);
 		g_breakCallback = nullptr;
 
@@ -12684,6 +13959,77 @@ namespace rhi {
 		Dx12ShutdownReShapeRuntime(this);
 	}
 
+
+	namespace {
+		/**
+		 * @brief The live ledger's totals by site and kind to a_path (D3D12 counts no single allocations), and every live resource
+		 * to a_path + ".resources.csv": its bytes, whether it owns its memory (committed), is placed in a heap or packed into one.
+		 */
+		Result d_writeLiveMemoryCsv(const Device* d, const char* a_path) noexcept {
+			auto* impl = d ? static_cast<Dx12Device*>(d->impl) : nullptr;
+			if (!impl || !a_path || !*a_path) return Result::InvalidArgument;
+			try {
+				static const char* const names[] = { "root-constant pages", "preprocess pages", "descriptor heaps", "buffers", "textures", "heaps", "imports", "other" };
+				static const char* const kinds[] = { "device-local", "ReBAR", "system" };
+				static_assert(std::size(names) == kLiveSites && std::size(kinds) == kLiveKinds);
+				bool written = false;
+				if (FILE* file = std::fopen(a_path, "w")) {
+					std::fprintf(file, "bytes,count,site,kind\n");
+					for (uint32_t site = 0; site < kLiveSites; ++site)
+						for (uint32_t kind = 0; kind < kLiveKinds; ++kind)
+							if (const uint64_t n = g_dx12LiveCount[site][kind].load(std::memory_order_relaxed))
+								std::fprintf(file, "%llu,%llu,%s,%s\n", static_cast<unsigned long long>(g_dx12LiveBytes[site][kind].load(std::memory_order_relaxed)),
+									static_cast<unsigned long long>(n), names[site], kinds[kind]);
+					written = std::fclose(file) == 0;
+				}
+				struct Row { uint64_t bytes = 0; bool texture = false; bool committed = false; bool packed = false; bool placed = false; uint32_t width = 0, height = 0, layers = 0, mips = 0, format = 0; ID3D12Resource* res = nullptr; std::string name; };
+				std::vector<Row> rows;
+				{
+					std::shared_lock lock(impl->resources.mutex);
+					rows.reserve(impl->resources.slots.size());
+					for (const auto& slot : impl->resources.slots) {
+						if (!slot.alive || !slot.obj.res) continue;
+						const auto& r = slot.obj;
+						Row row;
+						row.texture = r.kind == Dx12ResourceKind::Texture;
+						row.committed = r.live != nullptr;
+						row.packed = r.packed;
+						row.placed = r.placedHeap != nullptr;
+						row.format = static_cast<uint32_t>(r.fmt);
+						if (row.texture) {
+							row.width = r.tex.w; row.height = r.tex.h; row.layers = (std::max)(r.tex.arraySize, r.tex.depth); row.mips = r.tex.mips;
+						} else {
+							row.bytes = r.buf.size;
+							row.width = static_cast<uint32_t>((std::min<uint64_t>)(r.buf.size, UINT32_MAX));
+						}
+						if (r.packed) row.name = r.name;
+						row.res = r.res.Get();
+						row.res->AddRef();
+						rows.push_back(std::move(row));
+					}
+				}
+				for (auto& row : rows) {
+					if (row.texture && impl->pNativeDevice) {
+						const D3D12_RESOURCE_DESC desc = row.res->GetDesc();
+						row.bytes = impl->pNativeDevice->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+					}
+					if (row.name.empty()) row.name = Dx12KeptName(row.res);
+					row.res->Release();
+					row.res = nullptr;
+				}
+				std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.bytes > b.bytes; });
+				FILE* file = std::fopen((std::string(a_path) + ".resources.csv").c_str(), "w");
+				if (!file) return Result::Failed;
+				std::fprintf(file, "bytes,texture,committed,placed,packed,width,height,layers,mips,format,name\n");
+				for (const auto& row : rows)
+					std::fprintf(file, "%llu,%d,%d,%d,%d,%u,%u,%u,%u,%u,%s\n", static_cast<unsigned long long>(row.bytes), row.texture ? 1 : 0, row.committed ? 1 : 0,
+						row.placed ? 1 : 0, row.packed ? 1 : 0, row.width, row.height, row.layers, row.mips, row.format, row.name.c_str());
+				return std::fclose(file) == 0 && written ? Result::Ok : Result::Failed;
+			} catch (...) {
+				return Result::Failed;
+			}
+		}
+	}
 
 	const DeviceVTable g_devvt = {
 		&d_createPipelineFromStream,
@@ -12775,7 +14121,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		18u,
+		21u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -12785,7 +14131,10 @@ namespace rhi {
 		&d_queryFormatSupport,
 		&d_createSwapchainFromDesc,
 		&d_retargetBufferViewRef,
-		&d_hasBufferViewRef
+		&d_hasBufferViewRef,
+		&d_missingRequiredFeatures,
+		&d_setBufferViewRefSlots,
+		&d_writeLiveMemoryCsv
 	};
 
 	const QueueVTable g_qvt = {
@@ -12872,7 +14221,7 @@ namespace rhi {
 		&sc_present,
 		&sc_resizeBuffers,
 		&sc_setName,
-		5u,
+		6u,
 		&sc_caps,
 		&sc_isColorSpaceSupported,
 		&sc_setColorSpace,
@@ -12884,8 +14233,9 @@ namespace rhi {
 		&sc_presentCount,
 		&sc_waitForPresent,
 		&sc_acquirePoint,
-		&sc_resizeBuffersAfterFrames,
-		&sc_extent };
+		&sc_extent,
+		&sc_format,
+		&sc_resizeBuffersAfterFrames };
 	const ResourceVTable g_buf_rvt = {
 		&buf_map,
 		&buf_unmap,
@@ -12937,7 +14287,8 @@ namespace rhi {
 		&tl_timelineCompletedValue,
 		&tl_timelineHostWait,
 		&tl_setName,
-		1u
+		2u,
+		&tl_timelineHostSignal
 	};
 	const HeapVTable g_hevt = {
 		&h_setName,
@@ -13018,6 +14369,7 @@ namespace rhi {
 		// native driver path without changing the system-wide d3dconfig state.
 		// The debug layer and crash markers both ask for DRED.
 		bool enableDred = ci.enableDebug || ci.enableCrashMarkers;
+		g_dx12Markers.enabled.store(ci.enableCrashMarkers, std::memory_order_relaxed);
 		char* dredEnvironment = nullptr;
 		size_t dredEnvironmentLength = 0;
 		if (_dupenv_s(&dredEnvironment, &dredEnvironmentLength, "SARP_D3D12_DRED") == 0 && dredEnvironment) {
@@ -13062,7 +14414,8 @@ namespace rhi {
 			adapter = Dx12ChooseAdapter(impl->pNativeFactory.Get());
 		}
 		if (!adapter) {
-			spdlog::error("DX12 device setup: failed to find a hardware adapter supporting D3D feature level 12_0");
+			spdlog::error(ci.requireAdapterLuid ? "DX12 device setup: the requested adapter is missing, a software adapter, or below D3D feature level 12_0"
+				: "DX12 device setup: failed to find a hardware adapter supporting D3D feature level 12_0 and enhanced barriers");
 			RHI_FAIL(Result::Unsupported);
 		}
 		adapter.As(&impl->adapter);
@@ -13233,8 +14586,28 @@ namespace rhi {
 		impl->packSmallBuffers = ci.smallBufferPacking == DeviceCreateInfo::SmallBufferPacking::Forced ||
 			(ci.smallBufferPacking == DeviceCreateInfo::SmallBufferPacking::Default && !ci.enableDebug);
 
+		// RGP reads D3D12 pass names only from AMD's driver extension, not from BeginEvent. The extension's DLL comes with AMD's
+		// driver, so on another vendor's driver it is absent and labels stay BeginEvent only.
+		if (ci.enableDebugLabels) {
+			HMODULE amd = GetModuleHandleW(L"amdxc64.dll");
+			if (!amd)
+				amd = LoadLibraryW(L"amdxc64.dll");
+			using CreateInterface = HRESULT(__cdecl*)(IUnknown*, REFIID, void**);
+			const auto create = amd ? reinterpret_cast<CreateInterface>(GetProcAddress(amd, "AmdExtD3DCreateInterface")) : nullptr;
+			ComPtr<Dx12AmdExtFactory> factory;
+			HRESULT hr = create ? create(impl->pNativeDevice.Get(), __uuidof(Dx12AmdExtFactory), reinterpret_cast<void**>(factory.GetAddressOf())) : E_NOINTERFACE;
+			if (SUCCEEDED(hr) && factory)
+				hr = factory->CreateInterface(impl->pNativeDevice.Get(), __uuidof(Dx12AmdExtDevice1), reinterpret_cast<void**>(impl->amdMarkers.GetAddressOf()));
+			if (impl->amdMarkers)
+				spdlog::info("BasicRHI D3D12: debug labels also go to AMD's driver extension (RGP markers)");
+			else
+				spdlog::info("BasicRHI D3D12: no AMD driver extension for RGP markers ({}); labels are BeginEvent only", amd ? std::format("0x{:08X}", static_cast<uint32_t>(hr)) : std::string("amdxc64.dll not found"));
+		}
+
 		// Register for process-wide abnormal-exit diagnostics in every build.
 		g_dredDevice = impl->pNativeDevice.Get();
+		g_dredImpl = impl.get();
+		g_logQueueIndirects = &Dx12LogQueueIndirectsForReport;
 		g_dredReportState.store(0, std::memory_order_release);
 		g_breakCallback = &LogDredData;
 
@@ -13421,7 +14794,7 @@ namespace rhi {
 						const auto& fence = impl->timelines.slots[a_index].obj.fence;
 						completed = fence ? fence->GetCompletedValue() : 0;
 					}
-					return fmt::format(" {}{}{}{}", name, a_wait ? ">=" : "=", a_value, a_wait && completed < a_value ? " (not reached)" : "");
+					return std::format(" {}{}{}{}", name, a_wait ? ">=" : "=", a_value, a_wait && completed < a_value ? " (not reached)" : "");
 				};
 				std::shared_lock queueLock(impl->queues.mutex);
 				for (uint32_t q = 0; q < impl->queues.slots.size(); ++q) {
@@ -13433,7 +14806,7 @@ namespace rhi {
 					spdlog::critical("DX12 queue {}: the last {} of {} submissions, oldest first", q, log.count - first, log.count);
 					for (uint64_t seq = first; seq < log.count; ++seq) {
 						const auto& e = log.entries[seq % Dx12SubmitLog::kEntries];
-						std::string text = fmt::format("  #{} {} thread {} lists {}:", e.seq, e.kind, e.thread, e.lists);
+						std::string text = std::format("  #{} {} thread {} lists {}:", e.seq, e.kind, e.thread, e.lists);
 						for (uint8_t w = 0; w < e.waitCount; ++w) text += describe(e.waits[w].first, e.waits[w].second, true);
 						text += " ->";
 						for (uint8_t s = 0; s < e.signalCount; ++s) text += describe(e.signals[s].first, e.signals[s].second, false);
@@ -13442,6 +14815,9 @@ namespace rhi {
 				}
 			} catch (...) {
 			}
+			Dx12LogQueueIndirects(impl, true);
+			// The GPU still runs the stuck work, so the crash markers name the list and the label it stopped after.
+			Dx12DumpCrashMarkers();
 			return logged;
 		}
 
@@ -13469,10 +14845,6 @@ namespace rhi {
 				return false;
 			D3D12_CPU_DESCRIPTOR_HANDLE handle = H->cpuStart;
 			handle.ptr += SIZE_T(slot) * H->inc;
-			// The buffer view refs' region is written in staging and copied into each full-size heap.
-			const auto& refs = impl->viewRefs;
-			if (H->type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && refs.ready && slot >= refs.firstSlot && slot < refs.firstSlot + BUFFER_VIEW_REF_SLOTS)
-				handle = Dx12ViewRefStaging(refs, slot - refs.firstSlot);
 			std::lock_guard lock(impl->capture.mutex);
 			const auto found = impl->capture.slots.find(handle.ptr);
 			if (found == impl->capture.slots.end())

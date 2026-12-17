@@ -737,10 +737,10 @@ namespace rhi {
 	// pushes it from the slots before the next draw or dispatch after the triggers above (and after
 	// ExecuteCommands), and skips a push of unchanged slots. The descriptors are read at record time, so
 	// they must be written before then (as D3D12's static descriptors). A layout past the uniform buffer
-	// limits, a device without push descriptors, an adopted device and BASICRHI_VK_BOUND_UBO=0 fall back
-	// to the lowering below (rhi::vulkan::BoundUniformBuffers tells which). The descriptor-buffer model
-	// (and the fallback) lowers it like a heap-indexed constant buffer whose index is read from push data
-	// (or from the spill image when that dword is spilled).
+	// limits and a device without push descriptors fall back to the lowering below
+	// (rhi::vulkan::BoundUniformBuffers tells which). The descriptor-buffer model (and the fallback)
+	// lowers it like a heap-indexed constant buffer whose index is read from push data (or from the
+	// spill image when that dword is spilled).
 	enum class LayoutRangeSource : uint32_t {
 		HeapSlot,         // binding b reads descriptor heap slot b
 		IndirectIndex,    // binding (binding + i) reads the heap slot whose index (uint32) is at record + recordOffset + 4 * i;
@@ -892,13 +892,25 @@ namespace rhi {
 		uint64_t offset{ 0 };
 	};
 
-	// A shader's way to a buffer (rhi_shader_abi.h, BUFFER_VIEW_REF_*): the heap slot of the buffer's raw SRV (its raw UAV is the
+	// A shader's way to a buffer (rhi_shader_abi.h): the heap slot of the buffer's raw SRV (its raw UAV is the
 	// slot after it) and a byte offset into the buffer. View slot 0 names no buffer.
 	struct BufferViewRef {
 		uint32_t viewSlot{ 0 };
 		uint32_t byteOffset{ 0 };
 		explicit operator bool() const noexcept { return viewSlot != 0; }
 		bool operator==(const BufferViewRef&) const noexcept = default;
+	};
+
+	// Where buffer view ref pairs go (Device::SetBufferViewRefSlots): two adjacent slots of the client's shader-visible resource heap
+	// per buffer, from the client's own slot allocator. The device writes the pair's descriptors into those slots and never touches
+	// any other slot.
+	struct BufferViewRefSlotSource {
+		void* user = nullptr;
+		// Two adjacent free slots: the first, or 0 when the heap has none left. Slot 0 is never a pair. Any thread, under no device lock.
+		uint32_t(*allocatePair)(void* user) noexcept = nullptr;
+		// Gives back a pair allocatePair handed out. The GPU work that may read it is done, so the slots may be reused at once.
+		// Any thread, under no device lock.
+		void(*releasePair)(void* user, uint32_t firstSlot) noexcept = nullptr;
 	};
 
 	struct SrvDesc {
@@ -2016,7 +2028,14 @@ namespace rhi {
 	struct RayTracingPipelineConfigDesc { uint32_t maxTraceRecursionDepth{ 1 }; };
 
 	struct SubobjLayout { PipelineLayoutHandle layout{}; };
-	struct SubobjShader { ShaderStage stage{}; ShaderBinary bytecode{}; std::string entryPoint{}; };
+	struct SubobjShader {
+		ShaderStage stage{};
+		ShaderBinary bytecode{};
+		std::string entryPoint{};
+		// Lanes per wave the shader should run with; 0 leaves it to the driver. Vulkan honours it for a pixel or compute stage on a device
+		// with several sizes (AMD: 32 and 64) that supports it. Others ignore it, so it must not change what the shader computes.
+		uint32_t preferredWaveSize{};
+	};
 	struct SubobjRaster { RasterState rs{}; };
 	struct SubobjBlend { BlendState bs{}; };
 	struct SubobjDepth { DepthStencilState ds{}; };
@@ -2303,6 +2322,27 @@ namespace rhi {
 	}
 
 	enum class ResourceType : uint32_t { Unknown, Buffer, Texture1D, Texture2D, Texture3D, AccelerationStructure };
+
+	// How long a resource's contents live. BasicRHI only carries it; the layer above gives it meaning (OpenRenderGraph moves a
+	// resource's memory by it: what a move must copy, and when the switch may happen). Every created resource states one:
+	// creation refuses Unspecified.
+	enum class ContentLifetime : uint8_t {
+		Unspecified,  // refused at creation
+		Transient,    // written before any read each frame, read only within that frame
+		History,      // read in a later frame (ping-pong, temporal accumulation)
+		Persistent,   // written now and then (once, on a settings change, by streaming), read across frames
+		Static,       // written once, then only read (sealed)
+	};
+	constexpr const char* ContentLifetimeName(ContentLifetime value) noexcept {
+		switch (value) {
+		case ContentLifetime::Transient: return "Transient";
+		case ContentLifetime::History: return "History";
+		case ContentLifetime::Persistent: return "Persistent";
+		case ContentLifetime::Static: return "Static";
+		default: return "Unspecified";
+		}
+	}
+
 	struct ResourceDesc {
 		ResourceType type = ResourceType::Unknown;
 		HeapType heapType = HeapType::DeviceLocal;
@@ -2311,6 +2351,8 @@ namespace rhi {
 		const char* debugName = nullptr;
 		Span<Format> castableFormats;
 		QueueSharing queueSharing = QueueSharing::Exclusive;
+		// Required: creation (committed, placed, through the allocator) refuses Unspecified.
+		ContentLifetime contentLifetime = ContentLifetime::Unspecified;
 		union {
 			TextureDesc texture;
 			BufferDesc buffer;
@@ -2762,6 +2804,8 @@ namespace rhi {
 		Result(*hostWait)(Timeline*, const uint64_t, uint32_t timeout_ms) noexcept; // blocks until reached or timeout
 		void (*setName)(Timeline*, const char*) noexcept;
 		uint32_t abi_version = 1;
+		// abi_version 2. Sets the timeline to the value from the CPU. GPU waits for it may be submitted before it.
+		Result (*hostSignal)(Timeline*, uint64_t value) noexcept = nullptr;
 	};
 	class Timeline {
 	public:
@@ -2778,12 +2822,14 @@ namespace rhi {
 		uint64_t GetCompletedValue() noexcept { return vt->getCompletedValue(this); }
 		Result HostWait(const uint64_t p, uint32_t timeout_ms = UINT32_MAX) noexcept { return vt->hostWait(this, p, timeout_ms); }
 		void SetName(const char* n) noexcept { vt->setName(this, n); }
+		/** @brief Signals the value from the CPU. Values must rise. Unsupported (older backend) when hostSignal is null. */
+		Result HostSignal(uint64_t value) noexcept { return vt->hostSignal ? vt->hostSignal(this, value) : Result::Unsupported; }
 	private:
 		TimelineHandle handle;
 	};
 
 	// A queue's progress (Queue::Progress): the timeline every submission on the queue signals, and the value of the last
-	// one. Everything submitted so far has completed once the timeline reaches `submitted`.
+	// one. Everything submitted so far, a submission under way included, has completed once the timeline reaches `submitted`.
 	struct QueueProgress {
 		Timeline timeline;
 		uint64_t submitted = 0;
@@ -2852,7 +2898,7 @@ namespace rhi {
 			if (vt->abi_version >= 3 && vt->tracyGpuFrameBegin) vt->tracyGpuFrameBegin(this, &firstCommandList);
 		}
 		// What has been submitted to this queue, by any caller: an invalid timeline when nothing has been yet (or the backend has
-		// no timelines).
+		// no timelines). It doesn't wait for a submission another thread is making.
 		QueueProgress Progress() const noexcept {
 			return vt->abi_version >= 4 && vt->progress ? vt->progress(this) : QueueProgress{};
 		}
@@ -2864,8 +2910,10 @@ namespace rhi {
 	};
 
 	// What a present waits for: the queue that produced the frame and the timeline point its last submission signals. The
-	// wait runs on the GPU. The present goes out on that queue, and the next image's acquire is ordered before later work
-	// on it. Work on any other queue that touches the next back buffer waits on Swapchain::AcquirePoint() first.
+	// wait runs on the GPU. The present goes out on that queue. Vulkan acquires the next image on a thread of its own, so the
+	// present returns without waiting for the presentation engine; the first read of CurrentImageIndex() or AcquirePoint()
+	// (else the next Present) waits for that acquire and orders it before the work that queue receives after the read. Work
+	// on any other queue that touches the next back buffer waits on Swapchain::AcquirePoint() first.
 	struct PresentSyncDesc {
 		Queue queue;
 		TimelinePoint wait{};
@@ -3058,6 +3106,8 @@ namespace rhi {
 		uint64_t loadedBytes = 0; // payload read from the file
 		uint64_t savedBytes = 0;  // payload of the last save
 		uint32_t saves = 0;
+		uint32_t unchangedSaves = 0;  // saves that left the file alone: the payload was the one it holds
+		uint64_t skippedBytes = 0;    // a file over its size cap, not read: the next save replaces it with this session's pipelines
 		// Vulkan's pipeline binary store (VK_KHR_pipeline_binary, beside the cache file): pipelines of the lowered binding models
 		// made from stored driver binaries, with no shader lowering and no compile. Off on other backends and devices.
 		PipelineCacheLoadResult binaryLoad = PipelineCacheLoadResult::Off;
@@ -3071,6 +3121,11 @@ namespace rhi {
 		// Changes since the store was opened (entries added, loaded entries used for the first time): a save writes the store
 		// when this moved. Callers that save when `misses` moves should watch this too.
 		uint64_t binaryChanges = 0;
+		// Time spent in the driver's pipeline creation calls made through the cache, split as `hits` and `misses` are, and the
+		// slowest single call. Calls of several threads add up, so the totals can exceed the wall time.
+		uint64_t hitNanoseconds = 0;
+		uint64_t missNanoseconds = 0;
+		uint64_t slowestNanoseconds = 0;
 	};
 
 	/** @brief What an optimally tiled texture of a format can be used as (FormatSupport::usage). */
@@ -3365,9 +3420,11 @@ namespace rhi {
 		// abi_version 3.
 		TimelinePoint(*acquirePoint)(Swapchain*) noexcept = nullptr;
 		// abi_version 4.
-		Result(*resizeBuffersAfterFrames)(Swapchain*, uint32_t bufferCount, uint32_t w, uint32_t h, Format newFormat, uint32_t flags) noexcept = nullptr;
+		void (*extent)(Swapchain*, uint32_t* width, uint32_t* height) noexcept = nullptr;
 		// abi_version 5.
-		void(*extent)(Swapchain*, uint32_t* w, uint32_t* h) noexcept = nullptr;
+		Format(*format)(Swapchain*) noexcept = nullptr;
+		// abi_version 6.
+		Result(*resizeBuffersAfterFrames)(Swapchain*, uint32_t bufferCount, uint32_t w, uint32_t h, Format newFormat, uint32_t flags) noexcept = nullptr;
 	};
 
 	class Swapchain {
@@ -3384,6 +3441,8 @@ namespace rhi {
 		const SwapChainHandle& GetHandle() const noexcept { return handle; }
 
 		inline uint32_t ImageCount() noexcept;
+		/** @brief The image the next Present shows. Vulkan: the first read after a Present waits for the next image's acquire
+		 * (PresentSyncDesc). Read it on the thread that presents. */
 		inline uint32_t CurrentImageIndex() noexcept;
 		//inline ViewHandle RTV(uint32_t i) noexcept;
 		inline ResourceHandle Image(uint32_t i) noexcept;
@@ -3402,15 +3461,8 @@ namespace rhi {
 		/// releases and takes the images; Vulkan waits for the present queue and the presented frames. A backend without it runs
 		/// ResizeBuffers, which waits for the device.
 		inline Result ResizeBuffersAfterFrames(uint32_t bufferCount, uint32_t w, uint32_t h, Format newFmt, uint32_t flags) noexcept {
-			if (vt->abi_version >= 4 && vt->resizeBuffersAfterFrames) return vt->resizeBuffersAfterFrames(this, bufferCount, w, h, newFmt, flags);
+			if (vt->abi_version >= 6 && vt->resizeBuffersAfterFrames) return vt->resizeBuffersAfterFrames(this, bufferCount, w, h, newFmt, flags);
 			return ResizeBuffers(bufferCount, w, h, newFmt, flags);
-		}
-		/// The images' size, which may differ from the one asked for: a Vulkan surface's extent is the window's (Win32). False
-		/// without the query (abi_version below 5).
-		inline bool Extent(uint32_t& w, uint32_t& h) noexcept {
-			if (vt->abi_version < 5 || !vt->extent) return false;
-			vt->extent(this, &w, &h);
-			return true;
 		}
 
 		/// What this swapchain can do: tearing, vsync switching, present wait, HDR metadata.
@@ -3478,6 +3530,27 @@ namespace rhi {
 		TimelinePoint AcquirePoint() noexcept {
 			return vt->abi_version >= 3 && vt->acquirePoint ? vt->acquirePoint(this) : TimelinePoint{};
 		}
+
+		/**
+		 * @brief The size of the images, which can differ from the size asked for. Vulkan: the surface's current extent
+		 * when the images were made, so a window that changed size since the request gives images of the new size. Read
+		 * it again after every Present, ResizeBuffers and SetColorSpace. Returns false when the backend cannot say.
+		 */
+		bool Extent(uint32_t& width, uint32_t& height) noexcept {
+			if (vt->abi_version < 4 || !vt->extent) return false;
+			vt->extent(this, &width, &height);
+			return true;
+		}
+
+		/**
+		 * @brief The images' format, which can differ from the one asked for: Vulkan takes an 8-bit UNORM format when the
+		 * surface has no SrgbNonlinear entry for the requested one (NVIDIA's X11 at 24-bit depth offers no 10-bit format),
+		 * and the HDR colour spaces fix their own. Read it again after every ResizeBuffers and SetColorSpace. Unknown when
+		 * the backend cannot say.
+		 */
+		Format ImageFormat() noexcept {
+			return vt->abi_version >= 5 && vt->format ? vt->format(this) : Format::Unknown;
+		}
 	private:
 		// A version 2 entry the backend filled in.
 		template<class Fn> bool Has(Fn fn) const noexcept { return vt->abi_version >= 2 && fn != nullptr; }
@@ -3518,6 +3591,15 @@ namespace rhi {
 		virtual uint64_t WakeVersion() const noexcept = 0;
 		virtual Result Notify() noexcept = 0;
 		virtual Result Wait(Span<TimelinePoint> points, uint64_t observedWake) noexcept = 0;
+	};
+
+	/**
+	 * @brief What a host's own shaders and passes need of a device on top of what BasicRHI needs (Device::MissingRequiredFeatures).
+	 * Each is a feature the host has no fallback for.
+	 */
+	struct DeviceRequirements {
+		bool int64ShaderOps = false;    // 64-bit integers in shaders: Vulkan shaderInt64, D3D12 Int64ShaderOps
+		bool depthClipDisable = false;  // rasterizer states with depth clipping off: Vulkan depthClamp (always there on D3D12)
 	};
 
 	struct DeviceVTable {
@@ -3636,6 +3718,12 @@ namespace rhi {
 		// abi_version 18: a buffer view ref pair handed from one buffer to another (a moved buffer keeps its slot).
 		Result(*retargetBufferViewRef)(Device*, ResourceHandle from, ResourceHandle to) noexcept = nullptr;
 		bool(*hasBufferViewRef)(Device*, ResourceHandle) noexcept = nullptr;
+		// abi_version 19: the features the device lacks that nothing can stand in for.
+		Result(*missingRequiredFeatures)(const Device*, const DeviceRequirements&, std::vector<std::string>&) noexcept = nullptr;
+		// abi_version 20: buffer view ref pairs in slots of the client's heap.
+		Result(*setBufferViewRefSlots)(Device*, DescriptorHeapHandle, const BufferViewRefSlotSource&) noexcept = nullptr;
+		// abi_version 21: the live ledger's allocations and the live resources, written to files on demand.
+		Result(*writeLiveMemoryCsv)(const Device*, const char* path) noexcept = nullptr;
 	};
 
 
@@ -3793,8 +3881,8 @@ namespace rhi {
 		void DestroyAccelerationStructure(AccelerationStructureHandle h) noexcept { deletionContext.DestroyAccelerationStructure(h); }
 		uint64_t GetAccelerationStructureDeviceAddress(AccelerationStructureHandle h) noexcept { return vt->getAccelerationStructureDeviceAddress(this, h); }
 		uint64_t GetBufferDeviceAddress(GpuBufferAddress address) noexcept { return vt->getBufferDeviceAddress ? vt->getBufferDeviceAddress(this, address) : 0; }
-		// The buffer's view ref at address.offset (rhi_shader_abi.h, BUFFER_VIEW_REF_*): its raw view pair, made on the first ask and
-		// freed with the buffer. {0, 0} when the buffer has none (no reserved region, the region full, a readback buffer, an offset
+		// The buffer's view ref at address.offset (rhi_shader_abi.h): its raw view pair, made on the first ask and freed with the
+		// buffer. {0, 0} when the buffer has none (no heap set with SetBufferViewRefSlots, the heap full, a readback buffer, an offset
 		// past 4 GiB).
 		BufferViewRef GetBufferViewRef(GpuBufferAddress address) noexcept { return vt->getBufferViewRef ? vt->getBufferViewRef(this, address) : BufferViewRef{}; }
 		/**
@@ -3810,6 +3898,20 @@ namespace rhi {
 		 */
 		Result RetargetBufferViewRef(ResourceHandle from, ResourceHandle to) noexcept {
 			return vt->abi_version >= 18 && vt->retargetBufferViewRef ? vt->retargetBufferViewRef(this, from, to) : Result::Unsupported;
+		}
+		/**
+		 * @brief Sets the heap buffer view ref pairs go in, and the allocator their slots come from.
+		 *
+		 * The heap is the client's shader-visible CBV/SRV/UAV heap, the one shaders index refs in. Until it is set, GetBufferViewRef
+		 * returns {0, 0}. Setting it again, or clearing it with an invalid handle, drops every pair without giving its slots back:
+		 * refs already handed out then read whatever the old slots hold. Destroying the heap clears it the same way.
+		 * `source` must stay valid until the heap is cleared or destroyed.
+		 *
+		 * @return Ok. InvalidArgument for a heap that is not a shader-visible resource heap or a source without both functions.
+		 * Unsupported when the backend has no view refs.
+		 */
+		Result SetBufferViewRefSlots(DescriptorHeapHandle heap, const BufferViewRefSlotSource& source) noexcept {
+			return vt->abi_version >= 20 && vt->setBufferViewRefSlots ? vt->setBufferViewRefSlots(this, heap, source) : Result::Unsupported;
 		}
 		/** @brief True when the buffer has a view ref pair (GetBufferViewRef made one and it was not retargeted away). */
 		bool HasBufferViewRef(ResourceHandle buffer) noexcept {
@@ -3842,6 +3944,20 @@ namespace rhi {
 			(void)QueryFeatureInfo(&info.header);
 			return info;
 		}
+		// The driver objects the backend has alive and the driver's own memory by object type (DriverObjectsFeatureInfo).
+		// `counted` is false where the backend does not count them.
+		DriverObjectsFeatureInfo DriverObjectStats() const noexcept {
+			DriverObjectsFeatureInfo info{};
+			(void)QueryFeatureInfo(&info.header);
+			return info;
+		}
+		/**
+		 * @brief Writes every allocation of the live ledger to `path` (CSV: bytes, site, kind, name, largest first) and every live
+		 * resource with its memory to `path` + ".resources.csv". Unsupported where the backend has neither (abi_version 21).
+		 */
+		Result WriteLiveMemoryCsv(const char* path) const noexcept {
+			return vt->abi_version >= 21 && vt->writeLiveMemoryCsv ? vt->writeLiveMemoryCsv(this, path) : Result::Unsupported;
+		}
 		Result SetResidencyPriority(const Span<PageableRef>& resources, ResidencyPriority p) const noexcept { return vt->setResidencyPriority(this, resources, p); }
 		Result QueryVideoMemoryInfo(uint32_t nodeIndex, MemorySegmentGroup segmentGroup, VideoMemoryInfo& out) const noexcept {
 			return vt->queryVideoMemoryInfo(this, nodeIndex, segmentGroup, out);
@@ -3850,7 +3966,9 @@ namespace rhi {
 		 * @brief Opens the on-disk pipeline cache at `path` (null closes it), replacing any open one without saving it.
 		 * Every pipeline created afterwards goes through it. A file for another device or driver, or a damaged one, is
 		 * ignored and replaced on the next save. DeviceCreateInfo::pipelineCachePath opens one at creation; an adopted
-		 * device opens it here. Call it before creating pipelines, not while other threads create them.
+		 * device opens it here. Call it before creating pipelines, not while other threads create them. Vulkan keeps one
+		 * set of files per device configuration (its enabled extensions and features): `path` gets `.dev<hash>` before
+		 * its extension, so DXVK's device and BasicRHI's own never load each other's pipelines.
 		 */
 		Result OpenPipelineCache(const char* path) noexcept {
 			return vt->abi_version >= 15 && vt->openPipelineCache ? vt->openPipelineCache(this, path) : Result::Unsupported;
@@ -3874,6 +3992,15 @@ namespace rhi {
 		Result QueryFormatSupport(Format format, FormatSupport& out) const noexcept {
 			out = {};
 			return vt->abi_version >= 16 && vt->queryFormatSupport ? vt->queryFormatSupport(this, format, out) : Result::Unsupported;
+		}
+		/**
+		 * @brief Every feature the device lacks that BasicRHI, or the host's a_requirements, has no other path for, one readable entry
+		 * each (such as "Vulkan 1.3 (the driver reports 1.2)"). Each check is logged. Call once, after the device is created or
+		 * adopted and before any work. Unsupported (out empty) on an older backend.
+		 */
+		Result MissingRequiredFeatures(const DeviceRequirements& a_requirements, std::vector<std::string>& out) const noexcept {
+			out.clear();
+			return vt->abi_version >= 19 && vt->missingRequiredFeatures ? vt->missingRequiredFeatures(this, a_requirements, out) : Result::Unsupported;
 		}
 		void CheckDebugMessages() noexcept { if (vt->checkDebugMessages) vt->checkDebugMessages(this); }
 		void Destroy() noexcept { vt->destroyDevice(this); impl = nullptr; vt = nullptr; }
@@ -4106,6 +4233,9 @@ namespace rhi {
 		// D3D12: turns on DRED auto-breadcrumbs, breadcrumb context and page-fault reports without the debug layer. The
 		// DRED report is logged on device removal. SARP_D3D12_DRED=0 still turns DRED off.
 		bool enableCrashMarkers = false;
+		// Vulkan: VK_EXT_debug_utils without the validation layer, so command buffers carry the debug labels and objects
+		// their names. Profilers (RGP, Nsight) then show pass names. enableDebug implies it. D3D12 issues its events always.
+		bool enableDebugLabels = false;
 		// D3D12: a borrowed ID3D12DeviceFactory (from ID3D12SDKConfiguration1::CreateDeviceFactory). BasicRHI then creates
 		// the device, the debug layer and the DRED settings through it, instead of through the process's D3D12 runtime.
 		// A DLL host uses it to load an Agility SDK: only an executable can export D3D12SDKVersion. BasicRHI keeps a
@@ -4158,6 +4288,12 @@ namespace rhi {
 		const void* (*vulkanRegisterCheckpoint)(void* user, const char* name) noexcept = nullptr;
 		void* vulkanCheckpointUser = nullptr;
 		bool vulkanDetailedCheckpoints = false;
+		// Vulkan: when the transfer-only family has a single queue, keep it for Device::CreateQueue(QueueKind::Copy) (a dedicated
+		// uploader) and let the primary copy kind alias the graphics queue, as an adopted device does without a spare queue. The
+		// transfer family stays in Concurrent resources' sharing. Without a transfer-only family, a compute family's queue beyond the
+		// primary one is kept the same way, or the primary one itself when no queue is free (the compute kind then aliases the
+		// graphics queue). False: the primary copy kind takes the transfer queue, and CreateQueue finds no other.
+		bool vulkanSpareSingleCopyQueue = false;
 	};
 
 	// Accepts any blob exposing GetBufferPointer/GetBufferSize (ID3DBlob, IDxcBlob) without
@@ -4473,10 +4609,21 @@ namespace rhi {
 			uint32_t thread = 0;               // the submitting thread's id
 			Kind kind = Kind::Submit;
 			std::vector<uint64_t> lists;       // CommandList handles, in submission order
+			std::vector<std::string> names;    // each list's SetName, in the order of lists
+			uint64_t serial = 0;               // a Submit's number, which its GpuTime names; 0 for the other kinds
 			// With the command census on (rhi::census) as well: each list's census label and counts, in the order of lists.
 			std::vector<std::string> labels;
 			std::vector<census::Counts> counts;
 			std::vector<Point> waits, signals;
+		};
+		// When a Submit ran on the GPU: timestamps around and between its lists, in device ticks
+		// (Log::timestampPeriod nanoseconds each). Added once the queue finished the submission, so later than its Record.
+		struct GpuTime {
+			uint64_t serial = 0;
+			uint64_t begin = 0, end = 0;
+			// Every mark: before each list and after the last, each when everything before it on the queue finished. List i
+			// ran from marks[i] to marks[i + 1].
+			std::vector<uint64_t> marks;
 		};
 		struct Calibration {
 			uint64_t gpu = 0;        // the device's timestamp, in its ticks
@@ -4493,6 +4640,8 @@ namespace rhi {
 			std::mutex mutex;
 			std::vector<Record> records;
 			std::vector<Calibration> calibrations;
+			std::vector<GpuTime> gpuTimes;
+			double timestampPeriod = 0.0;  // nanoseconds per device tick; 0 until the backend sets it
 			std::unordered_map<uint32_t, std::string> timelineNames;  // by handle index, as the timelines were made
 		};
 		inline Log& GlobalLog() noexcept {
@@ -4504,6 +4653,15 @@ namespace rhi {
 				auto& log = GlobalLog();
 				std::scoped_lock lock(log.mutex);
 				log.records.push_back(std::move(record));
+			} catch (...) {
+			}
+		}
+		inline void AddGpuTime(const GpuTime& time, double period) noexcept {
+			try {
+				auto& log = GlobalLog();
+				std::scoped_lock lock(log.mutex);
+				log.gpuTimes.push_back(time);
+				log.timestampPeriod = period;
 			} catch (...) {
 			}
 		}
@@ -4530,6 +4688,15 @@ namespace rhi {
 			std::scoped_lock lock(log.mutex);
 			records = std::exchange(log.records, {});
 			calibrations = std::exchange(log.calibrations, {});
+		}
+		// As Take, with the GPU times since the last call and the device's tick length.
+		inline void Take(std::vector<Record>& records, std::vector<Calibration>& calibrations, std::vector<GpuTime>& gpuTimes, double& timestampPeriod) {
+			auto& log = GlobalLog();
+			std::scoped_lock lock(log.mutex);
+			records = std::exchange(log.records, {});
+			calibrations = std::exchange(log.calibrations, {});
+			gpuTimes = std::exchange(log.gpuTimes, {});
+			timestampPeriod = log.timestampPeriod;
 		}
 		inline std::unordered_map<uint32_t, std::string> TimelineNames() {
 			auto& log = GlobalLog();

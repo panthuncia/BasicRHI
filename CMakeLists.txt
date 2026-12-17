@@ -123,6 +123,7 @@ add_library(BasicRHI STATIC
     "rhi_conversions_dx12.h" 
     "rhi_debug.h"
     "rhi_colors.h"
+    "rhi_notes.h"
     "rhi_allocator.h" 
     "rhi_allocator.cpp" "rhi_feature_info.h" "rhi_dx12_casting.h"
     "rhi_pipeline_cache.h")
@@ -275,6 +276,7 @@ set(_basicrhi_public_headers
     "rhi_interop_dx12.h"
     "rhi_dx12_headers.h"
     "rhi_colors.h"
+    "rhi_notes.h"
     "rhi_allocator.h"
     "rhi_helpers.h"
     "rhi_shader_abi.h"
@@ -306,11 +308,28 @@ if(BASICRHI_ENABLE_VULKAN)
         set(SPIRV_TOOLS_BUILD_STATIC ON CACHE BOOL "" FORCE)
         set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
         add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/SPIRV-Tools" "${CMAKE_CURRENT_BINARY_DIR}/_deps/SPIRV-Tools" EXCLUDE_FROM_ALL)
+        # Under Visual Studio generators SPIRV-Tools force-includes its precompiled header by name. Its util/ sources only
+        # find it with source/ on the include path.
+        if(TARGET SPIRV-Tools-static)
+            target_include_directories(SPIRV-Tools-static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/SPIRV-Tools/source")
+        endif()
     endif()
     set(BASICRHI_SPIRV_TOOLS_INTERNAL_INCLUDE_DIRS
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/SPIRV-Tools"
         "${CMAKE_CURRENT_BINARY_DIR}/_deps/SPIRV-Tools")
-    set_source_files_properties(rhi_vulkan_spirv_lowering.cpp PROPERTIES INCLUDE_DIRECTORIES "${BASICRHI_SPIRV_TOOLS_INTERNAL_INCLUDE_DIRS}")
+    # The lowering's identity (LoweringIdentity) is a hash of its sources' content, not a file time: every checkout of the same
+    # code then shares one module identifier store. Editing a source reconfigures, which updates the hash.
+    set(_basicrhi_lowering_hash "")
+    foreach(_basicrhi_lowering_source IN ITEMS rhi_vulkan_spirv_lowering.cpp rhi_vulkan_spirv_lowering.h)
+        file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${_basicrhi_lowering_source}" _basicrhi_source_hash)
+        string(APPEND _basicrhi_lowering_hash "${_basicrhi_source_hash}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_basicrhi_lowering_source}")
+    endforeach()
+    string(SHA256 _basicrhi_lowering_hash "${_basicrhi_lowering_hash}")
+    string(SUBSTRING "${_basicrhi_lowering_hash}" 0 16 _basicrhi_lowering_hash)
+    set_source_files_properties(rhi_vulkan_spirv_lowering.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${BASICRHI_SPIRV_TOOLS_INTERNAL_INCLUDE_DIRS}"
+        COMPILE_DEFINITIONS "BASICRHI_LOWERING_SOURCE_HASH=\"${_basicrhi_lowering_hash}\"")
     target_link_libraries(BasicRHI PRIVATE $<BUILD_INTERFACE:SPIRV-Tools-opt>)
     # volk owns Vulkan dispatch. Linking vulkan-1 as well can resolve volk's
     # function-pointer globals to loader import thunks in a mixed DX12/Vulkan
@@ -448,6 +467,12 @@ if(BASICRHI_BUILD_TESTS)
         set_tests_properties(BasicRHIVulkanSmoke.DescriptorBuffer PROPERTIES ENVIRONMENT "BASICRHI_VK_BINDING=buffer")
         add_test(NAME BasicRHIVulkanSmoke.DescriptorSets COMMAND BasicRHIVulkanSmoke)
         set_tests_properties(BasicRHIVulkanSmoke.DescriptorSets PROPERTIES ENVIRONMENT "BASICRHI_VK_BINDING=sets")
+        # A device without a transfer-only family: the copy queue kept for an uploader is a compute queue.
+        add_test(NAME BasicRHIVulkanSmoke.KeptComputeQueue COMMAND BasicRHIVulkanSmoke)
+        set_tests_properties(BasicRHIVulkanSmoke.KeptComputeQueue PROPERTIES ENVIRONMENT "BASICRHI_VK_SPARE_COPY_QUEUE=compute")
+        # And with one compute queue, which the uploader takes: the compute kind is then on the graphics queue.
+        add_test(NAME BasicRHIVulkanSmoke.KeptOnlyComputeQueue COMMAND BasicRHIVulkanSmoke)
+        set_tests_properties(BasicRHIVulkanSmoke.KeptOnlyComputeQueue PROPERTIES ENVIRONMENT "BASICRHI_VK_SPARE_COPY_QUEUE=compute1")
 
         # The descriptor-buffer lowering on HLSL fixtures (tests/lowering: compiled with the shader ABI's DXC flags, lowered,
         # validated). No GPU needed.
@@ -565,6 +590,7 @@ if(BASICRHI_BUILD_TESTS)
             target_link_libraries(BasicRHIWin32SharedHeapAliasSmoke PRIVATE Streamline::headers)
         endif()
         add_test(NAME BasicRHIWin32SharedHeapAliasSmoke COMMAND BasicRHIWin32SharedHeapAliasSmoke)
+        set_tests_properties(BasicRHIWin32SharedHeapAliasSmoke PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     if(WIN32 AND (BASICRHI_ENABLE_VULKAN OR BASICRHI_ENABLE_D3D12))
         # The on-disk pipeline cache, and the allocator's owner labels and spillable placement; the backend is the argument.

@@ -346,6 +346,60 @@ namespace {
 		return Check(graphicsQueue.Submit(submitLists, {}), "Queue::Submit clear pass");
 	}
 
+	// The copy queue kept for an uploader (DeviceCreateInfo::vulkanSpareSingleCopyQueue): CreateQueue(Copy) gives a queue that
+	// copies, a compute queue made first does not take it, and once destroyed it is offered again.
+	rhi::Result ValidateKeptCopyQueue(rhi::Device& device) {
+		constexpr uint64_t kBytes = 256;
+		// With one compute queue the uploader has it, and the compute kind is the graphics queue.
+		const char* const mode = std::getenv("BASICRHI_VK_SPARE_COPY_QUEUE");
+		const bool oneComputeQueue = mode && std::strcmp(mode, "compute1") == 0;
+		const rhi::QueueHandle compute = device.GetQueue(rhi::QueueKind::Compute).GetQueueHandle();
+		const rhi::QueueHandle graphics = device.GetQueue(rhi::QueueKind::Graphics).GetQueueHandle();
+		const bool computeOnGraphics = compute.index == graphics.index && compute.generation == graphics.generation;
+		if (oneComputeQueue && !computeOnGraphics) {
+			std::fprintf(stderr, "Kept copy queue: the compute kind is not on the graphics queue\n");
+			return rhi::Result::InvalidArgument;
+		}
+		rhi::Queue computeQueue;
+		const bool hasCompute = device.CreateQueue(rhi::QueueKind::Compute, "VulkanSmokeExtraCompute", computeQueue) == rhi::Result::Ok && computeQueue;
+		for (uint32_t round = 0; round < 2; ++round) {
+			rhi::Queue queue;
+			if (Check(device.CreateQueue(rhi::QueueKind::Copy, "VulkanSmokeUploader", queue), "CreateQueue kept copy queue") != rhi::Result::Ok || !queue) return rhi::Result::InvalidArgument;
+			rhi::ResourcePtr upload, readback;
+			if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::Upload, {}, "VulkanSmokeKeptUpload"), upload), "CreateCommittedResource kept upload") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+			if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::Readback, {}, "VulkanSmokeKeptReadback"), readback), "CreateCommittedResource kept readback") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+			std::vector<uint32_t> pattern(kBytes / sizeof(uint32_t), 0x5A000000u + round);
+			void* mapped = nullptr;
+			upload->Map(&mapped, 0, kBytes);
+			if (!mapped) return rhi::Result::InvalidArgument;
+			std::memcpy(mapped, pattern.data(), kBytes);
+			upload->Unmap(0, kBytes);
+			{
+				rhi::CommandAllocatorPtr allocator;
+				rhi::CommandListPtr list;
+				if (Check(device.CreateCommandAllocator(queue, allocator), "CreateCommandAllocatorForQueue kept") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+				if (Check(device.CreateCommandList(rhi::QueueKind::Copy, allocator.Get(), list), "CreateCommandList kept") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+				list->CopyBufferRegion(readback->GetHandle(), 0, upload->GetHandle(), 0, kBytes);
+				list->End();
+				const rhi::CommandList lists[] = { list.Get() };
+				if (Check(queue.Submit(lists, {}), "Queue::Submit kept") != rhi::Result::Ok || Check(device.WaitIdle(), "Device::WaitIdle kept") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+			}
+			void* read = nullptr;
+			readback->Map(&read, 0, kBytes);
+			const bool match = read && std::memcmp(read, pattern.data(), kBytes) == 0;
+			readback->Unmap(0, 0);
+			device.DestroyQueue(queue.GetQueueHandle());
+			if (!match) {
+				std::fprintf(stderr, "Kept copy queue: readback mismatch\n");
+				return rhi::Result::InvalidArgument;
+			}
+		}
+		if (hasCompute) device.DestroyQueue(computeQueue.GetQueueHandle());
+		std::printf("Kept copy queue: ok\n");
+		std::fflush(stdout);
+		return rhi::Result::Ok;
+	}
+
 	// Cross-queue ownership: a device-local buffer is written on the copy
 	// queue and read back on the graphics queue, ordered by a timeline. With
 	// QueueSharing::Concurrent the ownership barriers collapse; with Exclusive
@@ -358,14 +412,14 @@ namespace {
 			return rhi::Result::Ok;
 		}
 		constexpr uint64_t kBytes = 256;
-		auto deviceDesc = rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::DeviceLocal, {}, "VulkanSmokeOwnershipDevice");
+		auto deviceDesc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::DeviceLocal, {}, "VulkanSmokeOwnershipDevice");
 		deviceDesc.queueSharing = sharing;
 		rhi::ResourcePtr deviceBuffer;
 		if (Check(device.CreateCommittedResource(deviceDesc, deviceBuffer), "CreateCommittedResource ownership device buffer") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
 		rhi::ResourcePtr uploadBuffer;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::Upload, {}, "VulkanSmokeOwnershipUpload"), uploadBuffer), "CreateCommittedResource ownership upload") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::Upload, {}, "VulkanSmokeOwnershipUpload"), uploadBuffer), "CreateCommittedResource ownership upload") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
 		rhi::ResourcePtr readbackBuffer;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kBytes, rhi::HeapType::Readback, {}, "VulkanSmokeOwnershipReadback"), readbackBuffer), "CreateCommittedResource ownership readback") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, rhi::HeapType::Readback, {}, "VulkanSmokeOwnershipReadback"), readbackBuffer), "CreateCommittedResource ownership readback") != rhi::Result::Ok) return rhi::Result::InvalidArgument;
 
 		std::vector<uint32_t> pattern(kBytes / sizeof(uint32_t));
 		for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = 0xA5000000u ^ static_cast<uint32_t>(i * 2654435761u);
@@ -448,7 +502,7 @@ namespace {
 
 	rhi::Result ValidateUploadBuffer(rhi::Device& device) {
 		rhi::ResourcePtr uploadBuffer;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(sizeof(uint32_t), rhi::HeapType::Upload, {}, "VulkanSmokeUploadBuffer"), uploadBuffer), "CreateCommittedResource upload buffer") != rhi::Result::Ok) {
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, sizeof(uint32_t), rhi::HeapType::Upload, {}, "VulkanSmokeUploadBuffer"), uploadBuffer), "CreateCommittedResource upload buffer") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
 
@@ -500,14 +554,14 @@ namespace {
 
 		rhi::ResourcePtr constantBuffer;
 		if (Check(device.CreateCommittedResource(
-			rhi::helpers::ResourceDesc::Buffer(256, rhi::HeapType::Upload, {}, "VulkanSmokeConstantBuffer"),
+			rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, 256, rhi::HeapType::Upload, {}, "VulkanSmokeConstantBuffer"),
 			constantBuffer), "CreateCommittedResource constant buffer") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
 
 		rhi::ResourcePtr sampledStorageTexture;
 		if (Check(device.CreateCommittedResource(
-			rhi::helpers::ResourceDesc::Tex2D(
+			rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, 
 				rhi::Format::R8G8B8A8_UNorm,
 				rhi::HeapType::DeviceLocal,
 				64,
@@ -753,7 +807,7 @@ namespace {
 		}
 
 		auto makeUpload = [&](uint64_t size, const char* name, rhi::ResourcePtr& out) {
-			return Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(size, rhi::HeapType::Upload, {}, name), out), name);
+			return Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, size, rhi::HeapType::Upload, {}, name), out), name);
 		};
 		rhi::ResourcePtr indexBuffer, argumentBuffer, countBuffer, readback;
 		if (makeUpload(16, "VulkanSmokeDgcIndices", indexBuffer) != rhi::Result::Ok ||
@@ -786,7 +840,7 @@ namespace {
 		clear.format = rhi::Format::R32_UInt;
 		clear.rgba[0] = clear.rgba[1] = clear.rgba[2] = clear.rgba[3] = 0.0f;
 		rhi::ResourcePtr target;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R32_UInt, rhi::HeapType::DeviceLocal, kWidth, kHeight, 1, 1, 1,
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R32_UInt, rhi::HeapType::DeviceLocal, kWidth, kHeight, 1, 1, 1,
 				rhi::ResourceLayout::Undefined, &clear, rhi::RF_AllowRenderTarget, "VulkanSmokeDgcTarget"), target), "CreateCommittedResource DGC target") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -803,7 +857,7 @@ namespace {
 
 		rhi::CopyableFootprint footprint{};
 		const rhi::CopyableFootprintsInfo footprintInfo = device.GetCopyableFootprints(rhi::FootprintRangeDesc{ .texture = target->GetHandle() }, &footprint, 1);
-		if (footprintInfo.count != 1 || Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(footprintInfo.totalBytes, rhi::HeapType::Readback, {}, "VulkanSmokeDgcReadback"), readback),
+		if (footprintInfo.count != 1 || Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, footprintInfo.totalBytes, rhi::HeapType::Readback, {}, "VulkanSmokeDgcReadback"), readback),
 				"CreateCommittedResource DGC readback") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -1225,7 +1279,7 @@ namespace {
 
 		// One 1x1 texture holding kTextureValue, in slot 0 of a heap of our own.
 		rhi::ResourcePtr texture, textureUpload;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R32_UInt, rhi::HeapType::DeviceLocal, 1, 1, 1, 1, 1,
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R32_UInt, rhi::HeapType::DeviceLocal, 1, 1, 1, 1, 1,
 				rhi::ResourceLayout::Undefined, nullptr, {}, "VulkanSmokeDgcTexture"), texture), "CreateCommittedResource DGC texture") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -1458,11 +1512,11 @@ namespace {
 		rhi::ResourcePtr output, sentinel, readback;
 
 		rhi::Result Init() {
-			if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kOutputBytes, rhi::HeapType::DeviceLocal, rhi::RF_AllowUnorderedAccess, "VulkanSmokeCaseOutput"),
+			if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kOutputBytes, rhi::HeapType::DeviceLocal, rhi::RF_AllowUnorderedAccess, "VulkanSmokeCaseOutput"),
 					output), "CreateCommittedResource case output") != rhi::Result::Ok ||
-				Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kOutputBytes, rhi::HeapType::Upload, {}, "VulkanSmokeCaseSentinel"),
+				Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kOutputBytes, rhi::HeapType::Upload, {}, "VulkanSmokeCaseSentinel"),
 					sentinel), "CreateCommittedResource case sentinel") != rhi::Result::Ok ||
-				Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kOutputBytes, rhi::HeapType::Readback, {}, "VulkanSmokeCaseReadback"),
+				Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kOutputBytes, rhi::HeapType::Readback, {}, "VulkanSmokeCaseReadback"),
 					readback), "CreateCommittedResource case readback") != rhi::Result::Ok) {
 				return rhi::Result::InvalidArgument;
 			}
@@ -2466,7 +2520,7 @@ namespace {
 		constexpr uint64_t kCaseDataBytes = 2048;
 		constexpr uint32_t kSourceA = 0xA0000001u, kSourceB = 0xB0000002u;
 		rhi::ResourcePtr caseData;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kCaseDataBytes, rhi::HeapType::Upload, {}, "VulkanSmokeCaseData"), caseData),
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kCaseDataBytes, rhi::HeapType::Upload, {}, "VulkanSmokeCaseData"), caseData),
 				"CreateCommittedResource case data") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -2531,13 +2585,13 @@ namespace {
 		// The ramp: a 2x1 RGBA8 texture whose red channel is 0 then 1, uploaded once and left in ShaderResource. Sampled at
 		// u = 0.5 a linear filter gives 0.5; outside [0, 1] clamp and wrap pick different texels.
 		rhi::ResourcePtr ramp, rampUpload;
-		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, 2, 1, 1, 1, 1,
+		if (Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::R8G8B8A8_UNorm, rhi::HeapType::DeviceLocal, 2, 1, 1, 1, 1,
 				rhi::ResourceLayout::Undefined, nullptr, {}, "VulkanSmokeCaseRamp"), ramp), "CreateCommittedResource case ramp") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
 		rhi::CopyableFootprint rampFootprint{};
 		const rhi::CopyableFootprintsInfo rampFootprintInfo = device.GetCopyableFootprints(rhi::FootprintRangeDesc{ .texture = ramp->GetHandle() }, &rampFootprint, 1);
-		if (rampFootprintInfo.count != 1 || Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rampFootprintInfo.totalBytes, rhi::HeapType::Upload, {},
+		if (rampFootprintInfo.count != 1 || Check(device.CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, rampFootprintInfo.totalBytes, rhi::HeapType::Upload, {},
 				"VulkanSmokeCaseRampUpload"), rampUpload), "CreateCommittedResource case ramp upload") != rhi::Result::Ok) {
 			return rhi::Result::InvalidArgument;
 		}
@@ -2989,6 +3043,33 @@ namespace {
 		return rhi::Result::Ok;
 	}
 
+	// A wait-only submission holds the queue's next one, also when a submission in between is refused.
+	rhi::Result ValidateCarriedWaits(rhi::Device& device, rhi::Queue& queue) {
+		rhi::CommandAllocatorPtr allocator;
+		rhi::CommandListPtr open;
+		rhi::TimelinePtr gate, done;
+		if (Check(device.CreateCommandAllocator(rhi::QueueKind::Graphics, allocator), "CreateCommandAllocator (carried waits)") != rhi::Result::Ok ||
+			Check(device.CreateCommandList(rhi::QueueKind::Graphics, allocator.Get(), open), "CreateCommandList (carried waits)") != rhi::Result::Ok ||
+			Check(device.CreateTimeline(gate, 0, "CarriedWaitGate"), "CreateTimeline (carried waits)") != rhi::Result::Ok ||
+			Check(device.CreateTimeline(done, 0, "CarriedWaitDone"), "CreateTimeline (carried waits)") != rhi::Result::Ok) {
+			return rhi::Result::Failed;
+		}
+		const rhi::TimelinePoint wait{ gate->GetHandle(), 1 }, signal{ done->GetHandle(), 1 };
+		const rhi::CommandList lists[] = { open.Get() };
+		const bool carried = queue.Submit({}, { .waits = { &wait, 1 } }) == rhi::Result::Ok;
+		const bool refused = queue.Submit(lists, {}) != rhi::Result::Ok;
+		const bool submitted = queue.Submit({}, { .signals = { &signal, 1 } }) == rhi::Result::Ok;
+		const bool held = done->HostWait(1, 50) != rhi::Result::Ok && done->GetCompletedValue() == 0;
+		open->End();
+		if (Check(gate->HostSignal(1), "Timeline::HostSignal (carried waits)") != rhi::Result::Ok ||
+			Check(done->HostWait(1), "Timeline::HostWait (carried waits)") != rhi::Result::Ok || !carried || !refused || !submitted || !held) {
+			std::fprintf(stderr, "carried waits: carried %d, refused %d, submitted %d, held %d\n", carried, refused, submitted, held);
+			return rhi::Result::Failed;
+		}
+		std::puts("BasicRHIVulkanSmoke: carried waits OK");
+		return Check(device.WaitIdle(), "Device::WaitIdle (carried waits)");
+	}
+
 	// Memory budget: QueryVideoMemoryInfo per segment group and QueryMemoryHeapBudgets per heap. The local budget must be
 	// non-zero, and with VK_EXT_memory_budget the local usage too (the smoke has allocated by now). The segment sums must
 	// match the heaps they group.
@@ -3238,6 +3319,11 @@ int main() {
 	const std::string requestedBinding = ReadEnvironment("BASICRHI_VK_BINDING", bindingRequested);
 	const char* requestedLabel = bindingRequested ? requestedBinding.c_str() : "<unset>";
 
+	// BASICRHI_VK_SPARE_COPY_QUEUE=1|compute|compute1 (CTest variants): the device keeps a copy queue for CreateQueue(Copy).
+	bool keepCopyQueue = false;
+	(void)ReadEnvironment("BASICRHI_VK_SPARE_COPY_QUEUE", keepCopyQueue);
+	createInfo.vulkanSpareSingleCopyQueue = keepCopyQueue;
+
 	rhi::DevicePtr device;
 	if (Check(rhi::CreateVulkanDevice(createInfo, device), "CreateVulkanDevice") != rhi::Result::Ok) {
 		std::fprintf(stderr, "BasicRHIVulkanSmoke: no Vulkan device for BASICRHI_VK_BINDING=%s (the requested binding model is unsupported here, or device creation failed)\n",
@@ -3282,6 +3368,9 @@ int main() {
 	}
 
 	if (ValidateUploadBuffer(device.Get()) != rhi::Result::Ok) {
+		return 1;
+	}
+	if (keepCopyQueue && ValidateKeptCopyQueue(device.Get()) != rhi::Result::Ok) {
 		return 1;
 	}
 	if (ValidateCrossQueueOwnership(device.Get(), graphicsQueue, rhi::QueueSharing::Concurrent, "concurrent") != rhi::Result::Ok) {
@@ -3344,6 +3433,9 @@ int main() {
 	}
 
 	if (ValidateCrashMarkers(device.Get(), graphicsQueue) != rhi::Result::Ok) {
+		return 1;
+	}
+	if (ValidateCarriedWaits(device.Get(), graphicsQueue) != rhi::Result::Ok) {
 		return 1;
 	}
 
@@ -3414,7 +3506,7 @@ int main() {
 
 		rhi::ResourcePtr depthTexture;
 		if (Check(device->CreateCommittedResource(
-			rhi::helpers::ResourceDesc::Tex2D(
+			rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, 
 				rhi::Format::D32_Float,
 				rhi::HeapType::DeviceLocal,
 				renderWidth,

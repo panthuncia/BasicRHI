@@ -84,6 +84,11 @@ namespace rhi {
 		// avoids priority inversion if a short writer is preempted.
 		mutable std::shared_mutex mutex;
 
+		VulkanRegistry() = default;
+		VulkanRegistry(const VulkanRegistry&) = delete;
+		VulkanRegistry& operator=(const VulkanRegistry&) = delete;
+		~VulkanRegistry() { FreeIndex(); }
+
 		HandleT alloc(const T& value) {
 			const std::scoped_lock lock(mutex);
 			if (!freelist.empty()) {
@@ -91,13 +96,15 @@ namespace rhi {
 				freelist.pop_back();
 				auto& slot = slots[index];
 				slot.obj = value;
-				slot.alive = true;
-				++slot.generation;
+				// The generation before alive: a reader that sees the slot alive sees its new generation (get).
+				std::atomic_ref(slot.generation).store(slot.generation + 1, std::memory_order_relaxed);
+				std::atomic_ref(slot.alive).store(true, std::memory_order_release);
 				return HandleT{ index, slot.generation };
 			}
 
 			const uint32_t index = static_cast<uint32_t>(slots.size());
 			slots.push_back({ value, 1u, true });
+			Publish(index, &slots.back());
 			return HandleT{ index, 1u };
 		}
 
@@ -115,7 +122,7 @@ namespace rhi {
 					return;
 				}
 
-				slot.alive = false;
+				std::atomic_ref(slot.alive).store(false, std::memory_order_relaxed);
 				using std::swap;
 				swap(retired, slot.obj);
 				freelist.push_back(index);
@@ -124,40 +131,100 @@ namespace rhi {
 			// registry's exclusive critical section.
 		}
 
+		// Lock-free for every slot the index holds: the recording threads look handles up per command, and a shared lock's
+		// atomic word moved between their cores on every call. Slots past the index's capacity take the lock.
 		T* get(HandleT handle) {
-			const std::shared_lock lock(mutex);
-			const uint32_t index = handle.index;
-			if (index >= slots.size()) {
+			VulkanSlot<T>* slot = Find(handle.index);
+			if (!slot) {
 				return nullptr;
 			}
-
-			auto& slot = slots[index];
-			if (!slot.alive || slot.generation != handle.generation) {
+			if (!std::atomic_ref(slot->alive).load(std::memory_order_acquire) ||
+				std::atomic_ref(slot->generation).load(std::memory_order_relaxed) != handle.generation) {
 				return nullptr;
 			}
-
-			return &slot.obj;
+			return &slot->obj;
 		}
 
 		const T* get(HandleT handle) const {
-			const std::shared_lock lock(mutex);
-			const uint32_t index = handle.index;
-			if (index >= slots.size()) {
-				return nullptr;
-			}
-
-			const auto& slot = slots[index];
-			if (!slot.alive || slot.generation != handle.generation) {
-				return nullptr;
-			}
-
-			return &slot.obj;
+			return const_cast<VulkanRegistry*>(this)->get(handle);
 		}
 
 		void clear() {
 			const std::scoped_lock lock(mutex);
+			FreeIndex();
 			slots.clear();
 			freelist.clear();
+		}
+
+	private:
+		// The index: chunks of slot pointers that never move (a deque's elements keep their address when it grows). Readers take
+		// no lock: published bounds the indices whose pointers are written. Written under mutex.
+		static constexpr uint32_t kChunkBits = 12;
+		static constexpr uint32_t kChunkSize = 1u << kChunkBits;
+		static constexpr uint32_t kChunks = 1024;
+		std::array<std::atomic<VulkanSlot<T>**>, kChunks> chunks{};
+		std::atomic<uint32_t> published{ 0 };
+
+		void Publish(uint32_t index, VulkanSlot<T>* slot) {
+			const uint32_t chunk = index >> kChunkBits;
+			if (chunk >= kChunks) {
+				return;  // past the index: get() takes the lock for it
+			}
+			VulkanSlot<T>** pointers = chunks[chunk].load(std::memory_order_relaxed);
+			if (!pointers) {
+				pointers = new VulkanSlot<T>*[kChunkSize]{};
+				chunks[chunk].store(pointers, std::memory_order_release);
+			}
+			pointers[index & (kChunkSize - 1)] = slot;
+			published.store(index + 1, std::memory_order_release);
+		}
+
+		VulkanSlot<T>* Find(uint32_t index) {
+			if (index < published.load(std::memory_order_acquire)) {
+				return chunks[index >> kChunkBits].load(std::memory_order_acquire)[index & (kChunkSize - 1)];
+			}
+			if ((index >> kChunkBits) < kChunks) {
+				return nullptr;  // never allocated
+			}
+			const std::shared_lock lock(mutex);
+			return index < slots.size() ? &slots[index] : nullptr;
+		}
+
+		void FreeIndex() {
+			published.store(0, std::memory_order_release);
+			for (auto& chunk : chunks) {
+				delete[] chunk.exchange(nullptr, std::memory_order_acq_rel);
+			}
+		}
+	};
+
+	// A queue's last submissions: the progress value each signals, its thread, lists, waits and signals. q_submit and the
+	// present relay write it under timelinesMutex. The stall report (DumpCrashDiagnostics) and the reset of a pending list
+	// read it: a submission past the queue's completed progress shows what it waits for.
+	struct VulkanSubmitLog {
+		struct Entry {
+			uint64_t progress = 0;  // the queue's progress value it signals
+			uint32_t thread = 0;
+			uint32_t lists = 0;
+			const char* kind = "";
+			uint8_t waitCount = 0, signalCount = 0;
+			std::array<TimelinePoint, 6> waits{}, signals{};  // the first six
+		};
+		static constexpr uint32_t kEntries = 64;
+		std::array<Entry, kEntries> entries{};
+		uint64_t count = 0;
+		void Note(const char* a_kind, uint64_t a_progress, uint32_t a_thread, uint32_t a_lists, Span<TimelinePoint> a_waits, Span<TimelinePoint> a_signals) noexcept
+		{
+			auto& entry = entries[count++ % kEntries];
+			entry = {};
+			entry.progress = a_progress;
+			entry.thread = a_thread;
+			entry.lists = a_lists;
+			entry.kind = a_kind;
+			for (const auto& wait : a_waits)
+				if (entry.waitCount < entry.waits.size()) entry.waits[entry.waitCount++] = wait;
+			for (const auto& signal : a_signals)
+				if (entry.signalCount < entry.signals.size()) entry.signals[entry.signalCount++] = signal;
 		}
 	};
 
@@ -168,12 +235,19 @@ namespace rhi {
 		void* tracyGpuContext = nullptr;
 		// Owned by the host of an adopted device: never idled or reused by BasicRHI.
 		bool external = false;
-		// One of the host's spare queues (AdoptedVulkanDeviceInfo::spareQueues): offered again when destroyed.
+		// A spare queue (the host's, or an owned device's kept transfer queue): offered again when destroyed.
 		bool spare = false;
 		// Queue::Progress: a timeline every submission signals, made at the first; the last value submitted. Under timelinesMutex.
 		TimelineHandle progress{};
 		bool hasProgress = false;
 		uint64_t progressSubmitted = 0;
+		// A submission is in the driver, with timelinesMutex released: it signals the value after progressSubmitted.
+		bool progressUnderWay = false;
+		uint64_t progressCompleted = 0;  // the last completed value read (VkCheckListIdleLocked)
+		VulkanSubmitLog submitLog;
+		// Waits of wait-only submissions, carried into the queue's next submission with work or signals. A semaphore wait
+		// orders only its own batch, so a batch with nothing in it would order nothing after it. Under submitMutex.
+		std::vector<TimelinePoint> carriedWaits;
 	};
 
 	struct VulkanImageViewSlot;
@@ -204,7 +278,7 @@ namespace rhi {
 		ResourceSyncState submittedSync = ResourceSyncState::All;
 		uint32_t width = 0;
 		uint32_t height = 0;
-		uint16_t depthOrLayers = 1;
+		uint16_t depthOrLayers = 1;  // a Texture3D's depth, else its array layers (VkTextureLayerCount gives the layers)
 		uint16_t mipLevels = 1;
 		VkImageCreateFlags imageCreateFlags = 0;
 		VkImageUsageFlags imageUsage = 0;
@@ -279,9 +353,10 @@ namespace rhi {
 		uint32_t setElements = 0;
 		std::vector<uint8_t> setKinds;
 		std::vector<VulkanImageViewSlot> imageViewSlots;
-		// A full-capacity shader-visible resource heap's buffer view ref slots, past `capacity` (VulkanDevice::ViewRefRegion).
-		uint32_t viewRefSlots = 0;
 	};
+
+	// A swapchain's acquire thread (rhi_vulkan.cpp).
+	struct VulkanAcquireWorker;
 
 	struct VulkanSwapchain {
 		VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -295,6 +370,15 @@ namespace rhi {
 		uint32_t height = 0;
 		uint32_t imageCount = 0;
 		uint32_t currentImageIndex = 0;
+		// The thread a present hands the next image's host acquire to (VkStartAcquire); made at the first present. Shared because
+		// the registry copies its objects; one swapchain owns it.
+		std::shared_ptr<VulkanAcquireWorker> acquireWorker;
+		// A host acquire is running on acquireWorker; VkFinishAcquire completes it.
+		bool acquireInFlight = false;
+		// The last acquire failed: the next present returns this without presenting.
+		Result acquireError = Result::Ok;
+		// The last acquire was suboptimal: the next present shows its image, then returns ModeChanged.
+		bool acquireSuboptimal = false;
 		bool allowTearing = false;
 		// SwapchainDesc::presentationLayer: no pNext chains, no present mode switch, destroy before create.
 		bool presentationLayer = false;
@@ -397,6 +481,9 @@ namespace rhi {
 		bool dynamicStencilReference = false; // the stencil reference is dynamic state (stencil test on)
 		bool dynamicBlendConstants = false;  // the blend constants are dynamic state (a blend reads them)
 		VkShaderStageFlags shaderStages = 0; // stages the pipeline contains
+		// With crash markers on, the pipeline's label (set_pipeline_statistics_label): a bind writes a marker with it, so a device
+		// lost inside a pass names the last pipeline the GPU began. Empty otherwise.
+		std::string crashMarkerName;
 	};
 
 	struct VulkanAccelerationStructure {
@@ -544,6 +631,22 @@ namespace rhi {
 		// labels' marker names.
 		uint32_t crashMarkerSlot = UINT32_MAX;
 		std::vector<const char*> crashLabelStack;
+		// The last submission's queue and the progress value it signals (q_submit). A reset or another submission before that
+		// value completes is reported (VkCheckListIdleLocked).
+		QueueHandle submittedQueue{};
+		uint64_t submittedProgress = 0;
+		// Counts the list's resets, so a link to one recording of it can tell that the list was recorded again since.
+		uint64_t recordingSerial = 0;
+		// Links between primaries and the secondaries they execute (ExecuteCommands), for the post-hang2 checks. A primary keeps
+		// the secondaries this recording executes; a secondary keeps the recordings of primaries that execute it. Under
+		// timelinesMutex.
+		struct ListLink {
+			CommandListHandle list{};
+			uint64_t serial = 0;  // the linked list's recordingSerial when linked
+		};
+		std::vector<ListLink> executedSecondaries;
+		std::vector<ListLink> executors;
+		std::array<char, 48> name{};  // SetName's, truncated
 		// A secondary (VK_COMMAND_BUFFER_LEVEL_SECONDARY, Device::CreateSecondaryCommandList).
 		bool secondary = false;
 		// This recording of a secondary continues the executing primary's rendering (BeginSecondary with insideRendering):
@@ -569,6 +672,8 @@ namespace rhi {
 		// Diagnostics (DiagnosticDedupeHeapBinds): the heaps the list's last bind emitted; cleared where the binding may be lost.
 		DescriptorHeapHandle emittedCbvSrvUavHeap{};
 		DescriptorHeapHandle emittedSamplerHeap{};
+		// The last BeginPass's debug name, for the unbound-heaps report (VkNoteUnboundHeaps).
+		char lastPassName[64] = {};
 		VkRect2D passRenderArea{};
 		// The scissors as last set (SetScissors, or the render area by BeginPass and BeginSecondary), and a bit per viewport
 		// last set with no area. Vulkan takes no such viewport: it is set as 1x1 with an empty scissor, and the stored
@@ -656,7 +761,7 @@ namespace rhi {
 
 		// Bound uniform buffers: a layout's PushIndex ranges become real uniform buffers in a push descriptor set at
 		// kBoundUniformSet (VK_KHR_push_descriptor), instead of heap CBVs read as storage buffers. The command list pushes
-		// them from the heap slots the pushed index names. Off without push descriptors, or with BASICRHI_VK_BOUND_UBO=0.
+		// them from the heap slots the pushed index names. Off without push descriptors.
 		static constexpr uint32_t kBoundUniformSet = 2;
 		static constexpr uint32_t kMaxBoundUniforms = 32;  // per layout, whatever the device allows
 		bool boundUniforms = false;
@@ -698,7 +803,10 @@ namespace rhi {
 		// acceleration structures.
 		bool uniformBuffers = false;
 		bool accelerationStructures = false;
-		uint32_t resourceCapacity = 0;        // descriptors of set 0: the largest shader-visible resource heap (the chosen capacity)
+		// Fragment modules that read the resource heap get a dead storage buffer read (LoweringTarget::fragmentHeapStorageUse), for
+		// AMD's GCN legacy driver.
+		bool fragmentHeapStorageUse = false;
+		uint32_t resourceCapacity = 0;       // descriptors of set 0: the largest shader-visible resource heap (the chosen capacity)
 		uint32_t samplerCapacity = 0;         // the largest shader-visible sampler heap's caller samplers (the chosen capacity)
 		uint32_t staticSamplerCapacity = 0;   // the static-sampler tail past samplerCapacity
 		uint64_t resourceStride = 0;          // bytes between consecutive elements (vkGetDescriptorSetLayoutSizeEXT)
@@ -757,6 +865,10 @@ namespace rhi {
 		std::array<uint32_t, kHistory> historyIds{};
 		std::array<const char*, kHistory> historyNames{};
 		std::array<const char*, kSlots> slotNames{};  // the command list's name (SetName) per slot
+		// The markers written into each slot's list since its last reset, in order: a list kept and submitted again for minutes
+		// keeps its names here after the global history above has moved on. At most kSlotMarkers per list.
+		static constexpr uint32_t kSlotMarkers = 4096;
+		std::array<std::vector<std::pair<uint32_t, const char*>>, kSlots> slotMarkers{};
 		// Interned, so the pointers above stay valid. Looked up by string_view, so a name already seen allocates nothing.
 		struct NameHash {
 			using is_transparent = void;
@@ -836,36 +948,46 @@ namespace rhi {
 		bool mutableDescriptorTypeEnabled = false;     // VK_EXT_mutable_descriptor_type (or the VALVE alias)
 		bool variableDescriptorCountEnabled = false;   // descriptorBindingVariableDescriptorCount
 		VulkanBindingModel bindingModel = VulkanBindingModel::None;
+		// The failed checks of the binding models the device could have used (VkRecordBindingModelFailures), for
+		// MissingRequiredFeatures when it has none.
+		std::vector<std::string> bindingModelFailures;
 		// The shader-visible heap capacities the device was set up with (min(DescriptorHeapCapacities preferred, the device's
 		// limit) for its binding model; ShaderFeatureInfo reports them). Larger shader-visible heaps fail creation.
 		uint32_t shaderVisibleResourceCapacity = 0;
 		uint32_t shaderVisibleSamplerCapacity = 0;
 		VulkanDescriptorBufferModel descriptorBuffer;
 		VulkanDescriptorSetsModel descriptorSets;
-		// Buffer view refs (rhi_shader_abi.h, BUFFER_VIEW_REF_*): BUFFER_VIEW_REF_SLOTS slots past shaderVisibleResourceCapacity in
-		// every shader-visible resource heap of that capacity. A pair is two storage buffer descriptors over the buffer's address
-		// range, written once into `staging` and copied into each heap. Heaps and staging under descriptorViewsMutex; the map
-		// also under `lock`, so a ref already made is found without the views mutex.
-		struct ViewRefRegion {
+		// Buffer view refs (rhi_shader_abi.h): a pair is two storage buffer descriptors over the buffer's address range, written into
+		// two adjacent slots of the client's heap (Device::SetBufferViewRefSlots) that its allocator hands out. The heap writes and
+		// `scratch` are under descriptorViewsMutex; the maps also under `lock`, so a ref already made is found without the views mutex.
+		struct ViewRefPairs {
 			std::shared_mutex lock;
-			bool ready = false;
+			bool ready = false;  // the backend can write pairs
 			uint64_t stride = 0;      // the heaps' descriptor stride
 			uint64_t descriptorSize = 0;  // a storage buffer descriptor's bytes
-			std::vector<std::byte> staging;  // BUFFER_VIEW_REF_SLOTS descriptors, `stride` bytes each
-			std::vector<DescriptorHeapHandle> heaps;
-			std::unordered_map<uint64_t, uint32_t> pairByResource;  // ResourceHandle index and generation -> pair
-			std::vector<uint32_t> freePairs;
-			uint32_t nextPair = 0;
+			std::vector<std::byte> scratch;  // one descriptor, `stride` bytes
+			DescriptorHeapHandle heap{};  // the client's heap, invalid until set
+			BufferViewRefSlotSource source{};
+			std::unordered_map<uint64_t, uint32_t> pairByResource;  // ResourceHandle index and generation -> the pair's first slot
 			bool loggedFull = false;
-			// Per pair: the range its descriptors were last written with and the buffer's handle. Kept after a release (live false)
-			// so a fault report can name a freed buffer a stale ref still reads.
+			// Per pair, by first slot: the range its descriptors were last written with and the buffer's handle. Kept after a release
+			// (live false) so a fault report can name a freed buffer a stale ref still reads.
 			struct PairRecord {
 				uint64_t address = 0;
 				uint64_t range = 0;
 				uint64_t key = 0;
 				bool live = false;
+				uint64_t releasedNs = 0;  // steady clock at the release, 0 while live
 			};
-			std::vector<PairRecord> pairs;
+			std::unordered_map<uint32_t, PairRecord> pairs;
+			// BASICRHI_VK_VIEW_REF_POISON=1 (diagnostic): a released pair's descriptors cover kPoisonBase + first slot * kPoisonSpan,
+			// an address range nothing is bound at, so a load through a stale ref faults there and the fault report names the pair.
+			// A released pair goes back to the client only once kPoisonQuarantine others were released after it.
+			static constexpr uint64_t kPoisonBase = 0x100000000000ull;
+			static constexpr uint64_t kPoisonSpan = 1ull << 24;
+			static constexpr size_t kPoisonQuarantine = 4096;
+			bool poison = false;
+			std::deque<uint32_t> quarantine;  // released first slots, oldest first
 		} viewRefs;
 		// The last buffers destroyed with a device address, for the fault report: a read in one is a use after free.
 		struct RetiredBuffer {
@@ -880,6 +1002,40 @@ namespace rhi {
 			std::array<RetiredBuffer, 4096> entries{};
 			uint64_t next = 0;
 		} retiredBuffers;
+		// The last images destroyed with memory BasicRHI bound (placed or committed), for the fault report: a write in one is a
+		// use after free, and with the live images it shows which image, or which unbound gap, a faulting address is in.
+		struct RetiredImage {
+			VkDeviceMemory memory = VK_NULL_HANDLE;
+			uint64_t offset = 0;
+			uint64_t size = 0;
+			int64_t ticks = 0;  // QueryPerformanceCounter
+			uint32_t width = 0;
+			uint32_t height = 0;
+			std::array<char, 48> name{};
+		};
+		struct RetiredImageRing {
+			std::mutex mutex;
+			std::array<RetiredImage, 2048> entries{};
+			uint64_t next = 0;
+		} retiredImages;
+		// VK_EXT_device_address_binding_report events (with crash markers): every bind and unbind of GPU addresses
+		// to images, buffers and memory, for the fault report. A read in an unbound range names the freed object.
+		struct AddressBinding {
+			uint64_t address = 0;
+			uint64_t size = 0;
+			uint64_t handle = 0;
+			int64_t ticks = 0;  // QueryPerformanceCounter
+			uint32_t objectType = 0;
+			uint32_t thread = 0;
+			bool bound = false;
+			std::array<char, 48> name{};
+		};
+		struct AddressBindingRing {
+			std::mutex mutex;
+			std::vector<AddressBinding> entries;  // 1 << 18 entries once enabled
+			uint64_t next = 0;
+		} addressBindings;
+		VkDebugUtilsMessengerEXT addressMessenger = VK_NULL_HANDLE;
 		bool nullDescriptorEnabled = false;  // VK_EXT_robustness2 nullDescriptor: views with no resource
 		bool pushDescriptorEnabled = false;  // VK_KHR_push_descriptor (bound uniform buffers in the descriptor-sets model)
 		// Every feature the descriptor-sets model needs: update-after-bind and non-uniform indexing for each kind, partially bound,
@@ -898,6 +1054,12 @@ namespace rhi {
 		bool maintenance5Enabled = false;
 		// VK_KHR_pipeline_binary's pipelineBinaries: the pipeline binary store (pipelineBinaries below).
 		bool pipelineBinaryEnabled = false;
+		// A hash of what the device was created with that a driver may compile into its pipelines: its enabled extensions and
+		// feature structures (VkDeviceConfigurationHash). The pipeline cache file and the binary and identifier stores are kept
+		// per value (VkDeviceCachePath). DXVK's device and BasicRHI's own enable different features on the same GPU and driver,
+		// and AMD's driver lays out a pipeline's push constants and descriptor buffer addresses differently for each, so a
+		// pipeline built by one misreads its bindings on the other.
+		uint64_t deviceConfigurationHash = 0;
 		// VK_EXT_shader_module_identifier's shaderModuleIdentifier: the module identifier store (loweredModules.identifiers).
 		bool shaderModuleIdentifierEnabled = false;
 		// VK_EXT_pipeline_robustness's pipelineRobustness. When chainPipelineRobustness is set, every graphics and compute
@@ -905,6 +1067,10 @@ namespace rhi {
 		bool pipelineRobustnessEnabled = false;
 		bool chainPipelineRobustness = false;
 		VkPipelineRobustnessCreateInfoEXT pipelineRobustness{ VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT };
+		// The stages whose SubobjShader::preferredWaveSize is honoured, as a required subgroup size from minWaveSize to maxWaveSize. None
+		// where the device has one size or no subgroupSizeControl.
+		VkShaderStageFlags waveSizeStages = 0;
+		uint32_t minWaveSize = 0, maxWaveSize = 0;
 		// VK_KHR_pipeline_executable_properties' pipelineExecutableInfo: the debugging switches' (DXVK_PIPELINE_STATS, BASICRHI_VK_DUMP_ISA).
 		bool pipelineExecutableInfoEnabled = false;
 		bool shaderDemoteToHelperInvocationEnabled = false;
@@ -925,6 +1091,14 @@ namespace rhi {
 		// VK_EXT_debug_utils was enabled on the instance: object names and command buffer labels may
 		// be issued. volk resolves the entry points whether or not it was, so a null check is not enough.
 		bool debugUtilsEnabled = false;
+		// The validation layer was enabled on the instance (DeviceCreateInfo::enableDebug). Pipelines then skip the binary and module
+		// identifier stores: the layer only checks, and GPU-assisted validation only instruments, the SPIR-V it is given.
+		bool validationLayerEnabled = false;
+		// A labelled pipeline's modules get the label as entry point and source file name (SpirvWithCaptureNames). Only with debug
+		// utils and a capture tool in the process (VkCaptureToolLoaded): the names make each pipeline's SPIR-V unique, so pipelines
+		// that would share stages stop sharing binary store entries and the driver's compiled stages. DXVK's crash-diagnostics
+		// mode (DXVK_DEBUG=hang) turns debug utils on for its markers, and must not cost that.
+		bool captureNames = false;
 		// VK_EXT_memory_budget: per-heap budgets and usage for QueryVideoMemoryInfo and QueryMemoryHeapBudgets.
 		bool memoryBudgetEnabled = false;
 		VulkanCrashMarkers crashMarkers;
@@ -960,8 +1134,9 @@ namespace rhi {
 		std::mutex submissionHooksMutex;
 		std::vector<std::unique_ptr<const SubmissionHooks>> publishedSubmissionHooks;
 		std::vector<VkQueueFamilyProperties> queueFamilyProperties;
-		// AdoptVulkanDevice's spare queues (AdoptedVulkanDeviceInfo::spareQueues) not handed out, and the families of all of
-		// them, which Concurrent resources share with besides the primary queues'.
+		// Spare queues not handed out: AdoptVulkanDevice's (AdoptedVulkanDeviceInfo::spareQueues), or an owned device's kept
+		// copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue). And the families of all of them, which Concurrent
+		// resources share with besides the primary queues'.
 		std::mutex spareQueuesMutex;
 		std::vector<VulkanQueueState> spareQueues;
 		std::vector<uint32_t> spareQueueFamilies;
@@ -1021,10 +1196,26 @@ namespace rhi {
 		VulkanRegistry<VulkanTimeline> timelines;
 		// Timeline completion is polled from retirement/streaming threads while the
 		// render threads submit and deferred deletion can recycle registry slots.
-		// Keep registry lookup and the Vulkan operation using the returned object in
-		// one critical section so a slot cannot be destroyed or reused underneath it.
+		// Registry lookups hold timelinesMutex. A semaphore call made without it pins
+		// the timeline (activeHostWaits), and d_destroyTimeline waits on
+		// timelinesCondition until no pin is left.
 		mutable std::mutex timelinesMutex;
 		std::condition_variable timelinesCondition;
+		uint32_t timelineDestroyWaiters = 0;  // d_destroyTimeline calls waiting on timelinesCondition (under timelinesMutex)
+		// Semaphores of destroyed timelines that a submission still pending on a queue names (d_destroyTimeline): each goes once
+		// that queue's progress reaches the submission. An adopted device's host may still hold such a submission in its own
+		// stream (DXVK's), where it is handed to the driver later. Under timelinesMutex.
+		struct ParkedSemaphore {
+			VkSemaphore semaphore = VK_NULL_HANDLE;
+			TimelineHandle progress{};
+			uint64_t value = 0;
+		};
+		std::vector<ParkedSemaphore> parkedSemaphores;
+		// Serializes BasicRHI's queue operations (submits, presents, idling a queue), which Vulkan requires to be externally
+		// synchronized per queue, and keeps each queue's progress values in submission order. Taken before timelinesMutex. The
+		// queue calls themselves run without timelinesMutex: a capture layer (RenderDoc) can block inside vkQueueSubmit until the
+		// GPU finishes, and that work may wait on a value another thread signals after it polls a timeline.
+		std::mutex submitMutex;
 		VulkanRegistry<VulkanHeap> heaps;
 		VulkanRegistry<VulkanQueryPool> queryPools;
 		// Host query-pool reset is externally synchronized by Vulkan, and graph
@@ -1053,6 +1244,11 @@ namespace rhi {
 			// The file was not loaded because the pipeline binary store holds the lowered pipelines: the next save writes the
 			// cache even with nothing added, so the file shrinks to what still goes through it.
 			bool rewritePending = false;
+			// The payload the file holds, as loaded or last written. The driver often returns the same data after a session
+			// that added nothing it keeps, and a save then leaves the file alone.
+			uint64_t fileHash = 0;
+			uint64_t fileBytes = 0;
+			bool fileKnown = false;
 			std::mutex saveMutex;
 			detail::PipelineCacheCounters counters;
 		} pipelineCache;
@@ -1138,7 +1334,9 @@ namespace rhi {
 			// Entries unused for this many sessions are left out of the file.
 			static constexpr uint32_t kMaxIdleSessions = 4;
 			// Entries unused this session are kept in the file only while it stays under this size. Each binary counts once.
-			static constexpr uint64_t kMaxFileBytes = uint64_t(256) << 20;
+			// Each device configuration has its own file (VulkanDevice::deviceConfigurationHash), so this holds one mode's
+			// pipelines: about 300 MB of binaries for guest mode on AMD and about 200 MB for native Vulkan.
+			static constexpr uint64_t kMaxFileBytes = uint64_t(512) << 20;
 			// Where a static sampler sat in the static-sampler tail last time: its sampler key (VkSamplerCacheKey), its element
 			// count and its offset past samplerCapacity. Lowered shaders bake the element in, so the same placement every run
 			// keeps their store keys the same.
@@ -1163,6 +1361,12 @@ namespace rhi {
 			std::atomic<uint64_t> hits{ 0 }, misses{ 0 }, stored{ 0 }, pruned{ 0 }, loadedBytes{ 0 }, savedBytes{ 0 };
 			std::atomic<uint64_t> changes{ 0 };     // entries added or first used since open
 			std::atomic<uint64_t> savedChanges{ 0 };  // `changes` at the last write; a save with no change since skips the write
+			// Built pipelines (store misses) this session by kind (0 graphics, 1 compute): count, and nanoseconds spent lowering
+			// the stages and in the driver's vkCreate*Pipelines. The save line logs them.
+			struct MissTimes {
+				std::atomic<uint64_t> count{ 0 }, lowerNs{ 0 }, createNs{ 0 }, slowestCreateNs{ 0 };
+			};
+			MissTimes missTimes[2];
 		} pipelineBinaries;
 		std::weak_ptr<VulkanDevice> selfWeak;
 	};

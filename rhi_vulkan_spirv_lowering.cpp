@@ -26,6 +26,8 @@
 //     (image Dim Buffer) are texel buffers; the counter heap's buffers are storage buffers. Samplers keep their own binding.
 //   cbvAsStorageBuffer: a heap ConstantBuffer (Heap, HeapIndirect or HeapPush) becomes a NonWritable StorageBuffer variable before the
 //     rewrite, its access chains and loads retyped. The block type and its layout decorations stay as they are.
+// A third adds to a fragment module, after the cleanup: fragmentHeapStorageUse (FragmentHeapStorageUsePass), a dead storage buffer
+// read of the heap binding for a driver that needs every fragment stage reading the heap to read it as a storage buffer too.
 
 #include <algorithm>
 #include <cstring>
@@ -1696,6 +1698,232 @@ namespace rhi::vulkan_binding {
 			}
 		};
 
+		// DXC marks a read-only buffer by its block's members (OpMemberDecorate NonWritable). AMD's driver looks only at the variable's
+		// own decoration: without it a fragment stage that loads from the buffer counts as one that may write memory, and one that may
+		// also discard is depth tested after shading, so it shades every hidden fragment. Puts the decoration on each storage buffer
+		// variable whose block's members all have it.
+		class ReadOnlyBufferVariablesPass final : public opt::Pass {
+		public:
+			const char* name() const override { return "basicrhi-read-only-buffer-variables"; }
+
+			Status Process() override {
+				std::set<uint32_t> readOnlyVariables;
+				std::map<uint32_t, std::set<uint32_t>> readOnlyMembers;
+				for (const Instruction& annotation : get_module()->annotations()) {
+					if (annotation.opcode() == spv::Op::OpDecorate && annotation.GetSingleWordInOperand(1) == uint32_t(spv::Decoration::NonWritable)) {
+						readOnlyVariables.insert(annotation.GetSingleWordInOperand(0));
+					}
+					else if (annotation.opcode() == spv::Op::OpMemberDecorate && annotation.GetSingleWordInOperand(2) == uint32_t(spv::Decoration::NonWritable)) {
+						readOnlyMembers[annotation.GetSingleWordInOperand(0)].insert(annotation.GetSingleWordInOperand(1));
+					}
+				}
+				std::vector<uint32_t> found;
+				for (const Instruction& inst : get_module()->types_values()) {
+					if (inst.opcode() != spv::Op::OpVariable || inst.GetSingleWordInOperand(0) != uint32_t(spv::StorageClass::StorageBuffer) ||
+						readOnlyVariables.contains(inst.result_id())) {
+						continue;
+					}
+					const Instruction* type = get_def_use_mgr()->GetDef(get_def_use_mgr()->GetDef(inst.type_id())->GetSingleWordInOperand(1));
+					while (type->opcode() == spv::Op::OpTypeArray || type->opcode() == spv::Op::OpTypeRuntimeArray) {
+						type = get_def_use_mgr()->GetDef(type->GetSingleWordInOperand(0));
+					}
+					const auto members = readOnlyMembers.find(type->result_id());
+					if (type->opcode() == spv::Op::OpTypeStruct && members != readOnlyMembers.end() && members->second.size() == type->NumInOperands()) {
+						found.push_back(inst.result_id());
+					}
+				}
+				for (const uint32_t variable : found) {
+					context()->AddAnnotationInst(std::make_unique<Instruction>(context(), spv::Op::OpDecorate, 0u, 0u,
+						opt::Instruction::OperandList{ { SPV_OPERAND_TYPE_ID, { variable } },
+							{ SPV_OPERAND_TYPE_DECORATION, { uint32_t(spv::Decoration::NonWritable) } } }));
+				}
+				return found.empty() ? Status::SuccessWithoutChange : Status::SuccessWithChange;
+			}
+		};
+
+		// LoweringTarget::fragmentHeapStorageUse: a fragment module that reads the mutable heap binding, but never as a storage buffer,
+		// gets a NonWritable storage buffer alias of the binding (a runtime array of { uint[] } blocks) and, at the start of the entry
+		// point, one load of element 0's first word whose result is unused. Runs after the cleanup passes, which would remove the load.
+		class FragmentHeapStorageUsePass final : public opt::Pass {
+		public:
+			explicit FragmentHeapStorageUsePass(const LoweringTarget& a_target) : target(a_target) {}
+
+			const char* name() const override { return "basicrhi-fragment-heap-storage-use"; }
+
+			Status Process() override {
+				try {
+					return Apply();
+				}
+				catch (const std::exception&) {
+					return Status::Failure;
+				}
+			}
+
+		private:
+			const LoweringTarget& target;
+
+			Status Apply() {
+				Instruction* entry = nullptr;
+				for (Instruction& point : get_module()->entry_points()) {
+					if (point.GetSingleWordInOperand(0) == uint32_t(spv::ExecutionModel::Fragment)) {
+						entry = &point;
+					}
+				}
+				if (!entry) {
+					return Status::SuccessWithoutChange;
+				}
+				// The heap binding's variables, by their DescriptorSet and Binding.
+				std::map<uint32_t, uint32_t> sets, bindings;
+				for (Instruction& annotation : get_module()->annotations()) {
+					if (annotation.opcode() != spv::Op::OpDecorate) {
+						continue;
+					}
+					const uint32_t decoration = annotation.GetSingleWordInOperand(1);
+					if (decoration == uint32_t(spv::Decoration::DescriptorSet)) {
+						sets[annotation.GetSingleWordInOperand(0)] = annotation.GetSingleWordInOperand(2);
+					}
+					else if (decoration == uint32_t(spv::Decoration::Binding)) {
+						bindings[annotation.GetSingleWordInOperand(0)] = annotation.GetSingleWordInOperand(2);
+					}
+				}
+				bool readsHeap = false, readsStorage = false;
+				for (Instruction& inst : get_module()->types_values()) {
+					if (inst.opcode() != spv::Op::OpVariable) {
+						continue;
+					}
+					const uint32_t id = inst.result_id();
+					const auto set = sets.find(id);
+					const auto binding = bindings.find(id);
+					if (set == sets.end() || binding == bindings.end() || set->second != target.resourceSet || binding->second != target.resourceBinding) {
+						continue;
+					}
+					bool used = false;
+					get_def_use_mgr()->ForEachUser(id, [&](Instruction* a_user) { used = used || !IsBookkeeping(a_user); });
+					if (!used) {
+						continue;
+					}
+					readsHeap = true;
+					readsStorage = readsStorage || inst.GetSingleWordInOperand(0) == uint32_t(spv::StorageClass::StorageBuffer);
+				}
+				if (!readsHeap || readsStorage) {
+					return Status::SuccessWithoutChange;
+				}
+				opt::Function* function = nullptr;
+				for (opt::Function& candidate : *get_module()) {
+					if (candidate.result_id() == entry->GetSingleWordInOperand(1)) {
+						function = &candidate;
+					}
+				}
+				if (!function || function->begin() == function->end()) {
+					return Status::SuccessWithoutChange;
+				}
+
+				// Raw types, as the lowering adds them (the type manager would not know them).
+				context()->InvalidateAnalyses(IRContext::kAnalysisTypes | IRContext::kAnalysisConstants);
+				const auto findType = [&](spv::Op a_op, const std::vector<uint32_t>& a_words) -> uint32_t {
+					for (Instruction& inst : get_module()->types_values()) {
+						if (inst.opcode() != a_op || inst.NumInOperands() != a_words.size()) {
+							continue;
+						}
+						bool same = true;
+						for (uint32_t i = 0; i < a_words.size() && same; ++i) {
+							same = inst.GetSingleWordInOperand(i) == a_words[i];
+						}
+						if (same) {
+							return inst.result_id();
+						}
+					}
+					return 0;
+				};
+				const auto takeId = [&]() {
+					const uint32_t id = context()->TakeNextId();
+					if (id == 0) {
+						throw LoweringFailure("the module ran out of ids");
+					}
+					return id;
+				};
+				const auto addType = [&](spv::Op a_op, opt::Instruction::OperandList a_operands) {
+					const uint32_t id = takeId();
+					context()->AddType(std::make_unique<Instruction>(context(), a_op, 0u, id, a_operands));
+					return id;
+				};
+				const auto decorate = [&](uint32_t a_id, spv::Decoration a_decoration, std::optional<uint32_t> a_value) {
+					opt::Instruction::OperandList operands{ { SPV_OPERAND_TYPE_ID, { a_id } }, { SPV_OPERAND_TYPE_DECORATION, { uint32_t(a_decoration) } } };
+					if (a_value) {
+						operands.push_back({ SPV_OPERAND_TYPE_LITERAL_INTEGER, { *a_value } });
+					}
+					context()->AddAnnotationInst(std::make_unique<Instruction>(context(), spv::Op::OpDecorate, 0u, 0u, operands));
+				};
+				const auto pointer = [&](uint32_t a_pointee) {
+					const uint32_t storage = uint32_t(spv::StorageClass::StorageBuffer);
+					const uint32_t found = findType(spv::Op::OpTypePointer, { storage, a_pointee });
+					return found ? found : addType(spv::Op::OpTypePointer, { { SPV_OPERAND_TYPE_STORAGE_CLASS, { storage } }, { SPV_OPERAND_TYPE_ID, { a_pointee } } });
+				};
+
+				uint32_t uintType = findType(spv::Op::OpTypeInt, { 32, 0 });
+				if (uintType == 0) {
+					uintType = addType(spv::Op::OpTypeInt, { { SPV_OPERAND_TYPE_LITERAL_INTEGER, { 32 } }, { SPV_OPERAND_TYPE_LITERAL_INTEGER, { 0 } } });
+				}
+				uint32_t zero = 0;
+				for (Instruction& inst : get_module()->types_values()) {
+					if (inst.opcode() == spv::Op::OpConstant && inst.type_id() == uintType && inst.GetSingleWordInOperand(0) == 0) {
+						zero = inst.result_id();
+						break;
+					}
+				}
+				if (zero == 0) {
+					zero = takeId();
+					context()->AddGlobalValue(std::make_unique<Instruction>(context(), spv::Op::OpConstant, uintType, zero,
+						opt::Instruction::OperandList{ { SPV_OPERAND_TYPE_TYPED_LITERAL_NUMBER, { 0u } } }));
+				}
+				// Aggregates of their own, so their decorations touch nothing the module already has.
+				const uint32_t words = addType(spv::Op::OpTypeRuntimeArray, { { SPV_OPERAND_TYPE_ID, { uintType } } });
+				decorate(words, spv::Decoration::ArrayStride, 4u);
+				const uint32_t block = addType(spv::Op::OpTypeStruct, { { SPV_OPERAND_TYPE_ID, { words } } });
+				decorate(block, spv::Decoration::Block, std::nullopt);
+				for (const auto& [decoration, value] : { std::pair{ spv::Decoration::Offset, std::optional<uint32_t>(0u) },
+						 std::pair{ spv::Decoration::NonWritable, std::optional<uint32_t>() } }) {
+					opt::Instruction::OperandList operands{ { SPV_OPERAND_TYPE_ID, { block } }, { SPV_OPERAND_TYPE_LITERAL_INTEGER, { 0u } },
+						{ SPV_OPERAND_TYPE_DECORATION, { uint32_t(decoration) } } };
+					if (value) {
+						operands.push_back({ SPV_OPERAND_TYPE_LITERAL_INTEGER, { *value } });
+					}
+					context()->AddAnnotationInst(std::make_unique<Instruction>(context(), spv::Op::OpMemberDecorate, 0u, 0u, operands));
+				}
+				const uint32_t blocks = addType(spv::Op::OpTypeRuntimeArray, { { SPV_OPERAND_TYPE_ID, { block } } });
+				const uint32_t alias = takeId();
+				context()->AddGlobalValue(std::make_unique<Instruction>(context(), spv::Op::OpVariable, pointer(blocks), alias,
+					opt::Instruction::OperandList{ { SPV_OPERAND_TYPE_STORAGE_CLASS, { uint32_t(spv::StorageClass::StorageBuffer) } } }));
+				decorate(alias, spv::Decoration::DescriptorSet, target.resourceSet);
+				decorate(alias, spv::Decoration::Binding, target.resourceBinding);
+				// SPIR-V 1.4 and newer list every global the entry point uses.
+				if (get_module()->version() >= 0x00010400u) {
+					entry->AddOperand(Operand(SPV_OPERAND_TYPE_ID, { alias }));
+				}
+				else {
+					bool declared = false;
+					for (Instruction& extension : get_module()->extensions()) {
+						declared = declared || extension.GetInOperand(0).AsString() == "SPV_KHR_storage_buffer_storage_class";
+					}
+					if (!declared && get_module()->version() < 0x00010300u) {
+						context()->AddExtension("SPV_KHR_storage_buffer_storage_class");
+					}
+				}
+
+				// After the entry block's OpVariables, which must come first.
+				opt::BasicBlock& first = *function->begin();
+				auto where = first.begin();
+				while (where != first.end() && where->opcode() == spv::Op::OpVariable) {
+					++where;
+				}
+				opt::InstructionBuilder builder(context(), &*where, IRContext::kAnalysisNone);
+				const uint32_t word = builder.AddAccessChain(pointer(uintType), alias, { zero, zero, zero })->result_id();
+				builder.AddLoad(uintType, word);
+				context()->AddCapability(spv::Capability::RuntimeDescriptorArray);
+				return Status::SuccessWithChange;
+			}
+		};
+
 		// Keeps only the named entry point (of the stage's execution model, when known) of a module with several, with its
 		// execution modes; EliminateDeadFunctions then drops the other entry points' functions.
 		class SelectEntryPointPass final : public opt::Pass {
@@ -1825,6 +2053,11 @@ namespace rhi::vulkan_binding {
 			optimizer.RegisterPass(spvtools::CreateSSARewritePass());
 			optimizer.RegisterPass(spvtools::CreateCCPPass());
 			optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(true));
+			if (a_target.fragmentHeapStorageUse && !a_target.perType && a_stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+				optimizer.RegisterPass(spvtools::Optimizer::PassToken(std::unique_ptr<spvtools::opt::Pass>(new FragmentHeapStorageUsePass(a_target))));
+			}
+
+			optimizer.RegisterPass(spvtools::Optimizer::PassToken(std::unique_ptr<spvtools::opt::Pass>(new ReadOnlyBufferVariablesPass())));
 
 			spvtools::OptimizerOptions options;
 			options.set_run_validator(false);  // DXC validated its output; ValidateLoweredModule checks ours in diagnostic mode
@@ -1874,8 +2107,9 @@ namespace rhi::vulkan_binding {
 	}
 
 	const std::string& LoweringIdentity() {
-		// Bump the version when the lowering's output changes without an edit to this file (a header, a pass option).
-		static const std::string identity = Cat("lowering 1; ", __TIMESTAMP__, "; ", spvSoftwareVersionDetailsString());
+		// Bump the version when the lowering's output changes without an edit to this file or its header (a pass option).
+		// BASICRHI_LOWERING_SOURCE_HASH is the content hash of both (CMakeLists.txt). A file time would differ per checkout.
+		static const std::string identity = Cat("lowering 1; ", BASICRHI_LOWERING_SOURCE_HASH, "; ", spvSoftwareVersionDetailsString());
 		return identity;
 	}
 

@@ -246,7 +246,7 @@ int main(int argc, char** argv) {
 		REQUIRE(rhi::vulkan::get_buffer_device_address(imported.Get()) != 0, "imported buffer device address");
 
 		rhi::ResourcePtr upload;
-		REQUIRE(device->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(kWriteBytes, rhi::HeapType::Upload, {}, "AdoptionSmokeUpload"), upload) == rhi::Result::Ok,
+		REQUIRE(device->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kWriteBytes, rhi::HeapType::Upload, {}, "AdoptionSmokeUpload"), upload) == rhi::Result::Ok,
 			"upload buffer");
 		void* uploadMapped = nullptr;
 		upload->Map(&uploadMapped, 0, kWriteBytes);
