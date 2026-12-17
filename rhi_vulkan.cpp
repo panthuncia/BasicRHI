@@ -6059,42 +6059,42 @@ namespace rhi {
 				resource = {};
 				return;
 			}
-			const std::scoped_lock viewLock(impl->descriptorViewsMutex);
-			std::scoped_lock memoryLifetimeLock(impl->deviceMemoryMutex);
+			// The locks cover the mapping and view bookkeeping only. The objects belong to this resource alone, so the driver
+			// calls that free them run unlocked: vkFreeMemory can take long, and other threads create resources and map
+			// memory under the same locks.
+			const std::array<char, 48> name = resource.name;
+			const VkBuffer buffer = resource.ownsBuffer ? resource.buffer : VK_NULL_HANDLE;
+			const VkImage image = resource.ownsImage ? resource.image : VK_NULL_HANDLE;
+			const VkDeviceMemory memory = resource.ownsMemory ? resource.memory : VK_NULL_HANDLE;
+			{
+				const std::scoped_lock viewLock(impl->descriptorViewsMutex);
+				std::scoped_lock memoryLifetimeLock(impl->deviceMemoryMutex);
+				if (resource.mappedData != nullptr && resource.memory != VK_NULL_HANDLE) {
+					auto mappingIt = impl->hostMemoryMappings.find(resource.memory);
+					if (mappingIt != impl->hostMemoryMappings.end()) {
+						const uint32_t released = (std::min)(resource.mapRefCount, mappingIt->second.refCount);
+						mappingIt->second.refCount -= released;
+						if (mappingIt->second.refCount == 0) {
+							vkUnmapMemory(impl->device, resource.memory);
+							impl->hostMemoryMappings.erase(mappingIt);
+						}
+					}
+				}
+				resource = {};
+			}
+
 			struct DestroyingName {
 				explicit DestroyingName(const char* a_name) { t_vkDestroyingName = a_name; }
 				~DestroyingName() { t_vkDestroyingName = nullptr; }
-			} destroyingName(resource.name.data());
-
-			if (resource.mappedData != nullptr && resource.memory != VK_NULL_HANDLE) {
-				auto mappingIt = impl->hostMemoryMappings.find(resource.memory);
-				if (mappingIt != impl->hostMemoryMappings.end()) {
-					const uint32_t released = (std::min)(resource.mapRefCount, mappingIt->second.refCount);
-					mappingIt->second.refCount -= released;
-					if (mappingIt->second.refCount == 0) {
-						vkUnmapMemory(impl->device, resource.memory);
-						impl->hostMemoryMappings.erase(mappingIt);
-					}
-				}
-				resource.mappedData = nullptr;
-				resource.mapRefCount = 0;
-			}
-
-			if ((resource.ownsBuffer && resource.buffer != VK_NULL_HANDLE) || (resource.ownsImage && resource.image != VK_NULL_HANDLE))
+			} destroyingName(name.data());
+			if (buffer != VK_NULL_HANDLE || image != VK_NULL_HANDLE)
 				CountDriverCall(g_driverCalls.resourcesDestroyed);
-			if (resource.ownsBuffer && resource.buffer != VK_NULL_HANDLE) {
-				vkDestroyBuffer(impl->device, resource.buffer, nullptr);
-			}
-
-			if (resource.ownsImage && resource.image != VK_NULL_HANDLE) {
-				vkDestroyImage(impl->device, resource.image, nullptr);
-			}
-
-			if (resource.ownsMemory && resource.memory != VK_NULL_HANDLE) {
-				VkFreeDeviceMemory(impl->device, resource.memory);
-			}
-
-			resource = {};
+			if (buffer != VK_NULL_HANDLE)
+				vkDestroyBuffer(impl->device, buffer, nullptr);
+			if (image != VK_NULL_HANDLE)
+				vkDestroyImage(impl->device, image, nullptr);
+			if (memory != VK_NULL_HANDLE)
+				VkFreeDeviceMemory(impl->device, memory);
 		}
 
 		static void VkReleaseSwapchainImageHandles(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
@@ -17794,7 +17794,7 @@ namespace rhi {
 			if (impl->bufferDeviceAddressEnabled) {
 				createInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 			}
-			std::scoped_lock memoryLifetimeLock(impl->deviceMemoryMutex);
+			// No device lock: the buffer and its memory are new, and the bind takes the lock itself, as a committed texture's does.
 			uint32_t sharingFamilies[kVkMaxSharingFamilies]{};
 			bool concurrentSharing = false;
 			VkApplyBufferSharing(impl, desc, createInfo, sharingFamilies, concurrentSharing);
