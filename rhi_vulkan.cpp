@@ -2468,8 +2468,8 @@ namespace rhi {
 			return true;
 		}
 
-		// At the list's reset (its buffer not pending): its scratch pages go back to the device's pool. Pages the pool has held for
-		// kScratchPoolIdleResets resets, and the oldest ones past kScratchPoolIdleBytes, are freed, outside the pool's lock.
+		// At the list's reset (its buffer not pending): its scratch pages go back to the device's pool. The ones given back longest
+		// ago past kScratchPoolIdleBytes are freed, outside the pool's lock. The pool is bounded by bytes only, never by time.
 		static void VkReturnEmulatedRootConstantScratchPages(VulkanDevice* impl, VulkanCommandList& commandListState) noexcept {
 			auto& pages = commandListState.emulatedRootConstantScratchPages;
 			if (pages.empty()) return;
@@ -2482,16 +2482,6 @@ namespace rhi {
 					page.cursor = 0;
 					impl->scratchPoolBytes += page.capacity;
 					pool.push_back({ page, now });
-				}
-				for (size_t i = 0; i < pool.size();) {
-					if (now - pool[i].returnedAt > VulkanDevice::kScratchPoolIdleResets) {
-						impl->scratchPoolBytes -= pool[i].page.capacity;
-						idle.push_back(pool[i].page);
-						pool[i] = pool.back();
-						pool.pop_back();
-					} else {
-						++i;
-					}
 				}
 				while (impl->scratchPoolBytes > VulkanDevice::kScratchPoolIdleBytes && !pool.empty()) {
 					auto oldest = std::min_element(pool.begin(), pool.end(), [](const auto& a, const auto& b) { return a.returnedAt < b.returnedAt; });
@@ -5724,9 +5714,8 @@ namespace rhi {
 			page = {};
 		}
 
-		// At the list's reset (its buffer not pending): its preprocess pages go back to the device's pool. Pages the pool has held
-		// for kPreprocessPoolIdleResets resets, and the oldest ones past kPreprocessPoolIdleBytes, are freed, outside the pool's
-		// lock.
+		// At the list's reset (its buffer not pending): its preprocess pages go back to the device's pool. The ones given back
+		// longest ago past kPreprocessPoolIdleBytes are freed, outside the pool's lock. The pool is bounded by bytes only.
 		static void VkReturnGeneratedCommandsPreprocessPages(VulkanDevice* impl, VulkanCommandList& commandListState) noexcept {
 			auto& pages = commandListState.generatedCommandsPreprocessPages;
 			std::vector<VulkanCommandList::GeneratedCommandsPreprocessPage> idle;
@@ -5739,16 +5728,6 @@ namespace rhi {
 					impl->preprocessPool.push_back({ page, now });
 				}
 				auto& pool = impl->preprocessPool;
-				for (size_t i = 0; i < pool.size();) {
-					if (now - pool[i].returnedAt > VulkanDevice::kPreprocessPoolIdleResets) {
-						impl->preprocessPoolBytes -= pool[i].page.capacity;
-						idle.push_back(pool[i].page);
-						pool[i] = pool.back();
-						pool.pop_back();
-					} else {
-						++i;
-					}
-				}
 				while (impl->preprocessPoolBytes > VulkanDevice::kPreprocessPoolIdleBytes && !pool.empty()) {
 					auto oldest = std::min_element(pool.begin(), pool.end(), [](const auto& a, const auto& b) { return a.returnedAt < b.returnedAt; });
 					impl->preprocessPoolBytes -= oldest->page.capacity;
