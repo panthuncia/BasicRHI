@@ -15064,6 +15064,58 @@ namespace rhi {
 			return logged;
 		}
 
+		std::string DescribeStalledQueues(Device device, bool a_kick) noexcept
+		{
+			if (!device || device.vt != &g_devvt || !device.impl)
+				return {};
+			auto* impl = static_cast<Dx12Device*>(device.impl);
+			std::string text;
+			try {
+				std::shared_lock lock(impl->timelines.mutex);
+				const auto fenceOf = [&](uint32_t a_index) -> ID3D12Fence* {
+					if (a_index >= impl->timelines.slots.size() || !impl->timelines.slots[a_index].alive)
+						return nullptr;
+					return impl->timelines.slots[a_index].obj.fence.Get();
+				};
+				std::shared_lock queueLock(impl->queues.mutex);
+				for (uint32_t q = 0; q < impl->queues.slots.size(); ++q) {
+					const auto& queue = impl->queues.slots[q];
+					if (!queue.alive || !queue.obj.submitLog || queue.obj.submitLog->count == 0 || !queue.obj.hasProgress)
+						continue;
+					ID3D12Fence* progress = fenceOf(queue.obj.progress.index);
+					if (!progress)
+						continue;
+					const uint64_t done = progress->GetCompletedValue();
+					const auto& log = *queue.obj.submitLog;
+					const uint64_t first = log.count > Dx12SubmitLog::kEntries ? log.count - Dx12SubmitLog::kEntries : 0;
+					text += std::format("{}queue {} done {} of {}", text.empty() ? "" : "; ", q, done, log.count);
+					for (uint64_t seq = first; seq < log.count; ++seq) {
+						const auto& e = log.entries[seq % Dx12SubmitLog::kEntries];
+						if (!e.progress || e.progress <= done)
+							continue;
+						text += std::format(", first unfinished #{} waits", e.seq);
+						if (e.waitCount == 0)
+							text += " nothing";
+						for (uint8_t w = 0; w < e.waitCount; ++w) {
+							const auto [index, value] = e.waits[w];
+							ID3D12Fence* fence = fenceOf(index);
+							const uint64_t completed = fence ? fence->GetCompletedValue() : 0;
+							text += std::format(" '{}'>={} (completed {})", impl->timelines.slots[index].obj.debugName, value, completed);
+							// A wait the fence has already passed should have released the queue. Signalling the fence again from the
+							// CPU, at the value it holds, wakes a queue whose wake-up was lost and changes nothing for one that was not.
+							if (a_kick && fence && completed >= value && completed != UINT64_MAX) {
+								const bool kicked = SUCCEEDED(fence->Signal(completed));
+								text += kicked ? " re-signalled" : " re-signal failed";
+							}
+						}
+						break;
+					}
+				}
+			} catch (...) {
+			}
+			return text;
+		}
+
 		void EnableCaptureTables(Device device) noexcept
 		{
 			if (!device || device.vt != &g_devvt || !device.impl)

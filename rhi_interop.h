@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "rhi.h"
@@ -214,6 +215,13 @@ namespace rhi::dx12 {
 	 * @return The number of timelines logged; 0 on another backend.
 	 */
 	uint32_t DumpTimelineHistories(Device device) noexcept;
+	/**
+	 * @brief For a stall: each D3D12 queue's first unfinished submission and the fences it waits for, with each fence's completed
+	 * value. With a_kick, a waited fence that has already reached its value is signalled again from the CPU at that value, so a
+	 * queue that missed its wake-up starts again. Reads the submission logs racily.
+	 * @return One line of text; empty on another backend.
+	 */
+	std::string DescribeStalledQueues(Device device, bool a_kick) noexcept;
 	/** @brief Whether the capture tables are on. */
 	bool CaptureTablesEnabled(Device device) noexcept;
 	/**

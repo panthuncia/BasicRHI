@@ -22,6 +22,7 @@ namespace rhi::dx12 {
 namespace rhi::dx12 {
     void EnableCaptureTables(rhi::Device) noexcept {}
     uint32_t DumpTimelineHistories(rhi::Device) noexcept { return 0; }
+    std::string DescribeStalledQueues(rhi::Device, bool) noexcept { return {}; }
     bool CaptureTablesEnabled(rhi::Device) noexcept { return false; }
     bool DescribeDescriptorSlot(rhi::Device, rhi::DescriptorHeapHandle, uint32_t, DescriptorSlotInfo& out) noexcept {
         out = {};
