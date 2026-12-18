@@ -1,5 +1,6 @@
 #include "rhi.h"
 #include "rhi_interop_dx12.h"
+#include "rhi_dx12_agility.h"
 
 namespace rhi {
     Result CreateD3D12Device(const DeviceCreateInfo&, DevicePtr& out, bool) noexcept {
@@ -30,4 +31,11 @@ namespace rhi::dx12 {
     }
     bool DescribePipeline(rhi::Device, rhi::PipelineHandle, PipelineCaptureInfo&) noexcept { return false; }
     void EnumerateBufferResources(rhi::Device, std::vector<BufferResourceInfo>& out) noexcept { out.clear(); }
+}
+
+namespace rhi::dx12 {
+    void* LoadAgilityFactory(uint32_t, const std::filesystem::path&, std::string& reason) {
+        reason = "this BasicRHI build has no D3D12 backend";
+        return nullptr;
+    }
 }

@@ -646,6 +646,24 @@ namespace rhi {
 	        }
         }
 
+        // The format a shader reads a depth format's depth aspect through (the typeless forms too). Any other format as it is.
+        static inline rhi::Format DepthReadFormat(Format f) {
+            switch (f) {
+            case Format::D24_UNorm_S8_UInt:
+            case Format::R24G8_Typeless:
+                return Format::R24_UNorm_X8_Typeless;
+            case Format::D32_Float_S8X24_UInt:
+            case Format::R32G8X24_Typeless:
+                return Format::R32_Float_X8X24_Typeless;
+            case Format::D32_Float:
+                return Format::R32_Float;
+            case Format::D16_UNorm:
+                return Format::R16_UNorm;
+            default:
+                return f;
+            }
+        }
+
         static inline uint32_t AlignUp(uint32_t v, uint32_t a) { return (v + (a - 1)) & ~(a - 1); }
         static inline uint64_t AlignUp64(uint64_t v, uint64_t a) { return (v + (a - 1)) & ~(a - 1); }
 

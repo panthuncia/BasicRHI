@@ -102,6 +102,8 @@ namespace rhi {
 		uint32_t index{ 0xFFFFFFFFu };
 		uint32_t generation{ 0 };
 		constexpr bool valid() const noexcept { return index != 0xFFFFFFFFu && generation != 0; }
+		// Two handles are equal when they name the same slot and generation.
+		friend constexpr bool operator==(const Handle&, const Handle&) noexcept = default;
 	};
 
 	// hash for handles

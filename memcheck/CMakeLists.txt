@@ -18,6 +18,7 @@ add_custom_command(
 add_library(BasicRHIMemCheck STATIC
     "${CMAKE_CURRENT_LIST_DIR}/MemCheckLayer.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/rhi_memcheck_layer.h"
+    "${CMAKE_CURRENT_LIST_DIR}/rhi_memcheck_config.h"
     "${CMAKE_CURRENT_LIST_DIR}/memcheck_hash.hlsl"
     "${_memcheck_gen}/memcheck_hash_spirv.h")
 add_library(BasicRHI::MemCheck ALIAS BasicRHIMemCheck)
