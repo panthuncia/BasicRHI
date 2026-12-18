@@ -2,7 +2,7 @@
 
 #include <Windows.h>
 #include <directx/d3d12.h>
-#include <spdlog/fmt/fmt.h>
+#include <format>
 
 namespace rhi::dx12 {
 
@@ -16,7 +16,7 @@ namespace rhi::dx12 {
 		std::error_code error;
 		const std::filesystem::path absolute = std::filesystem::absolute(directory, error);
 		if (error || !std::filesystem::exists(absolute / "D3D12Core.dll", error)) {
-			reason = fmt::format("{} has no D3D12Core.dll", absolute.string());
+			reason = std::format("{} has no D3D12Core.dll", absolute.string());
 			return nullptr;
 		}
 		using GetInterface = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
@@ -29,7 +29,7 @@ namespace rhi::dx12 {
 		ID3D12SDKConfiguration1* configuration = nullptr;
 		HRESULT hr = getInterface(kClsidSdkConfiguration, __uuidof(ID3D12SDKConfiguration1), reinterpret_cast<void**>(&configuration));
 		if (FAILED(hr) || !configuration) {
-			reason = fmt::format("the system's D3D12 runtime has no ID3D12SDKConfiguration1 (hr {:#010x}), so it is too old for an Agility SDK in a plugin",
+			reason = std::format("the system's D3D12 runtime has no ID3D12SDKConfiguration1 (hr {:#010x}), so it is too old for an Agility SDK in a plugin",
 				static_cast<uint32_t>(hr));
 			return nullptr;
 		}
@@ -39,7 +39,7 @@ namespace rhi::dx12 {
 		hr = configuration->CreateDeviceFactory(sdkVersion, path.c_str(), kIidDeviceFactory, &factory);
 		configuration->Release();
 		if (FAILED(hr) || !factory) {
-			reason = fmt::format("the Agility SDK {} in {} could not be loaded (hr {:#010x}). Its D3D12Core.dll must be that version.", sdkVersion,
+			reason = std::format("the Agility SDK {} in {} could not be loaded (hr {:#010x}). Its D3D12Core.dll must be that version.", sdkVersion,
 				absolute.string(), static_cast<uint32_t>(hr));
 			return nullptr;
 		}
