@@ -8,6 +8,7 @@
 #ifdef _WIN32
 #include <Windows.h>
 #include <string>
+#include <string_view>
 #include <wrl.h>
 #include <vector>
 #include <mutex>
@@ -329,7 +330,27 @@ namespace rhi {
 		// Debug labels begun since the reset (at most kMaxLabels kept), and the open ones' indices, innermost last
 		// (UINT32_MAX for one past the cap).
 		static constexpr uint32_t kMaxLabels = 1024;
-		std::vector<std::string> labels;
+		// The labels' text, each null-terminated, back to back in one buffer: a list recorded again reuses its storage, so a label
+		// allocates nothing once the buffer has grown.
+		struct LabelStore {
+			std::string text;
+			std::vector<uint32_t> starts;
+			size_t size() const noexcept { return starts.size(); }
+			bool empty() const noexcept { return starts.empty(); }
+			const char* operator[](size_t a_index) const noexcept { return text.c_str() + starts[a_index]; }
+			const char* front() const noexcept { return (*this)[0]; }
+			const char* back() const noexcept { return (*this)[starts.size() - 1]; }
+			void clear() noexcept {
+				text.clear();
+				starts.clear();
+			}
+			void push_back(std::string_view a_name) {
+				starts.push_back(static_cast<uint32_t>(text.size()));
+				text.append(a_name);
+				text.push_back('\0');
+			}
+		};
+		LabelStore labels;
 		std::vector<uint32_t> openLabels;
 		// With the submit log on (Dx12SubmitLogEnabled): the list's first indirect commands since the reset, for a stall report. The
 		// argument buffer is held, so the report can read what a stuck command reads.

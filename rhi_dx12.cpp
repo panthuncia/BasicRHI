@@ -10593,7 +10593,7 @@ namespace rhi {
 		static const char* Dx12LabelName(const Dx12CommandList& l, uint32_t a_label) noexcept {
 			if (a_label == UINT32_MAX)
 				return "(no label)";
-			return a_label < l.labels.size() ? l.labels[a_label].c_str() : "(label past the cap)";
+			return a_label < l.labels.size() ? l.labels[a_label] : "(label past the cap)";
 		}
 
 		/** @brief The innermost open debug label of the list (the graph's pass), or a stand-in. */
@@ -10719,7 +10719,7 @@ namespace rhi {
 			uint32_t index = UINT32_MAX;
 			if (l->labels.size() < Dx12CommandList::kMaxLabels) {
 				try {
-					l->labels.emplace_back(name ? name : "");
+					l->labels.push_back(name ? name : "");
 					index = static_cast<uint32_t>(l->labels.size() - 1);
 				} catch (...) {
 				}
@@ -11047,12 +11047,13 @@ namespace rhi {
 			}
 			Dx12NoteCommand(l, "BeginPass(colours, -, -)", p.colors.size);
 
-			std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> rtvs;
-			rtvs.reserve(p.colors.size);
-			for (uint32_t i = 0; i < p.colors.size; ++i) {
+			// At most eight render targets: kept on the stack, so a pass begin allocates nothing.
+			std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs{};
+			uint32_t rtvCount = 0;
+			for (uint32_t i = 0; i < p.colors.size && i < rtvs.size(); ++i) {
 				D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
 				if (DxGetDstCpu(l->dev, p.colors.data[i].rtv, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
-					rtvs.push_back(cpu);
+					rtvs[rtvCount++] = cpu;
 					Dx12KeptBakeSlot(l, cpu.ptr, p.colors.data[i].rtv.index, "render target (copied at record)");
 					if (p.colors.data[i].resource.valid())
 						Dx12KeptBake(l, p.colors.data[i].resource, l->dev->resources.get(p.colors.data[i].resource), "render target");
@@ -11118,7 +11119,7 @@ namespace rhi {
 				}
 			}
 
-			if (!DxSafeOMSetRenderTargets(l->cl.Get(), (UINT)rtvs.size(), rtvs.data(), pDsv)) {
+			if (!DxSafeOMSetRenderTargets(l->cl.Get(), (UINT)rtvCount, rtvs.data(), pDsv)) {
 				spdlog::critical("DX12 BeginPass: OMSetRenderTargets crashed");
 				// Name each attachment, so a stale view can be traced to its resource.
 				for (uint32_t i = 0; i < p.colors.size; ++i) {
