@@ -59,6 +59,7 @@
 #else
 #define ZoneScopedN(name) ((void)0)
 #define ZoneValue(value) ((void)0)
+#define ZoneText(text, size) ((void)0)
 #endif
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 // Tracy's D3D12 context does not expose the query allocator used by its zone
