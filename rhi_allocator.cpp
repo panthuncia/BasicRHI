@@ -40,6 +40,8 @@
 #include <cstdint>
 #include <malloc.h> // for _aligned_malloc, _aligned_free
 #include <bit>
+#include <atomic>
+#include <spdlog/spdlog.h>
 
 #ifndef _WIN32
 #include <shared_mutex>
@@ -9916,7 +9918,44 @@ Synchronized internally with a mutex.
             if (!spillable)
             {
                 const HeapType heapType = desc.customPool ? desc.customPool->GetDesc().heapType : desc.heapType;
-                return finish(allocate(desc, false), heapType, false);
+                Result hr = allocate(desc, false);
+                // Vulkan drivers (NVIDIA's on Windows) refuse device-local memory once the card is full rather than demote it, so
+                // a full card would fail the allocation outright. Memory in system RAM does the same job, slower: an upload buffer
+                // goes to the upload heap, anything else device-local to the system-memory pool. Not for compaction moves, pools,
+                // committed or shared resources, which need their own kind of memory.
+                const bool fallback = hr == Result::OutOfMemory && !compaction && !desc.customPool && forced == PlacementOverride::None &&
+                    (desc.flags & AllocationFlagCommitted) == 0 && (desc.extraHeapFlags & HeapFlags::Shared) == HeapFlags::None &&
+                    (desc.heapType == HeapType::HostVisibleDeviceLocal || desc.heapType == HeapType::DeviceLocal);
+                if (fallback)
+                {
+                    const bool upload = desc.heapType == HeapType::HostVisibleDeviceLocal;
+                    AllocationDesc systemDesc = desc;
+                    systemDesc.flags = static_cast<AllocationFlags>(systemDesc.flags & ~AllocationFlagWithinBudget);
+                    Result systemResult = Result::OutOfMemory;
+                    if (upload)
+                    {
+                        systemDesc.heapType = HeapType::Upload;
+                        systemResult = allocate(systemDesc, false);
+                    }
+                    else
+                    {
+                        Pool* systemPool = nullptr;
+                        systemResult = pimpl->GetPlacementPool(allocator, HeapType::SystemMemory, systemPool);
+                        if (IsOk(systemResult))
+                        {
+                            systemDesc.customPool = systemPool;
+                            systemResult = allocate(systemDesc, true);
+                        }
+                    }
+                    static std::atomic<uint32_t> s_logged{ 0 };
+                    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 16)
+                        spdlog::warn("BasicRHI allocator: video memory is full; an allocation of {} goes to system memory ({}): {}",
+                            upload ? "the GPU upload heap" : "device-local memory", upload ? "the upload heap" : "the system-memory pool",
+                            IsOk(systemResult) ? "made" : "refused there too");
+                    if (IsOk(systemResult))
+                        return finish(systemResult, upload ? HeapType::Upload : HeapType::SystemMemory, !upload);
+                }
+                return finish(hr, heapType, false);
             }
             Pool* spillPool = nullptr;
             Result hr = pimpl->GetPlacementPool(allocator, HeapType::DeviceLocal, spillPool);
@@ -9970,6 +10009,8 @@ Synchronized internally with a mutex.
                     ResourceDesc resourceDesc = *pResourceDesc;
                     if (systemMemory)
                         resourceDesc.heapType = HeapType::SystemMemory;
+                    else if (!desc.customPool)
+                        resourceDesc.heapType = desc.heapType;
                     return m_Pimpl->CreateResource(&desc,
                         CreateResourceParams(&resourceDesc, NumCastableFormats, pCastableFormats),
                         ppAllocation, ResourcePtr{});

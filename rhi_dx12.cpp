@@ -4115,6 +4115,15 @@ namespace rhi {
 			}
 
 			out.budgetBytes = info.Budget;
+			// For tests: BASICRHI_LOCAL_BUDGET_MIB=<n> reads the local budget as at most n MiB, as on a smaller card (the Vulkan
+			// device also refuses allocations past it; here only the budget changes).
+			if (dxGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
+				static const uint64_t testCap = [] {
+					char value[32]{};
+					return GetEnvironmentVariableA("BASICRHI_LOCAL_BUDGET_MIB", value, sizeof(value)) > 0 ? std::strtoull(value, nullptr, 10) << 20 : 0ull;
+				}();
+				if (testCap) out.budgetBytes = (std::min)(out.budgetBytes, testCap);
+			}
 			out.currentUsageBytes = info.CurrentUsage;
 			out.availableForReservationBytes = info.AvailableForReservation;
 			out.currentReservationBytes = info.CurrentReservation;

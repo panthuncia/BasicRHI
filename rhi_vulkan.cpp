@@ -2287,6 +2287,44 @@ namespace rhi {
 			spdlog::info("BasicRHI Vulkan: live device memory{}{}", text, VkDeviceMemoryReportText());
 			if (!dumpPath.empty()) VkWriteLiveMemoryFiles(impl, dumpPath);
 		}
+		// For tests: BASICRHI_LOCAL_BUDGET_MIB=<n> makes the largest device-local heap act like a card with n MiB for this process.
+		// The heap's budget reads at most n MiB, and an allocation from it that would take the process's usage (VK_EXT_memory_budget's
+		// heapUsage, which counts every device in the process) past n MiB fails with VK_ERROR_OUT_OF_DEVICE_MEMORY, as a full card
+		// refuses one. Zero or unset leaves the driver's figures alone.
+		static uint64_t VkTestLocalBudgetBytes() noexcept {
+			static const uint64_t bytes = [] {
+				char value[32]{};
+				return GetEnvironmentVariableA("BASICRHI_LOCAL_BUDGET_MIB", value, sizeof(value)) > 0 ? std::strtoull(value, nullptr, 10) << 20 : 0ull;
+			}();
+			return bytes;
+		}
+		static uint32_t VkLargestLocalHeap(const VkPhysicalDeviceMemoryProperties& memory) noexcept {
+			uint32_t largest = UINT32_MAX;
+			for (uint32_t heapIndex = 0; heapIndex < (std::min)(memory.memoryHeapCount, static_cast<uint32_t>(VK_MAX_MEMORY_HEAPS)); ++heapIndex) {
+				if ((memory.memoryHeaps[heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
+				if (largest == UINT32_MAX || memory.memoryHeaps[heapIndex].size > memory.memoryHeaps[largest].size) largest = heapIndex;
+			}
+			return largest;
+		}
+		// The test cap refuses this allocation: it comes from the capped heap and the process's usage would pass the cap.
+		static bool VkTestBudgetRefuses(const VulkanDevice* impl, const VkMemoryAllocateInfo* info) noexcept {
+			const uint64_t cap = VkTestLocalBudgetBytes();
+			if (cap == 0 || !impl->memoryBudgetEnabled || vkGetPhysicalDeviceMemoryProperties2 == nullptr ||
+				info->memoryTypeIndex >= impl->memoryProperties.memoryTypeCount)
+				return false;
+			const uint32_t heapIndex = impl->memoryProperties.memoryTypes[info->memoryTypeIndex].heapIndex;
+			if (heapIndex != VkLargestLocalHeap(impl->memoryProperties)) return false;
+			VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+			VkPhysicalDeviceMemoryProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+			properties.pNext = &budget;
+			vkGetPhysicalDeviceMemoryProperties2(impl->physicalDevice, &properties);
+			if (budget.heapUsage[heapIndex] + info->allocationSize <= cap) return false;
+			static std::atomic<uint32_t> logged{ 0 };
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+				spdlog::warn("BasicRHI Vulkan: the test budget (BASICRHI_LOCAL_BUDGET_MIB, {} MiB) refuses {:.1f} MiB at a usage of {:.1f} MiB",
+					cap >> 20, info->allocationSize / 1048576.0, budget.heapUsage[heapIndex] / 1048576.0);
+			return true;
+		}
 		static VkResult VkAllocateDeviceMemory(VulkanDevice* impl, const VkMemoryAllocateInfo* info, VkDeviceMemory* memory) noexcept {
 			const VkAllocationSite site = t_nextAllocationSite;
 			const char* name = t_nextAllocationName;
@@ -2296,6 +2334,7 @@ namespace rhi {
 				ZoneScopedN("RHI.Vulkan.AllocateMemory");
 				ZoneValue(info->allocationSize);
 				if (name) ZoneText(name, std::strlen(name));
+				if (VkTestBudgetRefuses(impl, info)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 				return vkAllocateMemory(impl->device, info, nullptr, memory);
 			};
 			VkResult result = allocate();
@@ -5595,6 +5634,28 @@ namespace rhi {
 			return false;
 		}
 
+		// Allocates a committed resource's memory. Vulkan drivers (NVIDIA's on Windows) refuse device-local memory once the card is
+		// full rather than demote it, so a device-local resource that is refused takes a type in system RAM instead (a GPU upload
+		// buffer the upload heap's): slower to reach, but the resource exists, as the allocator's system-memory pool does for placed ones.
+		static VkResult VkAllocateCommittedMemory(VulkanDevice* impl, VkMemoryAllocateInfo& info, uint32_t memoryTypeBits, HeapType heapType,
+			VkAllocationSite site, const char* name, VkDeviceMemory* memory) noexcept {
+			VkNoteAllocationSite(site, info.allocationSize, name);
+			VkResult result = VkAllocateDeviceMemory(impl, &info, memory);
+			if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY || (heapType != HeapType::DeviceLocal && heapType != HeapType::HostVisibleDeviceLocal)) return result;
+			const HeapType fallback = heapType == HeapType::DeviceLocal ? HeapType::SystemMemory : HeapType::HostVisibleCoherent;
+			uint32_t fallbackType = 0;
+			if (!VkFindMemoryTypeForHeapType(impl->memoryProperties, memoryTypeBits, fallback, fallbackType) || fallbackType == info.memoryTypeIndex) return result;
+			const uint32_t wanted = info.memoryTypeIndex;
+			info.memoryTypeIndex = fallbackType;
+			VkNoteAllocationSite(site, info.allocationSize, name);
+			result = VkAllocateDeviceMemory(impl, &info, memory);
+			static std::atomic<uint32_t> logged{ 0 };
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+				spdlog::warn("BasicRHI Vulkan: video memory is full; '{}' ({:.1f} MiB) takes memory type {} in system memory instead of {}: {}", name ? name : "",
+					info.allocationSize / 1048576.0, fallbackType, wanted, result == VK_SUCCESS ? "made" : "refused there too");
+			return result;
+		}
+
 		static VkShaderStageFlags VkShaderStageFlagsForRHI(ShaderStage stages) noexcept {
 			VkShaderStageFlags flags = 0;
 			const uint32_t bits = static_cast<uint32_t>(stages);
@@ -7209,6 +7270,8 @@ namespace rhi {
 			}
 			const VkPhysicalDeviceMemoryProperties& memory = properties.memoryProperties;
 			const uint32_t count = (std::min)(memory.memoryHeapCount, static_cast<uint32_t>(VK_MAX_MEMORY_HEAPS));
+			const uint64_t testCap = VkTestLocalBudgetBytes();
+			const uint32_t cappedHeap = testCap ? VkLargestLocalHeap(memory) : UINT32_MAX;
 			for (uint32_t heapIndex = 0; out && heapIndex < (std::min)(count, capacity); ++heapIndex) {
 				vulkan::MemoryHeapBudget& heap = out[heapIndex];
 				heap = {};
@@ -7218,6 +7281,7 @@ namespace rhi {
 				heap.hasBudget = hasBudget;
 				heap.budget = hasBudget ? budgetProperties.heapBudget[heapIndex] : heap.heapSize;
 				heap.usage = hasBudget ? budgetProperties.heapUsage[heapIndex] : 0;
+				if (heapIndex == cappedHeap) heap.budget = (std::min)(heap.budget, testCap);
 				heap.usageAtBudget = hasBudget && heap.budget != 0 && heap.usage >= heap.budget;
 			}
 			return count;
@@ -17903,8 +17967,7 @@ namespace rhi {
 			}
 
 			VkDeviceMemory memory = VK_NULL_HANDLE;
-			VkNoteAllocationSite(kAllocBuffer, allocateInfo.allocationSize, desc.debugName);
-			result = VkAllocateDeviceMemory(impl, &allocateInfo, &memory);
+			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocBuffer, desc.debugName, &memory);
 			if (result != VK_SUCCESS) {
 				vkDestroyBuffer(impl->device, buffer, nullptr);
 				out.Reset();
@@ -18021,8 +18084,7 @@ namespace rhi {
 			allocateInfo.memoryTypeIndex = memoryTypeIndex;
 
 			VkDeviceMemory memory = VK_NULL_HANDLE;
-			VkNoteAllocationSite(kAllocTexture, allocateInfo.allocationSize, desc.debugName);
-			result = VkAllocateDeviceMemory(impl, &allocateInfo, &memory);
+			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocTexture, desc.debugName, &memory);
 			if (result != VK_SUCCESS) {
 				vkDestroyImage(impl->device, image, nullptr);
 				out.Reset();
