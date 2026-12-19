@@ -15,8 +15,11 @@ namespace rhi::dx12 {
 	void* LoadAgilityFactory(uint32_t sdkVersion, const std::filesystem::path& directory, std::string& reason) {
 		std::error_code error;
 		const std::filesystem::path absolute = std::filesystem::absolute(directory, error);
+		// UTF-8, for the runtime and the messages: path::string() throws on a name the ANSI code page cannot hold.
+		const std::u8string utf8 = absolute.u8string();
+		const std::string folder(utf8.begin(), utf8.end());
 		if (error || !std::filesystem::exists(absolute / "D3D12Core.dll", error)) {
-			reason = std::format("{} has no D3D12Core.dll", absolute.string());
+			reason = std::format("{} has no D3D12Core.dll", folder);
 			return nullptr;
 		}
 		using GetInterface = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
@@ -33,14 +36,14 @@ namespace rhi::dx12 {
 				static_cast<uint32_t>(hr));
 			return nullptr;
 		}
-		// D3D12SDKPath expects a trailing separator.
-		const std::string path = absolute.string() + "\\";
+		// CreateDeviceFactory reads the path as UTF-8 and expects a trailing separator.
+		const std::string path = folder + "\\";
 		void* factory = nullptr;
 		hr = configuration->CreateDeviceFactory(sdkVersion, path.c_str(), kIidDeviceFactory, &factory);
 		configuration->Release();
 		if (FAILED(hr) || !factory) {
 			reason = std::format("the Agility SDK {} in {} could not be loaded (hr {:#010x}). Its D3D12Core.dll must be that version.", sdkVersion,
-				absolute.string(), static_cast<uint32_t>(hr));
+				folder, static_cast<uint32_t>(hr));
 			return nullptr;
 		}
 		reason.clear();

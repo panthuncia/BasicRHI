@@ -1032,7 +1032,9 @@ namespace rhi {
 		return Dx12WideToUtf8(desc.Description);
 	}
 
-	static ComPtr<IDXGIAdapter1> Dx12ChooseAdapter(IDXGIFactory7* factory) noexcept {
+	// a_enhancedBarriers asks the process's runtime for enhanced barriers. A host's Agility SDK factory brings its own runtime,
+	// which has them where the process's (Windows 10's) does not, so the device creation checks them there instead.
+	static ComPtr<IDXGIAdapter1> Dx12ChooseAdapter(IDXGIFactory7* factory, bool a_enhancedBarriers) noexcept {
 		ComPtr<IDXGIAdapter1> selected;
 		if (!factory) {
 			return selected;
@@ -1049,7 +1051,7 @@ namespace rhi {
 					break;
 				}
 
-				if (Dx12IsUsableHardwareAdapter(candidate.Get())) {
+				if (Dx12IsUsableHardwareAdapter(candidate.Get(), a_enhancedBarriers)) {
 					selected = candidate;
 					return selected;
 				}
@@ -1062,7 +1064,7 @@ namespace rhi {
 				break;
 			}
 
-			if (Dx12IsUsableHardwareAdapter(candidate.Get())) {
+			if (Dx12IsUsableHardwareAdapter(candidate.Get(), a_enhancedBarriers)) {
 				selected = candidate;
 				return selected;
 			}
@@ -14622,7 +14624,7 @@ namespace rhi {
 		} else if (ci.requireAdapterLuid) {
 			adapter = Dx12FindAdapterByLuid(impl->pNativeFactory.Get(), ci.adapterLuid);
 		} else {
-			adapter = Dx12ChooseAdapter(impl->pNativeFactory.Get());
+			adapter = Dx12ChooseAdapter(impl->pNativeFactory.Get(), !deviceFactory);
 		}
 		if (!adapter) {
 			spdlog::error(ci.requireAdapterLuid ? "DX12 device setup: the requested adapter is missing, a software adapter, or below D3D feature level 12_0"
