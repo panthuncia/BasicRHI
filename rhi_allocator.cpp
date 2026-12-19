@@ -9947,11 +9947,10 @@ Synchronized internally with a mutex.
                             systemResult = allocate(systemDesc, true);
                         }
                     }
-                    static std::atomic<uint32_t> s_logged{ 0 };
-                    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 16)
-                        spdlog::warn("BasicRHI allocator: video memory is full; an allocation of {} goes to system memory ({}): {}",
-                            upload ? "the GPU upload heap" : "device-local memory", upload ? "the upload heap" : "the system-memory pool",
-                            IsOk(systemResult) ? "made" : "refused there too");
+                    spdlog::log(rhi::FirstSystemMemoryFallback() ? spdlog::level::warn : spdlog::level::debug,
+                        "BasicRHI allocator: video memory is full; an allocation of {} goes to system memory ({}): {}. {}",
+                        upload ? "the GPU upload heap" : "device-local memory", upload ? "the upload heap" : "the system-memory pool",
+                        IsOk(systemResult) ? "made" : "refused there too", rhi::kSystemMemoryFallbackNote);
                     if (IsOk(systemResult))
                         return finish(systemResult, upload ? HeapType::Upload : HeapType::SystemMemory, !upload);
                 }

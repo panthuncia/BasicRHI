@@ -24,6 +24,15 @@
 
 namespace rhi {
 
+	// The first allocation the card refuses, and that goes to system memory instead, is logged as a warning so a slow report can be
+	// read from the log; later ones are logged at debug level.
+	inline bool FirstSystemMemoryFallback() {
+		static std::atomic<bool> fellBack{ false };
+		return !fellBack.exchange(true, std::memory_order_relaxed);
+	}
+	inline constexpr const char* kSystemMemoryFallbackNote =
+		"From here on, what does not fit in video memory lives in system memory, which the GPU reads more slowly";
+
 	// Optional callback invoked by BreakIfDebugging (set by DX12 backend to log DRED data)
 	using BreakCallbackFn = void(*)();
 	inline BreakCallbackFn g_breakCallback = nullptr;

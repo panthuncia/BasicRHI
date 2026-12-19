@@ -5649,10 +5649,9 @@ namespace rhi {
 			info.memoryTypeIndex = fallbackType;
 			VkNoteAllocationSite(site, info.allocationSize, name);
 			result = VkAllocateDeviceMemory(impl, &info, memory);
-			static std::atomic<uint32_t> logged{ 0 };
-			if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
-				spdlog::warn("BasicRHI Vulkan: video memory is full; '{}' ({:.1f} MiB) takes memory type {} in system memory instead of {}: {}", name ? name : "",
-					info.allocationSize / 1048576.0, fallbackType, wanted, result == VK_SUCCESS ? "made" : "refused there too");
+			spdlog::log(FirstSystemMemoryFallback() ? spdlog::level::warn : spdlog::level::debug,
+				"BasicRHI Vulkan: video memory is full; '{}' ({:.1f} MiB) takes memory type {} in system memory instead of {}: {}. {}", name ? name : "",
+				info.allocationSize / 1048576.0, fallbackType, wanted, result == VK_SUCCESS ? "made" : "refused there too", kSystemMemoryFallbackNote);
 			return result;
 		}
 
