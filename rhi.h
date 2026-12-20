@@ -4594,6 +4594,46 @@ namespace rhi {
 	// The host's callback for a lost device: called once per device, after BasicRHI logged the loss, from the thread that saw it.
 	inline void SetDeviceLossCallback(DeviceLossCallback callback) noexcept { DeviceLossCallbackSlot().store(callback, std::memory_order_release); }
 
+	// The device-loss reports running now. A report logs the crash markers, the fault (Vulkan's device fault, D3D12's DRED) and then
+	// calls the host's callback; reading the fault can take a few seconds while the driver finishes the loss.
+	inline std::atomic<uint32_t>& DeviceLossReportsRunning() noexcept {
+		static std::atomic<uint32_t> running{ 0 };
+		return running;
+	}
+
+	// The loss reports this thread runs: it never waits for its own.
+	inline uint32_t& DeviceLossReportsOnThread() noexcept {
+		thread_local uint32_t depth = 0;
+		return depth;
+	}
+
+	// Backends: held across a loss report, from before the backend checks whether another thread already reports the loss, so a
+	// waiter sees the first report as running even when a later thread saw the loss first.
+	struct DeviceLossReportScope {
+		DeviceLossReportScope() noexcept {
+			++DeviceLossReportsOnThread();
+			DeviceLossReportsRunning().fetch_add(1, std::memory_order_acq_rel);
+		}
+		~DeviceLossReportScope() {
+			--DeviceLossReportsOnThread();
+			DeviceLossReportsRunning().fetch_sub(1, std::memory_order_acq_rel);
+			DeviceLossReportsRunning().notify_all();
+		}
+		DeviceLossReportScope(const DeviceLossReportScope&) = delete;
+		DeviceLossReportScope& operator=(const DeviceLossReportScope&) = delete;
+	};
+
+	/**
+	 * @brief Returns once no device-loss report is running. For a host about to end the process on an error that may follow from a
+	 * lost device, so the report reaches the log first. Returns at once when none started. On a thread that is running a report it returns at once.
+	 */
+	inline void WaitForDeviceLossReports() noexcept {
+		if (DeviceLossReportsOnThread() != 0) return;
+		auto& running = DeviceLossReportsRunning();
+		for (uint32_t now = running.load(std::memory_order_acquire); now != 0; now = running.load(std::memory_order_acquire))
+			running.wait(now, std::memory_order_acquire);
+	}
+
 	// Backends: reports a loss to the host's callback, if any.
 	inline void NotifyDeviceLoss(const DeviceLossInfo& info) noexcept {
 		if (const auto callback = DeviceLossCallbackSlot().load(std::memory_order_acquire)) {

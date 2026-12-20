@@ -1125,6 +1125,8 @@ namespace rhi {
 		HRESULT reason = g_dredDevice->GetDeviceRemovedReason();
 		if (reason == S_OK) return; // device is fine
 
+		// Before the state check, so a host waiting for loss reports sees the first one running.
+		const DeviceLossReportScope reporting;
 		uint32_t expectedState = 0;
 		if (!g_dredReportState.compare_exchange_strong(
 				expectedState,

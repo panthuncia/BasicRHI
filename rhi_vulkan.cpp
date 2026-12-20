@@ -5057,7 +5057,9 @@ namespace rhi {
 		// A lost device, once per device: the crash markers logged (when on, and not logged yet), then the host's callback
 		// (rhi::SetDeviceLossCallback) with the fault and the lists in flight.
 		static void VkReportDeviceLoss(VulkanDevice* impl, const char* where, const char* header) noexcept {
-			if (!impl || impl->crashMarkers.lossNotified.exchange(true)) return;
+			if (!impl) return;
+			const DeviceLossReportScope reporting;
+			if (impl->crashMarkers.lossNotified.exchange(true)) return;
 			VkLossSummary summary;
 			if (impl->crashMarkers.enabled && !impl->crashMarkers.lossReported.exchange(true)) {
 				spdlog::critical("{}: {}; its crash markers follow", where, header);
