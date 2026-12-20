@@ -4977,6 +4977,338 @@ namespace rhi {
 			}
 		}
 
+		// ---- Memory tap (rhi::MemoryTap): spaces, placements, frees, and what each list touches ----
+
+		// Each queue kind's completed progress: the progress timeline of the kind's primary queue (VkPrimaryQueueHandleForKind),
+		// the one queue of the kind whose submissions carry a point. 0 for a kind whose queue has submitted nothing.
+		static MemoryProgress VkTapProgress(VulkanDevice* impl) noexcept {
+			MemoryProgress progress;
+			if (!impl || impl->device == VK_NULL_HANDLE || impl->abandoned) return progress;
+			try {
+				const std::lock_guard lock(impl->timelinesMutex);
+				for (const QueueKind kind : { QueueKind::Graphics, QueueKind::Compute, QueueKind::Copy }) {
+					const VulkanQueueState* queue = VkPrimaryQueueStateForKind(impl, kind);
+					if (!queue || !queue->hasProgress) continue;
+					const VulkanTimeline* timeline = VkTimelineState(impl, queue->progress);
+					uint64_t completed = 0;
+					if (timeline && timeline->semaphore != VK_NULL_HANDLE && vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &completed) == VK_SUCCESS)
+						progress.completed[static_cast<size_t>(kind)] = completed;
+				}
+			} catch (...) {
+			}
+			return progress;
+		}
+
+		static MemoryProgress VkTapProgressSource(void* a_context) noexcept {
+			return VkTapProgress(static_cast<VulkanDevice*>(a_context));
+		}
+
+		// The device the tap reports becomes the progress source that the allocator's ranges read, once.
+		static void VkTapUseAsProgressSource(VulkanDevice* impl) noexcept {
+			if (impl->tap.progressSource.load(std::memory_order_relaxed)) return;
+			if (!impl->tap.progressSource.exchange(true, std::memory_order_acq_rel)) SetMemoryProgressSource(&VkTapProgressSource, impl);
+		}
+
+		/** @brief Reports a heap just made (d_createHeap, import_d3d12_heap). Its kinds are what its flags allow. */
+		static void VkTapSpaceCreated(VulkanDevice* impl, HeapHandle a_handle, const HeapDesc& a_desc) noexcept {
+			auto* tap = GetMemoryTap();
+			if (!tap || !MemoryTapOn() || !impl) return;
+			VkTapUseAsProgressSource(impl);
+			const auto flags = static_cast<uint32_t>(a_desc.flags);
+			const auto has = [&](HeapFlags a_flag) { return (flags & static_cast<uint32_t>(a_flag)) != 0; };
+			const bool onlyBuffers = has(HeapFlags::AllowOnlyBuffers);
+			const bool onlyTextures = has(HeapFlags::AllowOnlyNonRtDsTextures);
+			const bool onlyTargets = has(HeapFlags::AllowOnlyRtDsTextures);
+			uint8_t kinds = 0;
+			if (!has(HeapFlags::DenyBuffers) && !onlyTextures && !onlyTargets)
+				kinds |= (1u << static_cast<uint32_t>(MemoryObjectKind::Buffer)) | (1u << static_cast<uint32_t>(MemoryObjectKind::PackedBuffer));
+			if (!has(HeapFlags::DenyNonRtDsTextures) && !onlyBuffers && !onlyTargets) kinds |= 1u << static_cast<uint32_t>(MemoryObjectKind::Texture);
+			if (!has(HeapFlags::DenyRtDsTextures) && !onlyBuffers && !onlyTextures) kinds |= 1u << static_cast<uint32_t>(MemoryObjectKind::TargetTexture);
+			MemorySpace space;
+			space.space = MemorySpaceId(a_handle.index, a_handle.generation);
+			space.size = a_desc.sizeBytes;
+			space.kinds = kinds;
+			space.backend = "vulkan";
+			space.heapTier = 0;
+			tap->SpaceCreated(space);
+		}
+
+		/**
+		 * @brief Reports a resource just made, its memory bound at a_offset of heap a_heap (invalid: memory of its own), a_size bytes
+		 * of its memory requirements. The placement is kept on the resource, for its uses and its free.
+		 */
+		static void VkTapPlaced(VulkanDevice* impl, const ResourceDesc& a_desc, ResourceHandle a_handle, HeapHandle a_heap, uint64_t a_offset,
+			uint64_t a_size) noexcept {
+			auto* tap = GetMemoryTap();
+			if (!tap || !MemoryTapOn() || !impl) return;
+			try {
+				VulkanResource* resource = VkResourceState(impl, a_handle);
+				if (!resource) return;
+				VkTapUseAsProgressSource(impl);
+				MemoryPlacement placement;
+				placement.object = MemoryObjectId(a_handle.index, a_handle.generation);
+				placement.space = a_heap.valid() ? MemorySpaceId(a_heap.index, a_heap.generation) : 0;
+				placement.offset = a_heap.valid() ? a_offset : 0;
+				placement.size = a_size;
+				if (a_desc.type == ResourceType::Buffer) {
+					placement.kind = MemoryObjectKind::Buffer;
+				} else {
+					const bool target = (static_cast<uint32_t>(a_desc.resourceFlags) &
+						(static_cast<uint32_t>(ResourceFlags::RF_AllowRenderTarget) | static_cast<uint32_t>(ResourceFlags::RF_AllowDepthStencil))) != 0;
+					placement.kind = target ? MemoryObjectKind::TargetTexture : MemoryObjectKind::Texture;
+				}
+				placement.content = a_desc.contentLifetime;
+				placement.name = a_desc.debugName ? a_desc.debugName : "";
+				resource->tapSpace = placement.space;
+				resource->tapOffset = placement.offset;
+				resource->tapSize = placement.size;
+				resource->tapped = true;
+				placement.progress = VkTapProgress(impl);
+				tap->Placed(placement);
+			} catch (...) {
+			}
+		}
+
+		// The innermost debug label open on the list, for MemoryUse::label.
+		static uint32_t VkTapLabel(const VulkanCommandList& list) noexcept {
+			return list.tapOpenLabels.empty() ? UINT32_MAX : list.tapOpenLabels.back();
+		}
+
+		/** @brief A list's use of a resource, for the tap. The placement fills the range of barriers and attachment binds. */
+		static void VkTapUse(VulkanCommandList& list, ResourceHandle a_handle, const VulkanResource* a_resource, MemoryUse a_use) noexcept {
+			if (!a_resource || !MemoryTapOn()) return;
+			a_use.object = MemoryObjectId(a_handle.index, a_handle.generation);
+			a_use.space = a_resource->tapSpace;
+			if (a_use.kind == MemoryUseKind::Barrier || a_use.kind == MemoryUseKind::RenderTarget || a_use.kind == MemoryUseKind::DepthTarget) {
+				a_use.offset = a_resource->tapOffset;
+				a_use.size = a_resource->tapSize;
+			}
+			a_use.label = VkTapLabel(list);
+			try {
+				list.memoryTap.Add(a_use);
+			} catch (...) {
+			}
+		}
+
+		/**
+		 * @brief An indirect command's argument range (a_bytes from a_offset, within the buffer) and its count, for the tap. Kept at
+		 * every level, for a report's readbacks.
+		 */
+		static void VkTapIndirect(VulkanCommandList& list, ResourceHandle a_arguments, const VulkanResource* a_argumentResource, uint64_t a_offset,
+			uint64_t a_bytes, uint32_t a_maxCount, ResourceHandle a_count, const VulkanResource* a_countResource, uint64_t a_countOffset) noexcept {
+			if (!MemoryTapOn() || !a_argumentResource) return;
+			MemoryUse arguments;
+			arguments.kind = MemoryUseKind::IndirectArguments;
+			arguments.offset = a_offset;
+			arguments.size = a_offset < a_argumentResource->bufferSize ? (std::min)(a_bytes, a_argumentResource->bufferSize - a_offset) : 0;
+			arguments.call = a_maxCount;
+			VkTapUse(list, a_arguments, a_argumentResource, arguments);
+			if (a_countResource && a_countResource->buffer != VK_NULL_HANDLE) {
+				MemoryUse count;
+				count.kind = MemoryUseKind::IndirectCount;
+				count.offset = a_countOffset;
+				count.size = 4;
+				VkTapUse(list, a_count, a_countResource, count);
+			}
+		}
+
+		/** @brief A resource the list touches with no use the tap's checks look at (vertex and index buffers, copies, clears). */
+		static void VkTapBake(VulkanCommandList& list, ResourceHandle a_handle) noexcept {
+			if (!MemoryTapOn() || !a_handle.valid()) return;
+			try {
+				list.memoryTap.AddBake(MemoryObjectId(a_handle.index, a_handle.generation));
+			} catch (...) {
+			}
+		}
+
+		/**
+		 * @brief A slot of the bound resource heap the list reads (a pushed index), and the constant buffer range it holds, if any.
+		 * The heap's own record of the slot (VulkanImageViewSlot) names the buffer, as D3D12's map of constant buffer views does.
+		 */
+		static void VkTapSlot(VulkanDevice* impl, VulkanCommandList& list, uint32_t a_slot) noexcept {
+			if (!impl || !MemoryTapOn()) return;
+			try {
+				const uint32_t label = VkTapLabel(list);
+				if (MemoryTapStreams()) {
+					MemoryUse slot;
+					slot.kind = MemoryUseKind::DescriptorSlot;
+					slot.slot = a_slot;
+					slot.label = label;
+					list.memoryTap.Add(slot);
+				}
+				MemoryUse cbv;
+				{
+					const std::scoped_lock viewLock(impl->descriptorViewsMutex);
+					const VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, list.boundCbvSrvUavHeap);
+					if (!heap || heap->type != DescriptorHeapType::CbvSrvUav || a_slot >= heap->imageViewSlots.size()) return;
+					const VulkanImageViewSlot& view = heap->imageViewSlots[a_slot];
+					if (view.kind != VulkanImageViewSlot::Kind::ConstantBuffer || !view.resource.valid()) return;
+					cbv.kind = MemoryUseKind::ConstantBuffer;
+					cbv.object = MemoryObjectId(view.resource.index, view.resource.generation);
+					cbv.space = view.descriptorResource ? view.descriptorResource->tapSpace : 0;
+					cbv.offset = view.bufferOffset;
+					cbv.size = view.bufferSize;
+				}
+				cbv.slot = a_slot;
+				cbv.label = label;
+				list.memoryTap.Add(cbv);
+			} catch (...) {
+			}
+		}
+
+		/**
+		 * @brief The heap slots a PushConstants call writes into words [a_first32, a_first32 + a_count32) of push constant range
+		 * a_range: each PushIndex range's pushed slot and the slots its table covers, and at Stream every non-zero word of a range
+		 * declared as heap indices (PushConstantRangeDesc::descriptorIndices).
+		 */
+		static void VkTapPushedSlots(VulkanDevice* impl, VulkanCommandList& list, const VulkanPipelineLayout& layout, uint32_t a_range, uint32_t a_first32,
+			uint32_t a_count32, const uint32_t* a_words) noexcept {
+			if (!MemoryTapOn() || !a_words) return;
+			for (const LayoutBindingRange& range : layout.ranges) {
+				if (range.source != LayoutRangeSource::PushIndex || range.addressRootIndex != a_range || range.addressOffset32 < a_first32 ||
+					range.addressOffset32 - a_first32 >= a_count32)
+					continue;
+				const uint32_t pushed = a_words[range.addressOffset32 - a_first32];
+				const uint32_t slots = (std::min)(range.count, 16u);
+				for (uint32_t i = 0; i < slots; ++i) VkTapSlot(impl, list, pushed + range.recordOffset + i);
+			}
+			if (!MemoryTapStreams() || a_range >= layout.pushConstantRanges.size() || !layout.pushConstantRanges[a_range].desc.descriptorIndices) return;
+			const VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, list.boundCbvSrvUavHeap);
+			const uint32_t capacity = heap ? heap->capacity : 0;
+			for (uint32_t w = 0; w < a_count32; ++w)
+				if (a_words[w] > 0 && a_words[w] < capacity) VkTapSlot(impl, list, a_words[w]);
+		}
+
+		// The list's debug labels, kept while the tap is on.
+		static void VkTapBeginLabel(VulkanCommandList& list, const char* a_name) noexcept {
+			if (!MemoryTapOn()) return;
+			try {
+				const auto start = static_cast<uint32_t>(list.tapLabelText.size());
+				list.tapLabelText.append(a_name ? a_name : "");
+				list.tapLabelText.push_back('\0');
+				list.tapLabelStarts.push_back(start);
+				list.tapOpenLabels.push_back(static_cast<uint32_t>(list.tapLabelStarts.size() - 1));
+			} catch (...) {
+			}
+		}
+
+		static void VkTapEndLabel(VulkanCommandList& list) noexcept {
+			if (!list.tapOpenLabels.empty()) list.tapOpenLabels.pop_back();
+		}
+
+		/** @brief The list starts a new recording: what it touched and its labels are forgotten, and with the tap on it takes a new number. */
+		static void VkTapClearList(VulkanCommandList& list) noexcept {
+			static std::atomic<uint64_t> recordings{ 0 };
+			list.memoryTap.Clear(MemoryTapOn() ? recordings.fetch_add(1, std::memory_order_relaxed) + 1 : 0);
+			list.tapLabelText.clear();
+			list.tapLabelStarts.clear();
+			list.tapOpenLabels.clear();
+		}
+
+		/**
+		 * @brief With the tap on: numbers a submission and notes the number and the queue kind in the crash marker slots of its
+		 * lists, for a report's stuck lists. Returns the number; 0 without crash marker slots.
+		 */
+		static uint64_t VkStampCrashMarkerSubmit(VulkanDevice* impl, Span<CommandList> a_lists, QueueKind a_kind) noexcept {
+			VulkanCrashMarkers& markers = impl->crashMarkers;
+			if (!MemoryTapOn() || !markers.enabled || !markers.bufferMarkers) return 0;
+			try {
+				const std::lock_guard lock(markers.mutex);
+				const uint64_t seq = markers.nextSubmit++;
+				for (const CommandList& list : a_lists) {
+					const VulkanCommandList* state = VkCommandListState(impl, list.GetHandle());
+					if (!state || state->crashMarkerSlot >= VulkanCrashMarkers::kSlots) continue;
+					markers.slotSubmits[state->crashMarkerSlot] = seq;
+					markers.slotQueueKinds[state->crashMarkerSlot] = static_cast<uint8_t>(a_kind);
+				}
+				return seq;
+			} catch (...) {
+			}
+			return 0;
+		}
+
+		/** @brief Hands a submission's lists to the tap, before they go to the queue. a_point is 0 when the queue carries none. */
+		static void VkTapSubmit(VulkanDevice* impl, Span<CommandList> a_lists, QueueKind a_kind, uint64_t a_point, uint64_t a_seq) noexcept {
+			auto* tap = GetMemoryTap();
+			if (!tap || !MemoryTapOn() || !impl || a_lists.size == 0) return;
+			try {
+				thread_local std::vector<MemoryList> lists;
+				lists.clear();
+				for (const CommandList& L : a_lists) {
+					VulkanCommandList* list = VkCommandListState(impl, L.GetHandle());
+					if (!list) continue;
+					MemoryList entry;
+					entry.list = list;
+					entry.recording = list->memoryTap.recording;
+					entry.name = list->name.data();
+					entry.bakes = list->memoryTap.Bakes();
+					entry.uses = { list->memoryTap.uses.data(), static_cast<uint32_t>(list->memoryTap.uses.size()) };
+					entry.labelText = list->tapLabelText.c_str();
+					entry.labelStarts = { list->tapLabelStarts.data(), static_cast<uint32_t>(list->tapLabelStarts.size()) };
+					lists.push_back(entry);
+				}
+				MemorySubmission submission;
+				submission.queue = a_kind;
+				submission.point = a_point;
+				submission.seq = a_seq ? a_seq : (uint64_t(1) << 62) | impl->tap.submissions.fetch_add(1, std::memory_order_relaxed);
+				submission.lists = { lists.data(), static_cast<uint32_t>(lists.size()) };
+				submission.backend = "vulkan";
+				tap->Submitted(submission);
+			} catch (...) {
+			}
+		}
+
+		struct VkTapStuck {
+			QueueKind queue = QueueKind::Graphics;
+			uint64_t seq = 0;
+			std::string list, began, finished;
+			bool started = false;
+		};
+
+		// The lists the crash markers show still on the GPU (begun and finished ids differ). A list that has not begun reads like
+		// one that finished: the slots tell neither apart.
+		static void VkTapCollectStuck(VulkanDevice* impl, std::vector<VkTapStuck>& a_out) noexcept {
+			VulkanCrashMarkers& markers = impl->crashMarkers;
+			if (!markers.enabled || !markers.bufferMarkers || !markers.mapped) return;
+			try {
+				const uint32_t used = (std::min)(markers.nextSlot.load(std::memory_order_relaxed), VulkanCrashMarkers::kSlots);
+				const std::lock_guard lock(markers.mutex);
+				for (uint32_t slot = 0; slot < used; ++slot) {
+					const uint32_t begun = markers.mapped[slot * 2];
+					const uint32_t finished = markers.mapped[slot * 2 + 1];
+					if (begun == finished) continue;
+					a_out.push_back({ static_cast<QueueKind>(markers.slotQueueKinds[slot]), markers.slotSubmits[slot],
+						markers.slotNames[slot] ? markers.slotNames[slot] : "", VkCrashMarkerName(markers, slot, begun), VkCrashMarkerName(markers, slot, finished),
+						true });
+				}
+			} catch (...) {
+			}
+		}
+
+		static bool VkTapReadBack(void* a_context, MemoryReadRequest* a_requests, uint32_t a_count, uint32_t a_waitMs) noexcept;
+
+		/** @brief Hands a stall or device-loss report to the tap, with the lists the crash markers show unfinished. */
+		static void VkTapReport(VulkanDevice* impl, const char* a_why, bool a_lost) noexcept {
+			auto* tap = GetMemoryTap();
+			if (!tap || !MemoryTapOn() || !impl) return;
+			try {
+				std::vector<VkTapStuck> found;
+				VkTapCollectStuck(impl, found);
+				std::vector<MemoryStuck> stuck;
+				for (const auto& entry : found)
+					stuck.push_back({ entry.queue, entry.seq, entry.list.c_str(), entry.began.c_str(), entry.finished.c_str(), entry.started });
+				MemoryReport report;
+				report.why = a_why;
+				report.deviceLost = a_lost;
+				report.stuck = { stuck.data(), static_cast<uint32_t>(stuck.size()) };
+				// A lost device runs no copy, and its report may come from inside a submission that holds submitMutex.
+				report.readBack = a_lost ? nullptr : &VkTapReadBack;
+				report.readBackContext = a_lost ? nullptr : impl;
+				tap->Report(report);
+			} catch (...) {
+			}
+		}
+
 		// Logs every list's last begun and finished marker and every queue's checkpoints; with deviceLost, the fault report too.
 		// A list whose two ids differ was still on the GPU. Returns the marker lines logged.
 		// summary, when given, receives the lists still in flight, and the fault's first address and kind (deviceLost only).
@@ -5065,6 +5397,7 @@ namespace rhi {
 				spdlog::critical("{}: {}; its crash markers follow", where, header);
 				VkDumpCrashMarkers(impl, true, &summary);
 			}
+			VkTapReport(impl, "device lost", true);
 			DeviceLossInfo info;
 			info.backend = "vulkan";
 			info.where = where;
@@ -6523,6 +6856,195 @@ namespace rhi {
 			VkQueueAccessGuard(const VkQueueAccessGuard&) = delete;
 			VkQueueAccessGuard& operator=(const VkQueueAccessGuard&) = delete;
 		};
+
+		/**
+		 * @brief The tap's readback (MemoryReport::readBack): each request's buffer range copied into host-visible memory, on a
+		 * primary queue that can copy, is no video queue and has finished all it was given, so the copy waits behind nothing that
+		 * is stuck. Waits at most a_waitMs, for BasicRHI's submission lock and then for the copy. A copy not done in time keeps
+		 * its objects: they cannot be destroyed while the queue may still run it.
+		 */
+		static bool VkTapReadBack(void* a_context, MemoryReadRequest* a_requests, uint32_t a_count, uint32_t a_waitMs) noexcept {
+			auto* impl = static_cast<VulkanDevice*>(a_context);
+			if (!impl || impl->device == VK_NULL_HANDLE || impl->abandoned || !a_requests || a_count == 0) return false;
+			try {
+				struct Item {
+					MemoryReadRequest* request;
+					VkBuffer source;
+					uint64_t at;
+				};
+				std::vector<Item> items;
+				uint64_t total = 0;
+				for (uint32_t i = 0; i < a_count; ++i) {
+					auto& request = a_requests[i];
+					const ResourceHandle handle{ MemoryObjectIndex(request.object), MemoryObjectGeneration(request.object) };
+					const VulkanResource* resource = VkResourceState(impl, handle);
+					if (!resource) { request.why = "freed"; continue; }
+					if (resource->type != ResourceType::Buffer || resource->buffer == VK_NULL_HANDLE) { request.why = "not a buffer"; continue; }
+					if (request.offset >= resource->bufferSize) { request.why = "past the buffer's end"; continue; }
+					request.size = (std::min)(request.size, resource->bufferSize - request.offset);
+					if (request.size == 0) { request.why = "an empty range"; continue; }
+					items.push_back({ &request, resource->buffer, total });
+					total += (request.size + 255) & ~uint64_t(255);
+				}
+				if (items.empty()) return false;
+				const auto failAll = [&](const char* a_why) {
+					for (auto& item : items) item.request->why = a_why;
+					return false;
+				};
+				if (!impl->timelineSemaphoreEnabled) return failAll("no timeline semaphores");
+				const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(a_waitMs);
+				// A submission holds submitMutex while it talks to the driver; one stuck there leaves no queue to copy on.
+				std::unique_lock submitLock(impl->submitMutex, std::defer_lock);
+				while (!submitLock.try_lock()) {
+					if (std::chrono::steady_clock::now() >= until) return failAll("the submission lock stayed taken");
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				// VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR
+				constexpr VkQueueFlags kVideoQueueBits = 0x20u | 0x40u;
+				VkQueue queue = VK_NULL_HANDLE;
+				uint32_t family = 0;
+				{
+					const std::lock_guard timelineLock(impl->timelinesMutex);
+					for (const QueueKind kind : { QueueKind::Copy, QueueKind::Compute, QueueKind::Graphics }) {
+						const VulkanQueueState* state = VkPrimaryQueueStateForKind(impl, kind);
+						if (!state || state->queue == VK_NULL_HANDLE || state->progressUnderWay || state->familyIndex >= impl->queueFamilyProperties.size()) continue;
+						const VkQueueFlags flags = impl->queueFamilyProperties[state->familyIndex].queueFlags;
+						if ((flags & (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0 || (flags & kVideoQueueBits) != 0) continue;
+						if (state->hasProgress) {
+							const VulkanTimeline* progress = VkTimelineState(impl, state->progress);
+							uint64_t completed = 0;
+							if (!progress || progress->semaphore == VK_NULL_HANDLE ||
+								vkGetSemaphoreCounterValue(impl->device, progress->semaphore, &completed) != VK_SUCCESS || completed < state->progressSubmitted)
+								continue;
+						}
+						queue = state->queue;
+						family = state->familyIndex;
+						break;
+					}
+				}
+				if (queue == VK_NULL_HANDLE) return failAll("no idle queue to copy on");
+
+				VkCommandPool pool = VK_NULL_HANDLE;
+				VkCommandBuffer commands = VK_NULL_HANDLE;
+				VkBuffer readback = VK_NULL_HANDLE;
+				VkDeviceMemory memory = VK_NULL_HANDLE;
+				VkSemaphore done = VK_NULL_HANDLE;
+				const auto release = [&] {
+					if (done != VK_NULL_HANDLE) vkDestroySemaphore(impl->device, done, nullptr);
+					if (pool != VK_NULL_HANDLE) vkDestroyCommandPool(impl->device, pool, nullptr);
+					if (readback != VK_NULL_HANDLE) vkDestroyBuffer(impl->device, readback, nullptr);
+					if (memory != VK_NULL_HANDLE) vkFreeMemory(impl->device, memory, nullptr);
+				};
+				VkCommandPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+				poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+				poolInfo.queueFamilyIndex = family;
+				VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+				bufferInfo.size = total;
+				bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+				bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+				VkSemaphoreTypeCreateInfo typeInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+				typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+				typeInfo.initialValue = 0;
+				VkSemaphoreCreateInfo semaphoreInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+				semaphoreInfo.pNext = &typeInfo;
+				bool ready = vkCreateCommandPool(impl->device, &poolInfo, nullptr, &pool) == VK_SUCCESS &&
+					vkCreateBuffer(impl->device, &bufferInfo, nullptr, &readback) == VK_SUCCESS &&
+					vkCreateSemaphore(impl->device, &semaphoreInfo, nullptr, &done) == VK_SUCCESS;
+				bool coherent = false;
+				if (ready) {
+					VkMemoryRequirements requirements{};
+					vkGetBufferMemoryRequirements(impl->device, readback, &requirements);
+					uint32_t memoryType = 0;
+					ready = VkFindMemoryTypeIndex(impl->memoryProperties, requirements.memoryTypeBits,
+						VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+						VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, memoryType);
+					if (ready) {
+						coherent = (impl->memoryProperties.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+						VkMemoryAllocateInfo memoryInfo{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+						memoryInfo.allocationSize = requirements.size;
+						memoryInfo.memoryTypeIndex = memoryType;
+						ready = vkAllocateMemory(impl->device, &memoryInfo, nullptr, &memory) == VK_SUCCESS &&
+							vkBindBufferMemory(impl->device, readback, memory, 0) == VK_SUCCESS;
+					}
+				}
+				if (ready) {
+					VkCommandBufferAllocateInfo allocateInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+					allocateInfo.commandPool = pool;
+					allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+					allocateInfo.commandBufferCount = 1;
+					VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+					beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+					ready = vkAllocateCommandBuffers(impl->device, &allocateInfo, &commands) == VK_SUCCESS &&
+						vkBeginCommandBuffer(commands, &beginInfo) == VK_SUCCESS;
+				}
+				if (ready) {
+					// What the memory holds now: writes still running on a stuck queue are not waited for.
+					for (const auto& item : items) {
+						const VkBufferCopy region{ item.request->offset, item.at, item.request->size };
+						vkCmdCopyBuffer(commands, item.source, readback, 1, &region);
+					}
+					VkMemoryBarrier toHost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+					toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+					toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+					vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
+					ready = vkEndCommandBuffer(commands) == VK_SUCCESS;
+				}
+				if (!ready) {
+					release();
+					return failAll("the copy could not be set up");
+				}
+				const uint64_t signalValue = 1;
+				VkTimelineSemaphoreSubmitInfo timelineInfo{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+				timelineInfo.signalSemaphoreValueCount = 1;
+				timelineInfo.pSignalSemaphoreValues = &signalValue;
+				VkSubmitInfo submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+				submitInfo.pNext = &timelineInfo;
+				submitInfo.commandBufferCount = 1;
+				submitInfo.pCommandBuffers = &commands;
+				submitInfo.signalSemaphoreCount = 1;
+				submitInfo.pSignalSemaphores = &done;
+				VkResult submitted = VK_SUCCESS;
+				{
+					const VkQueueAccessGuard queueAccess(impl, queue);
+					submitted = vkQueueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE);
+				}
+				submitLock.unlock();
+				if (submitted != VK_SUCCESS) {
+					release();
+					return failAll("the copy was not submitted");
+				}
+				const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(until - std::chrono::steady_clock::now()).count();
+				VkSemaphoreWaitInfo waitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+				waitInfo.semaphoreCount = 1;
+				waitInfo.pSemaphores = &done;
+				waitInfo.pValues = &signalValue;
+				const VkResult waited = vkWaitSemaphores(impl->device, &waitInfo, left > 0 ? static_cast<uint64_t>(left) : 0);
+				if (waited != VK_SUCCESS) return failAll(waited == VK_TIMEOUT ? "the copy did not finish in time" : "the copy failed");
+				void* mapped = nullptr;
+				if (vkMapMemory(impl->device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || !mapped) {
+					release();
+					return failAll("the readback memory did not map");
+				}
+				if (!coherent) {
+					VkMappedMemoryRange range{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+					range.memory = memory;
+					range.offset = 0;
+					range.size = VK_WHOLE_SIZE;
+					(void)vkInvalidateMappedMemoryRanges(impl->device, 1, &range);
+				}
+				for (auto& item : items) {
+					const auto* bytes = static_cast<const uint8_t*>(mapped) + item.at;
+					item.request->bytes.assign(bytes, bytes + item.request->size);
+					item.request->ok = true;
+					item.request->why = "";
+				}
+				vkUnmapMemory(impl->device, memory);
+				release();
+				return true;
+			} catch (...) {
+			}
+			return false;
+		}
 
 		// Waits for every acquire slot's batch, so their semaphores and command buffers are free.
 		static Result VkWaitSwapchainAcquireSlots(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
@@ -8189,6 +8711,15 @@ namespace rhi {
 			submitInfo.signalSemaphoreCount = static_cast<uint32_t>(signalSemaphores.size());
 			submitInfo.pSignalSemaphores = signalSemaphores.empty() ? nullptr : signalSemaphores.data();
 
+			if (MemoryTapOn() && lists.size != 0) {
+				// The point is the progress value this submission signals, on the kind's primary queue only: VkTapProgress reads
+				// that queue's timeline.
+				const QueueKind kind = queue->GetKind();
+				const bool primary = queue->GetQueueHandle() == VkPrimaryQueueHandleForKind(impl, kind);
+				const uint64_t markerSeq = VkStampCrashMarkerSubmit(impl, lists, kind);
+				VkTapSubmit(impl, lists, kind, signalProgress && primary ? queueState->progressSubmitted + 1 : 0, markerSeq);
+			}
+
 			Result submitResult = Result::Ok;
 			const int64_t tracedBegin = traced ? VkTraceNow() : 0;
 			const VulkanDevice::SubmissionHooks* hooks = impl->submissionHooks.load(std::memory_order_acquire);
@@ -8805,6 +9336,7 @@ namespace rhi {
 				return;
 			}
 			commandListState->crashLabelStack.clear();
+			VkTapClearList(*commandListState);
 			VkClearCrashMarkerSlot(impl, *commandListState);
 			if (!commandListState->secondary) VkWriteCrashMarker(impl, *commandListState, "command list begin");
 
@@ -9008,6 +9540,7 @@ namespace rhi {
 			// On the stack: a pass has at most eight render targets (D3D11's limit, and every Vulkan device's minimum).
 			constexpr size_t kMaxColorAttachments = 8;
 			std::array<VkRenderingAttachmentInfo, kMaxColorAttachments> colorAttachmentStorage;
+			std::array<uint16_t, kMaxColorAttachments> colorMips{};  // each attachment's view's mip, for the memory tap
 			uint32_t colorAttachmentCount = 0;
 			if (passInfo.colors.size > colorAttachmentStorage.size()) {
 				spdlog::error("Vulkan BeginPass: {} color attachments, more than {}", passInfo.colors.size, colorAttachmentStorage.size());
@@ -9055,6 +9588,7 @@ namespace rhi {
 					break;
 				}
 
+				colorMips[colorAttachmentCount] = static_cast<uint16_t>(viewSlot->range.baseMip);
 				colorAttachmentStorage[colorAttachmentCount++] = attachmentInfo;
 				commandListState->passColorResources.push_back(viewSlot->resource);
 				VkNoteAttachmentExtent(*resource, *viewSlot, attachmentExtent);
@@ -9149,6 +9683,28 @@ namespace rhi {
 			}
 			vkCmdBeginRendering(commandListState->commandBuffer, &renderingInfo);
 			commandListState->passActive = true;
+			if (MemoryTapOn()) {
+				// A load op other than LOAD (clear or don't care) leaves nothing of what the memory held.
+				for (uint32_t i = 0; i < colorAttachmentCount; ++i) {
+					MemoryUse use;
+					use.kind = MemoryUseKind::RenderTarget;
+					use.flags = static_cast<uint8_t>(MemoryUseTexture | MemoryUseTarget | MemoryUseWrites |
+						(colorAttachmentStorage[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD ? MemoryUseInitializes : 0));
+					use.mip = colorMips[i];
+					use.mips = 1;
+					const ResourceHandle color = commandListState->passColorResources[i];
+					VkTapUse(*commandListState, color, VkResourceState(impl, color), use);
+				}
+				if (passInfo.depth && (depthAttachmentPtr || stencilAttachmentPtr)) {
+					const auto& info = depthAttachmentPtr ? *depthAttachmentPtr : *stencilAttachmentPtr;
+					MemoryUse use;
+					use.kind = MemoryUseKind::DepthTarget;
+					use.flags = static_cast<uint8_t>(MemoryUseTexture | MemoryUseTarget | (passInfo.depth->readOnly ? 0 : MemoryUseWrites) |
+						(info.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD ? MemoryUseInitializes : 0));
+					const ResourceHandle depth = commandListState->passDepthResource;
+					VkTapUse(*commandListState, depth, VkResourceState(impl, depth), use);
+				}
+			}
 			VkCopyAdapterName(commandListState->lastPassName, sizeof(commandListState->lastPassName), passInfo.debugName);
 			if (secondaryContents) {
 				return;  // only vkCmdExecuteCommands until the pass ends; each secondary sets its own viewport and scissor
@@ -9387,6 +9943,16 @@ namespace rhi {
 			thread_local std::vector<BufferStateUpdate> bufferUpdates;
 			textureUpdates.clear();
 			bufferUpdates.clear();
+			// With the memory tap on: each recorded barrier's resource and its index among the image or buffer barriers.
+			struct TapBarrier {
+				ResourceHandle handle{};
+				const VulkanResource* resource = nullptr;
+				uint32_t index = 0;
+				bool image = false;
+			};
+			thread_local std::vector<TapBarrier> tapBarriers;
+			tapBarriers.clear();
+			const bool tapOn = MemoryTapOn();
 			VulkanCommandList::RecordedBarrierBatch recordedBatch{};
 			if (impl->validateBarrierTransitions) {
 				recordedBatch.textures.reserve(barriers.textures.size);
@@ -9497,6 +10063,12 @@ namespace rhi {
 				vkBarrier.image = resource->image;
 				vkBarrier.subresourceRange = VkMakeImageSubresourceRange(*resource, barrier.range, aspect);
 				imageBarriers.push_back(vkBarrier);
+				if (tapOn) {
+					try {
+						tapBarriers.push_back({ barrier.texture, resource, static_cast<uint32_t>(imageBarriers.size() - 1), true });
+					} catch (...) {
+					}
+				}
 				if (probing) {
 					char key[256];
 					std::snprintf(key, sizeof(key), "%s | %s | %s->%s | mips %u+%u layers %u+%u%s", commandListState->censusLabel.c_str(),
@@ -9583,6 +10155,12 @@ namespace rhi {
 				vkBarrier.offset = barrier.offset;
 				vkBarrier.size = barrier.size == ~0ull ? VK_WHOLE_SIZE : barrier.size;
 				bufferBarriers.push_back(vkBarrier);
+				if (tapOn) {
+					try {
+						tapBarriers.push_back({ barrier.buffer, resource, static_cast<uint32_t>(bufferBarriers.size() - 1), false });
+					} catch (...) {
+					}
+				}
 				srcStages |= orderedDiscard ? VkStageMaskForSync(barrier.beforeSync)
 					: (barrier.discard || externalAcquire || internalAcquire) ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VkStageMaskForSync(barrier.beforeSync);
 				dstStages |= (externalRelease || internalRelease) ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VkStageMaskForSync(barrier.afterSync);
@@ -9631,6 +10209,36 @@ namespace rhi {
 				for (auto& barrier : memoryBarriers) clip(barrier);
 				for (auto& barrier : bufferBarriers) clip(barrier);
 				for (auto& barrier : imageBarriers) clip(barrier);
+				if (tapOn && !tapBarriers.empty()) {
+					// The barriers as the driver gets them. One call's stage masks are the whole batch's.
+					static std::atomic<uint32_t> barrierCalls{ 0 };
+					const uint32_t call = MemoryTapStreams() ? barrierCalls.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+					for (const TapBarrier& tapped : tapBarriers) {
+						MemoryUse use;
+						use.kind = MemoryUseKind::Barrier;
+						use.call = call;
+						use.syncBefore = static_cast<uint32_t>(srcStages);
+						use.syncAfter = static_cast<uint32_t>(dstStages);
+						if (tapped.image) {
+							const VkImageMemoryBarrier& image = imageBarriers[tapped.index];
+							const bool target = (tapped.resource->imageUsage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+							use.before = static_cast<uint32_t>(image.oldLayout);
+							use.after = static_cast<uint32_t>(image.newLayout);
+							use.mip = static_cast<uint16_t>(image.subresourceRange.baseMipLevel);
+							use.mips = static_cast<uint16_t>(image.subresourceRange.levelCount);
+							use.slice = static_cast<uint16_t>(image.subresourceRange.baseArrayLayer);
+							use.slices = static_cast<uint16_t>(image.subresourceRange.layerCount);
+							use.flags = static_cast<uint8_t>(MemoryUseTexture | (target ? MemoryUseTarget : 0) |
+								(image.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? MemoryUseDiscard : 0));
+						} else {
+							const VkBufferMemoryBarrier& buffer = bufferBarriers[tapped.index];
+							use.before = static_cast<uint32_t>(buffer.srcAccessMask);
+							use.after = static_cast<uint32_t>(buffer.dstAccessMask);
+							use.flags = static_cast<uint8_t>(buffer.srcAccessMask == 0 ? MemoryUseNoAccessBefore : 0);
+						}
+						VkTapUse(*commandListState, tapped.handle, tapped.resource, use);
+					}
+				}
 				if (census::Counts* counts = VkCensus(*commandListState)) {
 					++counts->barrierCalls;
 					if (!commandListState->censusWorkSeen) ++counts->leadingBarrierCalls;
@@ -10110,6 +10718,7 @@ namespace rhi {
 				if (resource) {
 					buffers[i] = resource->buffer;
 					offsets[i] = views[i].offset;
+					VkTapBake(*commandListState, views[i].buffer);
 				}
 			}
 			// Pipelines with dynamic strides take them with the buffers (PipelineFlags_IndirectBindable).
@@ -10134,6 +10743,7 @@ namespace rhi {
 			if (!commandListState || !commandListState->isRecording || !resource || resource->buffer == VK_NULL_HANDLE) {
 				return;
 			}
+			VkTapBake(*commandListState, view.buffer);
 			vkCmdBindIndexBuffer(commandListState->commandBuffer, resource->buffer, view.offset, VkIndexTypeForFormat(view.format));
 		}
 
@@ -10672,6 +11282,13 @@ namespace rhi {
 			VkStridedDeviceAddressRegionKHR callable = VkSbtRegion(impl, desc.callableShaderTable);
 			const VkDeviceAddress dimensionsAddress = VkBufferAddress(impl, desc.dimensionsBuffer);
 			if (raygen.deviceAddress == 0 || dimensionsAddress == 0) return;
+			if (MemoryTapOn()) {
+				MemoryUse use;
+				use.kind = MemoryUseKind::IndirectArguments;
+				use.offset = desc.dimensionsBuffer.offset;
+				use.size = sizeof(VkTraceRaysIndirectCommandKHR);
+				VkTapUse(*commandListState, desc.dimensionsBuffer.buffer, VkResourceState(impl, desc.dimensionsBuffer.buffer), use);
+			}
 			VkApplyRayTracingStackSize(commandListState, pipeline);
 			VkFlushPendingPushData(impl, *commandListState);
 			vkCmdTraceRaysIndirectKHR(commandListState->commandBuffer, &raygen, &miss, &hit, &callable, dimensionsAddress);
@@ -10742,6 +11359,7 @@ namespace rhi {
 			if (!commandListState || !commandListState->isRecording || !viewSlot || !resource || resource->image == VK_NULL_HANDLE) {
 				return;
 			}
+			VkTapBake(*commandListState, viewSlot->resource);
 			if (impl->detailedCheckpoints) {
 				char marker[160]{};
 				std::snprintf(marker, sizeof(marker), "ORG ClearRTV image=%p slot=%u", static_cast<const void*>(resource->image), slot.index);
@@ -10781,6 +11399,7 @@ namespace rhi {
 			if (!commandListState || !commandListState->isRecording || !viewSlot || !resource || resource->image == VK_NULL_HANDLE) {
 				return;
 			}
+			VkTapBake(*commandListState, viewSlot->resource);
 			VkClearDepthStencilValue value{ depth, stencil };
 			VkImageSubresourceRange range = VkMakeImageSubresourceRange(*resource, viewSlot->range, 0);
 			if (clearDepth) range.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -10923,6 +11542,8 @@ namespace rhi {
 			else {
 				VkFlushPendingPushData(impl, *stateListState);
 			}
+			VkTapIndirect(*commandListState, argumentBuffer, argumentResource, argumentOffset, uint64_t(signatureState->byteStride) * maxCommandCount, maxCommandCount,
+				countBuffer, countResource, countOffset);
 			vkCmdPreprocessGeneratedCommandsEXT(commandListState->commandBuffer, &info, stateListState->commandBuffer);
 			commandListState->preprocessBarrierPending = true;
 			commandListState->preprocessedIndirect.push_back(record);
@@ -10949,6 +11570,8 @@ namespace rhi {
 				return;
 			}
 			if (auto* sink = notes::Current()) sink->Indirect();
+			VkTapIndirect(*commandListState, argumentBuffer, argumentResource, argumentOffset, uint64_t(signatureState->byteStride) * maxCommandCount, maxCommandCount,
+				countBuffer, countResource, countOffset);
 
 			const uint32_t stride = signatureState->byteStride;
 			if (VkWantsCommandMarker(impl)) {
@@ -11301,6 +11924,7 @@ namespace rhi {
 			if (!VkLeavePass(commandList, *commandListState)) {
 				return;
 			}
+			VkTapBake(*commandListState, clearInfo.resource.GetHandle());
 			if (clearInfo.resource.IsTexture() && resource->image != VK_NULL_HANDLE) {
 				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
 				if (!viewSlot) {
@@ -11332,6 +11956,7 @@ namespace rhi {
 			if (!VkLeavePass(commandList, *commandListState)) {
 				return;
 			}
+			VkTapBake(*commandListState, clearInfo.resource.GetHandle());
 			if (clearInfo.resource.IsTexture() && resource->image != VK_NULL_HANDLE) {
 				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
 				if (!viewSlot) {
@@ -11358,6 +11983,8 @@ namespace rhi {
 			if (!commandListState || !texture || !buffer || !VkBuildBufferImageCopy(*texture, footprint, region)) {
 				return;
 			}
+			VkTapBake(*commandListState, footprint.texture);
+			VkTapBake(*commandListState, footprint.buffer);
 			vkCmdCopyImageToBuffer(commandListState->commandBuffer, texture->image, VkCommandLayout(*texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), buffer->buffer, 1, &region);
 		}
 
@@ -11373,6 +12000,8 @@ namespace rhi {
 			if (!commandListState || !texture || !buffer || !VkBuildBufferImageCopy(*texture, footprint, region)) {
 				return;
 			}
+			VkTapBake(*commandListState, footprint.buffer);
+			VkTapBake(*commandListState, footprint.texture);
 			vkCmdCopyBufferToImage(commandListState->commandBuffer, buffer->buffer, texture->image, VkCommandLayout(*texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, &region);
 		}
 
@@ -11407,6 +12036,8 @@ namespace rhi {
 			region.extent.height = src.height ? src.height : VkMipDim(srcTexture->height, src.mip);
 			region.extent.depth = src.depth ? src.depth : (srcTexture->type == ResourceType::Texture3D ? VkMipDim(srcTexture->depthOrLayers, src.mip) : 1u);
 			if (auto* sink = notes::Current()) sink->Copy(region.extent.width, region.extent.height);
+			VkTapBake(*commandListState, src.texture);
+			VkTapBake(*commandListState, dst.texture);
 			vkCmdCopyImage(commandListState->commandBuffer, srcTexture->image, VkCommandLayout(*srcTexture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), dstTexture->image,
 				VkCommandLayout(*dstTexture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, &region);
 		}
@@ -11449,6 +12080,8 @@ namespace rhi {
 				VkDetailedCheckpoint(commandList, marker);
 			}
 			VkBufferCopy region{ srcOffset, dstOffset, numBytes };
+			VkTapBake(*commandListState, src);
+			VkTapBake(*commandListState, dst);
 			vkCmdCopyBuffer(commandListState->commandBuffer, srcBuffer->buffer, dstBuffer->buffer, 1, &region);
 		}
 
@@ -11501,6 +12134,7 @@ namespace rhi {
 			if (queryPoolState->type == QueryType::PipelineStatistics) {
 				stride = (std::max)(1u, VkPipelineStatsFieldCount(queryPoolState->vkStats)) * sizeof(uint64_t);
 			}
+			VkTapBake(*commandListState, dstBuffer);
 			vkCmdCopyQueryPoolResults(commandListState->commandBuffer,
 				queryPoolState->pool,
 				firstQuery,
@@ -11573,6 +12207,10 @@ namespace rhi {
 			const uint32_t dataByteSize = num32 * 4u;
 			if (dataByteOffset + dataByteSize > pushRange->dataByteSize) {
 				return;
+			}
+			if (MemoryTapOn()) {
+				VkTapPushedSlots(impl, *commandListState, *layoutState, static_cast<uint32_t>(pushRange - layoutState->pushConstantRanges.data()), dstOffset32, num32,
+					static_cast<const uint32_t*>(data));
 			}
 
 			// A root-constant range takes the words given at their offset in it, as D3D12's Set*Root32BitConstants does: a partial
@@ -11726,6 +12364,8 @@ namespace rhi {
 
 		static void cl_beginDebugLabel(CommandList* commandList, const float rgba[4], const char* name) noexcept {
 			VkLabelCheckpoint(commandList, name, 1);
+			if (MemoryTapOn())
+				if (VulkanCommandList* state = VkCommandListState(commandList)) VkTapBeginLabel(*state, name);
 			if (const VkCommandBuffer commandBuffer = VkLabelTarget(commandList); commandBuffer != VK_NULL_HANDLE && vkCmdBeginDebugUtilsLabelEXT) {
 				const VkDebugUtilsLabelEXT label = VkMakeLabel(rgba, name);
 				vkCmdBeginDebugUtilsLabelEXT(commandBuffer, &label);
@@ -11734,6 +12374,8 @@ namespace rhi {
 
 		static void cl_endDebugLabel(CommandList* commandList) noexcept {
 			VkLabelCheckpoint(commandList, nullptr, -1);
+			if (MemoryTapOn())
+				if (VulkanCommandList* state = VkCommandListState(commandList)) VkTapEndLabel(*state);
 			if (const VkCommandBuffer commandBuffer = VkLabelTarget(commandList); commandBuffer != VK_NULL_HANDLE && vkCmdEndDebugUtilsLabelEXT)
 				vkCmdEndDebugUtilsLabelEXT(commandBuffer);
 		}
@@ -15370,6 +16012,9 @@ namespace rhi {
 			VkReleaseViewsForResource(impl, handle);
 			VkReleaseViewRef(impl, handle);
 			if (VulkanResource* resource = VkResourceState(impl, handle)) {
+				if (resource->tapped && MemoryTapOn()) {
+					if (auto* tap = GetMemoryTap()) tap->Freed(MemoryObjectId(handle.index, handle.generation), VkTapProgress(impl));
+				}
 				// A buffer with a device address goes into the fault report's ring: a later read in it is a use after free.
 				if (resource->type == ResourceType::Buffer && resource->deviceAddress != 0) {
 					auto& ring = impl->retiredBuffers;
@@ -17936,7 +18581,10 @@ namespace rhi {
 			commandList.impl = impl;
 			commandList.backendState = impl->commandLists.get(handle);
 			commandList.vt = &g_vkclvt;
-			if (VulkanCommandList* created = impl->commandLists.get(handle)) VkWriteCrashMarker(impl, *created, "command list begin");
+			if (VulkanCommandList* created = impl->commandLists.get(handle)) {
+				VkTapClearList(*created);
+				VkWriteCrashMarker(impl, *created, "command list begin");
+			}
 			out = MakeCommandListPtr(device, commandList, impl->selfWeak.lock());
 			return Result::Ok;
 		}
@@ -18059,6 +18707,7 @@ namespace rhi {
 			resource.impl = impl;
 			resource.vt = &g_vkbuf_rvt;
 			out = MakeBufferPtr(device, resource, impl->selfWeak.lock());
+			VkTapPlaced(impl, desc, handle, HeapHandle{}, 0, memoryRequirements.size);
 			return Result::Ok;
 		}
 
@@ -18176,6 +18825,7 @@ namespace rhi {
 			texture.impl = impl;
 			texture.vt = &g_vktex_rvt;
 			out = MakeTexturePtr(device, texture, impl->selfWeak.lock());
+			VkTapPlaced(impl, desc, handle, HeapHandle{}, 0, memoryRequirements.size);
 			return Result::Ok;
 		}
 
@@ -18378,6 +19028,7 @@ namespace rhi {
 			if (desc.debugName) {
 				VkSetObjectName(impl, reinterpret_cast<uint64_t>(memory), VK_OBJECT_TYPE_DEVICE_MEMORY, desc.debugName);
 			}
+			VkTapSpaceCreated(impl, handle, desc);
 			return Result::Ok;
 		}
 
@@ -18386,6 +19037,9 @@ namespace rhi {
 			VulkanHeap* heap = VkHeapState(impl, handle);
 			if (!impl || !heap) {
 				return;
+			}
+			if (MemoryTapOn()) {
+				if (auto* tap = GetMemoryTap()) tap->SpaceFreed(MemorySpaceId(handle.index, handle.generation), VkTapProgress(impl));
 			}
 			if (heap->memory != VK_NULL_HANDLE) {
 				VkReleaseDeviceMemory(impl, heap->memory);
@@ -18399,6 +19053,9 @@ namespace rhi {
 			if (resource) {
 				VkKeepResourceName(*resource, name);
 				VkSetObjectName(impl, reinterpret_cast<uint64_t>(resource->buffer), VK_OBJECT_TYPE_BUFFER, name);
+				if (resource->tapped && MemoryTapOn()) {
+					if (auto* tap = GetMemoryTap()) tap->Renamed(MemoryObjectId(handle.index, handle.generation), name);
+				}
 			}
 		}
 
@@ -18408,6 +19065,9 @@ namespace rhi {
 			if (resource) {
 				VkKeepResourceName(*resource, name);
 				VkSetObjectName(impl, reinterpret_cast<uint64_t>(resource->image), VK_OBJECT_TYPE_IMAGE, name);
+				if (resource->tapped && MemoryTapOn()) {
+					if (auto* tap = GetMemoryTap()) tap->Renamed(MemoryObjectId(handle.index, handle.generation), name);
+				}
 			}
 		}
 
@@ -18556,6 +19216,7 @@ namespace rhi {
 			texture.impl = impl;
 			texture.vt = &g_vktex_rvt;
 			out = MakeTexturePtr(device, texture, impl->selfWeak.lock());
+			VkTapPlaced(impl, desc, handle, heap, offset, requirements.size);
 			return Result::Ok;
 		}
 
@@ -18632,6 +19293,7 @@ namespace rhi {
 			resource.impl = impl;
 			resource.vt = &g_vkbuf_rvt;
 			out = MakeBufferPtr(device, resource, impl->selfWeak.lock());
+			VkTapPlaced(impl, desc, handle, heap, offset, requirements.size);
 			return Result::Ok;
 		}
 
@@ -19168,6 +19830,8 @@ namespace rhi {
 	VulkanDevice::~VulkanDevice() = default;
 
 	void VulkanDevice::Shutdown() noexcept {
+		// The tap stops asking this device for progress before its timelines go.
+		if (tap.progressSource.exchange(false, std::memory_order_acq_rel)) ClearMemoryProgressSource(this);
 		if (abandoned) {
 			// The host destroyed the VkDevice first: every handle below is already gone.
 			for (auto& slot : queues.slots) slot.obj.tracyGpuContext = nullptr;
@@ -22790,7 +23454,11 @@ namespace rhi {
 			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return 0;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			const uint32_t pending = deviceLost ? 0 : VkLogPendingSubmissions(impl, spdlog::level::critical) + VkLogLongResets(impl);
-			return pending + VkDumpCrashMarkers(impl, deviceLost);
+			const uint32_t lines = pending + VkDumpCrashMarkers(impl, deviceLost);
+			// A loss BasicRHI saw itself was reported to the tap then (VkReportDeviceLoss).
+			if (MemoryTapOn() && !(deviceLost && impl->crashMarkers.lossNotified.load(std::memory_order_relaxed)))
+				VkTapReport(impl, deviceLost ? "device lost" : "stall", deviceLost);
+			return lines;
 		}
 
 		Result import_image(Device device, const ImportedImageDesc& desc, ResourcePtr& out) noexcept {
@@ -23204,6 +23872,7 @@ namespace rhi {
 			Heap heap{ handle }; heap.impl = impl; heap.vt = &g_vkhevt;
 			out = MakeHeapPtr(&device, heap, impl->selfWeak.lock());
 			if (desc.debugName) VkSetObjectName(impl, reinterpret_cast<uint64_t>(memory), VK_OBJECT_TYPE_DEVICE_MEMORY, desc.debugName);
+			VkTapSpaceCreated(impl, handle, desc);
 			return Result::Ok;
 #else
 			(void)device; (void)sharedHandle; (void)desc;

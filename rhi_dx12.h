@@ -107,6 +107,9 @@ namespace rhi {
 		// (BASICRHI_KEPT_LIST_CHECK) names it in its report.
 		ID3D12Heap* placedHeap = nullptr;
 		uint64_t placedOffset = 0, placedSize = 0;
+		// The memory tap's space (MemorySpaceId of its heap; 0 for memory of its own), set when the tap is on at its creation.
+		uint64_t tapSpace = 0;
+		bool tapped = false;
 
 		/** @brief Where the buffer starts in res. 0 for a texture or a buffer of its own. */
 		uint64_t BufferOffset() const noexcept { return kind == Dx12ResourceKind::Buffer ? buf.offset : 0; }
@@ -353,6 +356,8 @@ namespace rhi {
 		};
 		LabelStore labels;
 		std::vector<uint32_t> openLabels;
+		// What the list touched since its reset, for the memory tap (rhi::MemoryTapRecord).
+		MemoryTapRecord memoryTap;
 		// With the submit log on (Dx12SubmitLogEnabled): the list's first indirect commands since the reset, for a stall report. The
 		// argument buffer is held, so the report can read what a stuck command reads.
 		struct IndirectRecord {
@@ -992,6 +997,16 @@ namespace rhi {
 			std::array<std::mutex, 32> keyStripes;
 			detail::PipelineCacheCounters counters;
 		} pipelineCache;
+
+		// The memory tap: the constant buffer views by descriptor address, so a list's push-index tables name the buffer ranges
+		// they read; the first queue of each kind, whose progress the tap reports; the heap tier.
+		struct TapState {
+			std::mutex mutex;
+			std::unordered_map<SIZE_T, MemoryUse> cbvs;
+			std::array<std::atomic<ID3D12CommandQueue*>, 3> primary{};
+			uint32_t heapTier = 0;
+			std::atomic<uint64_t> submissions{ 0 };
+		} tap;
 
 		// lifetime anchor
 		std::weak_ptr<Dx12Device> selfWeak;

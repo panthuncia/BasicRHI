@@ -693,13 +693,15 @@ namespace rhi {
 	}
 
 	/** @brief A submission to a queue of the given kind carries these recordings: their slots get its sequence number. */
-	static void Dx12StampCrashMarkerSubmit(Span<CommandList> a_lists, int a_queueKind, ID3D12CommandQueue* a_queue) noexcept {
+	static uint64_t Dx12StampCrashMarkerSubmit(Span<CommandList> a_lists, int a_queueKind, ID3D12CommandQueue* a_queue) noexcept {
 		auto& markers = g_dx12Markers;
 		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped)
-			return;
+			return 0;
+		uint64_t stamped = 0;
 		try {
 			const std::lock_guard lock(markers.mutex);
 			const uint64_t seq = markers.nextSubmit++;
+			stamped = seq;
 			for (auto& list : a_lists) {
 				auto* state = dx12_detail::CL(&list);
 				if (!state || state->crashMarkerSlot == UINT32_MAX)
@@ -717,10 +719,142 @@ namespace rhi {
 			}
 		} catch (...) {
 		}
+		return stamped;
 	}
 
 	// Guards Dx12Timeline::queueRefs: queues submit on their own threads.
 	static std::mutex g_dx12TimelineRefMutex;
+
+	static QueueKind Dx12TapQueueKindOf(ID3D12CommandQueue* a_queue) noexcept {
+		if (!a_queue) return QueueKind::Graphics;
+		switch (a_queue->GetDesc().Type) {
+		case D3D12_COMMAND_LIST_TYPE_COMPUTE: return QueueKind::Compute;
+		case D3D12_COMMAND_LIST_TYPE_COPY: return QueueKind::Copy;
+		default: return QueueKind::Graphics;
+		}
+	}
+
+	/**
+	 * @brief The tap's readback: each request's buffer range copied on a copy queue (idle while a graphics queue is stuck) into
+	 * memory the CPU reads. Waits at most a_waitMs.
+	 */
+	static bool Dx12TapReadBack(void* a_context, MemoryReadRequest* a_requests, uint32_t a_count, uint32_t a_waitMs) noexcept {
+		auto* impl = static_cast<Dx12Device*>(a_context);
+		if (!impl || !a_requests || !a_count) return false;
+		try {
+			struct Item { MemoryReadRequest* request; ID3D12Resource* source; uint64_t sourceOffset, at; };
+			std::vector<Item> items;
+			std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> held;
+			uint64_t total = 0;
+			for (uint32_t i = 0; i < a_count; ++i) {
+				auto& request = a_requests[i];
+				const ResourceHandle handle{ MemoryObjectIndex(request.object), MemoryObjectGeneration(request.object) };
+				const auto* R = impl->resources.get(handle);
+				if (!R || !R->res) { request.why = "freed"; continue; }
+				if (R->kind != Dx12ResourceKind::Buffer) { request.why = "not a buffer"; continue; }
+				if (request.offset >= R->buf.size) { request.why = "past the buffer's end"; continue; }
+				request.size = (std::min)(request.size, R->buf.size - request.offset);
+				D3D12_HEAP_PROPERTIES heap{};
+				D3D12_HEAP_FLAGS flags{};
+				if (SUCCEEDED(R->res->GetHeapProperties(&heap, &flags)) && heap.Type == D3D12_HEAP_TYPE_READBACK) { request.why = "a readback buffer"; continue; }
+				held.push_back(R->res);
+				items.push_back({ &request, R->res.Get(), R->BufferOffset() + request.offset, total });
+				total += (request.size + 255) & ~uint64_t(255);
+			}
+			if (items.empty()) return false;
+			ID3D12CommandQueue* copyQueue = nullptr;
+			{
+				std::shared_lock lock(impl->queues.mutex);
+				for (const auto& slot : impl->queues.slots)
+					if (slot.alive && slot.obj.pNativeQueue && slot.obj.pNativeQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COPY) {
+						copyQueue = slot.obj.pNativeQueue.Get();
+						break;
+					}
+			}
+			if (!copyQueue) {
+				for (auto& item : items) item.request->why = "no copy queue";
+				return false;
+			}
+			auto* device = impl->pNativeDevice.Get();
+			D3D12_HEAP_PROPERTIES heap{};
+			heap.Type = D3D12_HEAP_TYPE_READBACK;
+			D3D12_RESOURCE_DESC desc{};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			desc.Width = total;
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.SampleDesc.Count = 1;
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+			Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+			Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+			Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+			if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+				FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&allocator))) ||
+				FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) ||
+				FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+				for (auto& item : items) item.request->why = "the copy could not be set up";
+				return false;
+			}
+			for (const auto& item : items) list->CopyBufferRegion(readback.Get(), item.at, item.source, item.sourceOffset, item.request->size);
+			if (FAILED(list->Close())) {
+				for (auto& item : items) item.request->why = "the copy list did not close";
+				return false;
+			}
+			ID3D12CommandList* lists[] = { list.Get() };
+			copyQueue->ExecuteCommandLists(1, lists);
+			copyQueue->Signal(fence.Get(), 1);
+			const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(a_waitMs);
+			while (fence->GetCompletedValue() < 1 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			if (fence->GetCompletedValue() < 1) {
+				for (auto& item : items) item.request->why = "the copy queue did not finish in time";
+				return false;
+			}
+			void* mapped = nullptr;
+			const D3D12_RANGE all{ 0, static_cast<SIZE_T>(total) };
+			if (FAILED(readback->Map(0, &all, &mapped)) || !mapped) return false;
+			for (auto& item : items) {
+				const auto* bytes = static_cast<const uint8_t*>(mapped) + item.at;
+				item.request->bytes.assign(bytes, bytes + item.request->size);
+				item.request->ok = true;
+			}
+			const D3D12_RANGE none{ 0, 0 };
+			readback->Unmap(0, &none);
+			return true;
+		} catch (...) {
+		}
+		return false;
+	}
+
+	static std::atomic<Dx12Device*> g_dx12TapDevice{ nullptr };
+
+	struct Dx12TapStuck {
+		QueueKind queue = QueueKind::Graphics;
+		uint64_t seq = 0;
+		std::string list, began, finished;
+		bool started = false;
+	};
+
+	/** @brief Hands a stall or device-loss report to the tap, with the lists the crash markers show unfinished. */
+	static void Dx12TapReport(Dx12Device* impl, const char* a_why, bool a_lost, const std::vector<Dx12TapStuck>& a_stuck) noexcept {
+		auto* tap = GetMemoryTap();
+		if (!tap || !MemoryTapOn()) return;
+		try {
+			std::vector<MemoryStuck> stuck;
+			for (const auto& entry : a_stuck)
+				stuck.push_back({ entry.queue, entry.seq, entry.list.c_str(), entry.began.c_str(), entry.finished.c_str(), entry.started });
+			MemoryReport report;
+			report.why = a_why;
+			report.deviceLost = a_lost;
+			report.stuck = { stuck.data(), static_cast<uint32_t>(stuck.size()) };
+			if (!impl) impl = g_dx12TapDevice.load(std::memory_order_acquire);
+			report.readBack = impl ? &Dx12TapReadBack : nullptr;
+			report.readBackContext = impl;
+			tap->Report(report);
+		} catch (...) {
+		}
+	}
 
 	/** @brief A queue's debug name, for the report. */
 	static std::string Dx12QueueName(ID3D12CommandQueue* a_queue) {
@@ -739,7 +873,7 @@ namespace rhi {
 	 * submission order, with their markers. A value in a slot older than its recording's first marker was written by another
 	 * recording that once held the slot (counted, not printed).
 	 */
-	static void Dx12DumpCrashMarkers() noexcept {
+	static void Dx12DumpCrashMarkers(std::vector<Dx12TapStuck>* a_stuck = nullptr) noexcept {
 		auto& markers = g_dx12Markers;
 		if (!markers.mapped)
 			return;
@@ -798,6 +932,9 @@ namespace rhi {
 				for (const auto& entry : queue.unfinished) {
 					const auto& own = markers.slots[entry.slot];
 					const bool started = entry.begun != 0 || entry.finished != 0;
+					if (a_stuck)
+						a_stuck->push_back({ Dx12TapQueueKindOf(own.queue), own.submitSeq, own.name ? own.name : "", nameOf(own, entry.begun),
+							nameOf(own, entry.finished), started });
 					if (!started && unstarted++ >= 6)
 						continue;
 					const auto ago = [&](std::chrono::steady_clock::time_point a_at) { return std::chrono::duration<double, std::milli>(now - a_at).count(); };
@@ -1137,7 +1274,11 @@ namespace rhi {
 		}
 
 		spdlog::error("======== DEVICE REMOVED (reason 0x{:08X}) – DRED Report ========", static_cast<unsigned>(reason));
-		Dx12DumpCrashMarkers();
+		{
+			std::vector<Dx12TapStuck> stuck;
+			Dx12DumpCrashMarkers(&stuck);
+			Dx12TapReport(nullptr, "device lost", true, stuck);
+		}
 		// The host's loss callback once the report is logged, however it ends.
 		struct NotifyOnExit {
 			HRESULT reason;
@@ -2452,6 +2593,152 @@ namespace rhi {
 			return Dx12KeptName(a_resource.res.Get());
 		}
 
+
+		// ---- Memory tap (rhi::MemoryTap): placements, frees and what each list touches ----
+
+		static QueueKind Dx12TapQueueKind(ID3D12CommandQueue* a_queue) noexcept { return Dx12TapQueueKindOf(a_queue); }
+
+		// The first queue of a kind with a progress timeline is the one the tap reports; others of that kind count on no point,
+		// as their progress values are of another timeline.
+		static bool Dx12TapPrimary(Dx12Device* impl, ID3D12CommandQueue* a_queue) noexcept {
+			auto& slot = impl->tap.primary[static_cast<size_t>(Dx12TapQueueKind(a_queue))];
+			ID3D12CommandQueue* expected = nullptr;
+			return slot.compare_exchange_strong(expected, a_queue, std::memory_order_acq_rel) || expected == a_queue;
+		}
+
+		static MemoryProgress Dx12TapProgress(Dx12Device* impl) noexcept {
+			MemoryProgress progress;
+			if (!impl) return progress;
+			try {
+				std::shared_lock queueLock(impl->queues.mutex);
+				std::shared_lock timelineLock(impl->timelines.mutex);
+				for (const auto& queue : impl->queues.slots) {
+					if (!queue.alive || !queue.obj.hasProgress || !queue.obj.pNativeQueue) continue;
+					const auto kind = static_cast<size_t>(Dx12TapQueueKind(queue.obj.pNativeQueue.Get()));
+					if (impl->tap.primary[kind].load(std::memory_order_acquire) != queue.obj.pNativeQueue.Get()) continue;
+					if (queue.obj.progress.index < impl->timelines.slots.size() && impl->timelines.slots[queue.obj.progress.index].alive)
+						if (const auto& fence = impl->timelines.slots[queue.obj.progress.index].obj.fence)
+							progress.completed[kind] = fence->GetCompletedValue();
+				}
+			} catch (...) {
+			}
+			return progress;
+		}
+
+		static MemoryProgress Dx12TapProgressSource(void* a_context) noexcept {
+			return Dx12TapProgress(static_cast<Dx12Device*>(a_context));
+		}
+
+		/** @brief Reports a resource just made, placed in heap a_heap (invalid: memory of its own). */
+		static void Dx12TapPlaced(Dx12Device* impl, const ResourceDesc& a_desc, HeapHandle a_heap, uint64_t a_offset, const ResourcePtr& a_out) noexcept {
+			auto* tap = GetMemoryTap();
+			if (!tap || !MemoryTapOn() || !impl || !a_out) return;
+			try {
+				const auto handle = a_out->GetHandle();
+				auto* R = impl->resources.get(handle);
+				if (!R || !R->res) return;
+				MemoryPlacement placement;
+				placement.object = MemoryObjectId(handle.index, handle.generation);
+				placement.space = a_heap.valid() ? MemorySpaceId(a_heap.index, a_heap.generation) : 0;
+				placement.name = a_desc.debugName ? a_desc.debugName : "";
+				placement.content = a_desc.contentLifetime;
+				if (a_desc.type == ResourceType::Buffer) {
+					placement.kind = R->packed ? MemoryObjectKind::PackedBuffer : MemoryObjectKind::Buffer;
+					placement.size = a_desc.buffer.sizeBytes;
+					placement.offset = a_heap.valid() ? a_offset : 0;
+				} else {
+					const bool target = (static_cast<uint32_t>(a_desc.resourceFlags) &
+						(static_cast<uint32_t>(ResourceFlags::RF_AllowRenderTarget) | static_cast<uint32_t>(ResourceFlags::RF_AllowDepthStencil))) != 0;
+					placement.kind = target ? MemoryObjectKind::TargetTexture : MemoryObjectKind::Texture;
+					const D3D12_RESOURCE_DESC desc = R->res->GetDesc();
+					placement.size = R->placedSize ? R->placedSize : impl->pNativeDevice->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+					placement.offset = a_heap.valid() ? a_offset : 0;
+				}
+				R->placedOffset = placement.offset;
+				R->placedSize = placement.size;
+				R->tapSpace = placement.space;
+				R->tapped = true;
+				placement.progress = Dx12TapProgress(impl);
+				tap->Placed(placement);
+			} catch (...) {
+			}
+		}
+
+		/** @brief A list's use of a resource, for the tap. The placement fills the range of barriers and binds. */
+		static void Dx12TapUse(Dx12CommandList* l, ResourceHandle a_handle, const Dx12Resource* a_resource, MemoryUse a_use) noexcept {
+			if (!l || !a_resource || !MemoryTapOn()) return;
+			a_use.object = MemoryObjectId(a_handle.index, a_handle.generation);
+			a_use.space = a_resource->tapSpace;
+			if (a_use.kind == MemoryUseKind::Barrier || a_use.kind == MemoryUseKind::RenderTarget || a_use.kind == MemoryUseKind::DepthTarget) {
+				a_use.offset = a_resource->placedOffset;
+				a_use.size = a_resource->placedSize;
+			}
+			a_use.label = l->openLabels.empty() ? UINT32_MAX : l->openLabels.back();
+			try {
+				l->memoryTap.Add(a_use);
+			} catch (...) {
+			}
+		}
+
+		/** @brief A descriptor slot a list reads (push-index table, root heap index), and the constant buffer range it holds, if any. */
+		static void Dx12TapSlot(Dx12CommandList* l, uint32_t a_slot) noexcept {
+			if (!l || !MemoryTapOn() || !l->dev || !l->csuHeapCpuStart.ptr) return;
+			try {
+				const uint32_t label = l->openLabels.empty() ? UINT32_MAX : l->openLabels.back();
+				if (MemoryTapStreams()) {
+					MemoryUse slot;
+					slot.kind = MemoryUseKind::DescriptorSlot;
+					slot.slot = a_slot;
+					slot.label = label;
+					l->memoryTap.Add(slot);
+				}
+				const SIZE_T cpu = l->csuHeapCpuStart.ptr + SIZE_T(a_slot) * l->csuHeapIncrement;
+				MemoryUse cbv{};
+				{
+					std::lock_guard lock(l->dev->tap.mutex);
+					const auto found = l->dev->tap.cbvs.find(cpu);
+					if (found == l->dev->tap.cbvs.end()) return;
+					cbv = found->second;
+				}
+				cbv.slot = a_slot;
+				cbv.label = label;
+				l->memoryTap.Add(cbv);
+			} catch (...) {
+			}
+		}
+
+		/** @brief Hands a submission's lists to the tap, before they go to the queue. */
+		static void Dx12TapSubmit(Dx12Device* impl, Span<CommandList> a_lists, ID3D12CommandQueue* a_queue, uint64_t a_seq, uint64_t a_point) noexcept {
+			auto* tap = GetMemoryTap();
+			if (!tap || !MemoryTapOn() || !impl) return;
+			try {
+				thread_local std::vector<MemoryList> lists;
+				lists.clear();
+				for (auto& L : a_lists) {
+					auto* list = dx12_detail::CL(&L);
+					if (!list) continue;
+					MemoryList entry;
+					entry.list = list;
+					entry.recording = list->memoryTap.recording;
+					entry.name = list->debugName.c_str();
+					entry.bakes = list->memoryTap.Bakes();
+					entry.uses = { list->memoryTap.uses.data(), static_cast<uint32_t>(list->memoryTap.uses.size()) };
+					entry.labelText = list->labels.text.c_str();
+					entry.labelStarts = { list->labels.starts.data(), static_cast<uint32_t>(list->labels.starts.size()) };
+					lists.push_back(entry);
+				}
+				MemorySubmission submission;
+				submission.queue = Dx12TapQueueKind(a_queue);
+				submission.point = Dx12TapPrimary(impl, a_queue) ? a_point : 0;
+				submission.seq = a_seq ? a_seq : (uint64_t(1) << 62) | impl->tap.submissions.fetch_add(1, std::memory_order_relaxed);
+				submission.lists = { lists.data(), static_cast<uint32_t>(lists.size()) };
+				submission.backend = "d3d12";
+				tap->Submitted(submission);
+			} catch (...) {
+			}
+		}
+
+
 		/** @brief Notes a resource placed in a heap (or packed into one) at [offset, offset + size). */
 		static void Dx12KeptNotePlacement(Dx12Resource& a_resource, ID3D12Heap* a_heap, uint64_t a_offset, uint64_t a_size) noexcept {
 			a_resource.placedHeap = a_heap;
@@ -2552,6 +2839,8 @@ namespace rhi {
 		static void Dx12FreeResource(Dx12Device* impl, ResourceHandle h, const char* site) noexcept
 		{
 			Dx12Resource* resource = impl->resources.get(h);
+			if (resource && resource->tapped)
+				if (auto* tap = GetMemoryTap(); tap && MemoryTapOn()) tap->Freed(MemoryObjectId(h.index, h.generation), Dx12TapProgress(impl));
 			if (!resource || !resource->live) {
 				impl->resources.free(h);
 				return;
@@ -5212,6 +5501,19 @@ namespace rhi {
 			desc.SizeInBytes = (UINT)((dv.byteSize + 255) & ~255u);
 			impl->pNativeDevice->CreateConstantBufferView(&desc, dst);
 			Dx12NoteSlot(impl, dst, rhi::dx12::DescriptorSlotKind::Cbv, B->res.Get(), &desc, sizeof(desc));
+			if (MemoryTapOn()) {
+				try {
+					MemoryUse cbv;
+					cbv.kind = MemoryUseKind::ConstantBuffer;
+					cbv.object = MemoryObjectId(bh.index, bh.generation);
+					cbv.space = B->tapSpace;
+					cbv.offset = dv.byteOffset;
+					cbv.size = desc.SizeInBytes;
+					std::lock_guard lock(impl->tap.mutex);
+					impl->tap.cbvs[dst.ptr] = cbv;
+				} catch (...) {
+				}
+			}
 			return Result::Ok;
 		}
 
@@ -5742,11 +6044,18 @@ namespace rhi {
 		static Result d_createCommittedResource(Device* d, const ResourceDesc& td, ResourcePtr& out) noexcept {
 			if (!RequireContentLifetime(td)) return Result::InvalidArgument;
 			switch (td.type) {
-			case ResourceType::Buffer:  return d_createCommittedBuffer(d, td, out);
+			case ResourceType::Buffer: {
+				const Result result = d_createCommittedBuffer(d, td, out);
+				if (IsOk(result)) Dx12TapPlaced(static_cast<Dx12Device*>(d->impl), td, HeapHandle{}, 0, out);
+				return result;
+			}
 			case ResourceType::Texture3D:
 			case ResourceType::Texture2D:
-			case ResourceType::Texture1D:
-				return d_createCommittedTexture(d, td, out);
+			case ResourceType::Texture1D: {
+				const Result result = d_createCommittedTexture(d, td, out);
+				if (IsOk(result)) Dx12TapPlaced(static_cast<Dx12Device*>(d->impl), td, HeapHandle{}, 0, out);
+				return result;
+			}
 			case ResourceType::Unknown: {
 				BreakIfDebugging();
 				return Result::InvalidArgument;
@@ -5832,6 +6141,28 @@ namespace rhi {
 			if (hd.debugName) H.name = hd.debugName;
 			H.live = Dx12TrackLive(static_cast<uint32_t>(LiveMemorySite::Heaps), Dx12LiveKind(props), hd.sizeBytes);
 			const auto h = impl->heaps.alloc(H);
+			if (auto* tap = GetMemoryTap(); tap && MemoryTapOn()) {
+				if (!impl->tap.heapTier) {
+					D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+					impl->tap.heapTier = SUCCEEDED(impl->pNativeDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))
+						? static_cast<uint32_t>(options.ResourceHeapTier) : 0;
+					SetMemoryProgressSource(&Dx12TapProgressSource, impl);
+					g_dx12TapDevice.store(impl, std::memory_order_release);
+				}
+				const auto flags = static_cast<uint32_t>(hd.flags);
+				uint8_t kinds = 0;
+				if (!(flags & static_cast<uint32_t>(HeapFlags::DenyBuffers)))
+					kinds |= (1u << static_cast<uint32_t>(MemoryObjectKind::Buffer)) | (1u << static_cast<uint32_t>(MemoryObjectKind::PackedBuffer));
+				if (!(flags & static_cast<uint32_t>(HeapFlags::DenyNonRtDsTextures))) kinds |= 1u << static_cast<uint32_t>(MemoryObjectKind::Texture);
+				if (!(flags & static_cast<uint32_t>(HeapFlags::DenyRtDsTextures))) kinds |= 1u << static_cast<uint32_t>(MemoryObjectKind::TargetTexture);
+				MemorySpace space;
+				space.space = MemorySpaceId(h.index, h.generation);
+				space.size = hd.sizeBytes;
+				space.kinds = kinds;
+				space.backend = "d3d12";
+				space.heapTier = impl->tap.heapTier;
+				tap->SpaceCreated(space);
+			}
 			Heap ret{ h };
 			ret.impl = impl;
 			ret.vt = &g_hevt;
@@ -5841,6 +6172,8 @@ namespace rhi {
 
 		static void d_destroyHeap(DeviceDeletionContext* d, HeapHandle h) noexcept {
 			auto* impl = dx12_detail::Dev(d);
+			if (auto* tap = GetMemoryTap(); tap && MemoryTapOn() && impl->heaps.get(h))
+				tap->SpaceFreed(MemorySpaceId(h.index, h.generation), Dx12TapProgress(impl));
 			if (Dx12Heap* heap = impl->heaps.get(h); heap && heap->heap && impl->deferredFrees.On()) {
 				// Packed buffers' shared resources hold the heap too: they go with the heap's entry.
 				ID3D12Heap* object = heap->heap.Get();
@@ -5871,10 +6204,12 @@ namespace rhi {
 				// A packed buffer's resource is its heap's: the name stays on the rhi side.
 				if (B->packed) {
 					B->name = n;
-					return;
+				} else {
+					std::wstring w(n, n + ::strlen(n));
+					B->res->SetName(w.c_str());
 				}
-				std::wstring w(n, n + ::strlen(n));
-				B->res->SetName(w.c_str());
+				if (B->tapped && MemoryTapOn())
+					if (auto* tap = GetMemoryTap()) tap->Renamed(MemoryObjectId(b.index, b.generation), n);
 			}
 		}
 
@@ -5887,6 +6222,8 @@ namespace rhi {
 			if (auto* T = impl->resources.get(t)) {
 				std::wstring w(n, n + ::strlen(n));
 				T->res->SetName(w.c_str());
+				if (T->tapped && MemoryTapOn())
+					if (auto* tap = GetMemoryTap()) tap->Renamed(MemoryObjectId(t.index, t.generation), n);
 			}
 		}
 
@@ -6115,11 +6452,18 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			switch (rd.type) {
-			case ResourceType::Buffer:  return d_createPlacedBuffer(d, hh, offset, rd, out);
+			case ResourceType::Buffer: {
+				const Result result = d_createPlacedBuffer(d, hh, offset, rd, out);
+				if (IsOk(result)) Dx12TapPlaced(impl, rd, hh, offset, out);
+				return result;
+			}
 			case ResourceType::Texture3D:
 			case ResourceType::Texture2D:
-			case ResourceType::Texture1D:
-				return d_createPlacedTexture(d, hh, offset, rd, out);
+			case ResourceType::Texture1D: {
+				const Result result = d_createPlacedTexture(d, hh, offset, rd, out);
+				if (IsOk(result)) Dx12TapPlaced(impl, rd, hh, offset, out);
+				return result;
+			}
 			case ResourceType::Unknown: {
 				BreakIfDebugging();
 				return Result::InvalidArgument;
@@ -7691,7 +8035,8 @@ namespace rhi {
 						static_cast<int>(q->GetKind()),
 						commandList ? commandList->debugName : "<null>");
 				}
-				Dx12StampCrashMarkerSubmit(lists, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
+				const uint64_t markerSeq = Dx12StampCrashMarkerSubmit(lists, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
+				Dx12TapSubmit(dev, lists, qs->pNativeQueue.Get(), markerSeq, qs->hasProgress ? qs->progressSubmitted + 1 : 0);
 				qs->pNativeQueue->ExecuteCommandLists(static_cast<uint32_t>(native.size()), native.data());
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 				for (auto& L : lists) {
@@ -10595,6 +10940,12 @@ namespace rhi {
 
 		/** @brief BASICRHI_KEPT_LIST_CHECK: notes a resource the recording names, as its handle resolves now. */
 		static void Dx12KeptBake(Dx12CommandList* l, ResourceHandle a_handle, const Dx12Resource* a_resource, const char* a_use) noexcept {
+			if (l && a_resource && MemoryTapOn()) {
+				try {
+					l->memoryTap.AddBake(MemoryObjectId(a_handle.index, a_handle.generation));
+				} catch (...) {
+				}
+			}
 			if (!l || !a_resource || !a_resource->res || !Dx12KeptNotes())
 				return;
 			ID3D12Resource* res = a_resource->res.Get();
@@ -10646,6 +10997,8 @@ namespace rhi {
 
 		/** @brief Forgets the commands and labels of the last recording: the list starts recording again. */
 		static void Dx12ResetDiagnostics(Dx12CommandList& l) noexcept {
+			static std::atomic<uint64_t> recordings{ 0 };
+			l.memoryTap.Clear(recordings.fetch_add(1, std::memory_order_relaxed) + 1);
 			l.recordedCount = 0;
 			l.labels.clear();
 			l.openLabels.clear();
@@ -11047,8 +11400,17 @@ namespace rhi {
 				if (DxGetDstCpu(l->dev, p.colors.data[i].rtv, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)) {
 					rtvs[rtvCount++] = cpu;
 					Dx12KeptBakeSlot(l, cpu.ptr, p.colors.data[i].rtv.index, "render target (copied at record)");
-					if (p.colors.data[i].resource.valid())
+					if (p.colors.data[i].resource.valid()) {
 						Dx12KeptBake(l, p.colors.data[i].resource, l->dev->resources.get(p.colors.data[i].resource), "render target");
+						if (MemoryTapStreams()) {
+							MemoryUse use;
+							use.kind = MemoryUseKind::RenderTarget;
+							use.flags = static_cast<uint8_t>(MemoryUseTexture | MemoryUseTarget | MemoryUseWrites | (p.colors.data[i].loadOp != LoadOp::Load ? MemoryUseInitializes : 0));
+							use.mip = static_cast<uint16_t>(p.colors.data[i].mipSlice < 0 ? 0 : p.colors.data[i].mipSlice);
+							use.mips = 1;
+							Dx12TapUse(l, p.colors.data[i].resource, l->dev->resources.get(p.colors.data[i].resource), use);
+						}
+					}
 					if (p.colors.data[i].loadOp == LoadOp::Clear) {
 						if (!DxSafeClearRenderTargetView(l->cl.Get(), cpu, p.colors.data[i].clear.rgba)) {
 							spdlog::critical(
@@ -11094,8 +11456,15 @@ namespace rhi {
 				if (DxGetDstCpu(l->dev, p.depth->dsv, dsv, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) {
 					pDsv = &dsv;
 					Dx12KeptBakeSlot(l, dsv.ptr, p.depth->dsv.index, "depth stencil (copied at record)");
-					if (p.depth->resource.valid())
+					if (p.depth->resource.valid()) {
 						Dx12KeptBake(l, p.depth->resource, l->dev->resources.get(p.depth->resource), "depth stencil");
+						if (MemoryTapStreams()) {
+							MemoryUse use;
+							use.kind = MemoryUseKind::DepthTarget;
+							use.flags = static_cast<uint8_t>(MemoryUseTexture | MemoryUseTarget | MemoryUseWrites | (p.depth->depthLoad != LoadOp::Load ? MemoryUseInitializes : 0));
+							Dx12TapUse(l, p.depth->resource, l->dev->resources.get(p.depth->resource), use);
+						}
+					}
 					if (p.depth->depthLoad == LoadOp::Clear || p.depth->stencilLoad == LoadOp::Clear) {
 						const auto& c = p.depth->clear;
 						l->cl->ClearDepthStencilView(
@@ -11162,6 +11531,7 @@ namespace rhi {
 				const D3D12_GPU_DESCRIPTOR_HANDLE handle{ l->csuHeapGpuStart.ptr + slot * l->csuHeapIncrement };
 				if (l->csuHeapCpuStart.ptr)
 					Dx12KeptBakeSlot(l, l->csuHeapCpuStart.ptr + SIZE_T(slot) * l->csuHeapIncrement, static_cast<uint32_t>(slot), "push-index table");
+				Dx12TapSlot(l, static_cast<uint32_t>(slot));
 				if (entry->graphics) {
 					l->cl->SetGraphicsRootDescriptorTable(table.rootIndex, handle);
 				}
@@ -11698,6 +12068,21 @@ namespace rhi {
 			Dx12KeptBake(l, argBufH, argB, "indirect arguments");
 			if (cntRes)
 				Dx12KeptBake(l, cntBufH, dev->resources.get(cntBufH), "indirect count");
+			if (MemoryTapOn()) {
+				MemoryUse arguments;
+				arguments.kind = MemoryUseKind::IndirectArguments;
+				arguments.offset = argOff;
+				arguments.size = argumentBytes;
+				arguments.call = maxCount;
+				Dx12TapUse(l, argBufH, argB, arguments);
+				if (cntRes) {
+					MemoryUse count;
+					count.kind = MemoryUseKind::IndirectCount;
+					count.offset = cntOff;
+					count.size = 4;
+					Dx12TapUse(l, cntBufH, dev->resources.get(cntBufH), count);
+				}
+			}
 			if (Dx12SubmitLogEnabled() && l->indirects.size() < Dx12CommandList::kIndirects) {
 				try {
 					auto& record = l->indirects.emplace_back(Dx12CommandList::IndirectRecord{ argB->res, argB->BufferOffset() + argOff, S->commandBytes, maxCount,
@@ -11804,6 +12189,8 @@ namespace rhi {
 			static thread_local std::vector<D3D12_TEXTURE_BARRIER> initialise;
 			static thread_local std::vector<D3D12_BUFFER_BARRIER>  buf;
 			static thread_local std::vector<D3D12_GLOBAL_BARRIER>  glob;
+			static std::atomic<uint32_t> barrierCalls{ 0 };
+			const uint32_t barrierCall = MemoryTapStreams() ? barrierCalls.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
 			tex.clear();
 			initialise.clear();
 			buf.clear();
@@ -11946,6 +12333,25 @@ namespace rhi {
 					tb.LayoutBefore = discard.LayoutAfter;
 					tb.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
 				}
+				if (MemoryTapStreams()) {
+					// A discard split off for a render target or depth texture comes first: its before scope is the barrier's.
+					const bool split = tb.Flags == D3D12_TEXTURE_BARRIER_FLAG_NONE && !initialise.empty() && initialise.back().pResource == tb.pResource;
+					const auto& first = split ? initialise.back() : tb;
+					MemoryUse use;
+					use.kind = MemoryUseKind::Barrier;
+					use.before = static_cast<uint32_t>(first.LayoutBefore);
+					use.after = static_cast<uint32_t>(tb.LayoutAfter);
+					use.syncBefore = static_cast<uint32_t>(first.SyncBefore);
+					use.syncAfter = static_cast<uint32_t>(tb.SyncAfter);
+					use.call = barrierCall;
+					use.mip = static_cast<uint16_t>(tb.Subresources.IndexOrFirstMipLevel);
+					use.mips = static_cast<uint16_t>(tb.Subresources.NumMipLevels);
+					use.slice = static_cast<uint16_t>(tb.Subresources.FirstArraySlice);
+					use.slices = static_cast<uint16_t>(tb.Subresources.NumArraySlices);
+					use.flags = static_cast<uint8_t>(MemoryUseTexture | (targetFlags ? MemoryUseTarget : 0) |
+						((first.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) || first.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ? MemoryUseDiscard : 0));
+					Dx12TapUse(l, t.texture, T, use);
+				}
 				tex.push_back(tb);
 			}
 
@@ -12009,6 +12415,17 @@ namespace rhi {
 				fullSync(bb);
 				noSyncNoAccess(bb);
 				listTypeScope(bb);
+				if (MemoryTapStreams()) {
+					MemoryUse use;
+					use.kind = MemoryUseKind::Barrier;
+					use.before = static_cast<uint32_t>(bb.AccessBefore);
+					use.after = static_cast<uint32_t>(bb.AccessAfter);
+					use.syncBefore = static_cast<uint32_t>(bb.SyncBefore);
+					use.syncAfter = static_cast<uint32_t>(bb.SyncAfter);
+					use.call = barrierCall;
+					use.flags = static_cast<uint8_t>((bb.AccessBefore == D3D12_BARRIER_ACCESS_NO_ACCESS || bb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON) ? MemoryUseNoAccessBefore : 0);
+					Dx12TapUse(l, br.buffer, B, use);
+				}
 				buf.push_back(bb);
 			}
 
@@ -12623,6 +13040,9 @@ namespace rhi {
 			const auto* p32 = static_cast<const uint32_t*>(data);
 			// The words of a range declared as heap indices (ResourceDescriptorHeap[i]) are noted as slots. Other ranges mix indices with
 			// byte offsets and counts, which would be taken for slots.
+			if (rc->descriptorIndices && impl->csuHeapCpuStart.ptr && MemoryTapStreams())
+				for (uint32_t w = 0; w < num32; ++w)
+					if (p32[w] < impl->csuHeapCapacity && p32[w] > 0) Dx12TapSlot(impl, p32[w]);
 			if (rc->descriptorIndices && impl->csuHeapCpuStart.ptr && Dx12KeptNotes())
 				for (uint32_t w = 0; w < num32; ++w)
 					if (p32[w] < impl->csuHeapCapacity && p32[w] > 0)
@@ -14072,6 +14492,10 @@ namespace rhi {
 		g_dredImpl = nullptr;
 		g_dredReportState.store(0, std::memory_order_release);
 		g_breakCallback = nullptr;
+		// The memory tap stops asking this device for its progress and for readbacks.
+		ClearMemoryProgressSource(this);
+		Dx12Device* tapDevice = this;
+		g_dx12TapDevice.compare_exchange_strong(tapDevice, nullptr, std::memory_order_acq_rel);
 
 		Dx12WaitQueueIdle(*queues.get(gfxHandle));
 		Dx12WaitQueueIdle(*queues.get(compHandle));
@@ -15054,7 +15478,9 @@ namespace rhi {
 			}
 			Dx12LogQueueIndirects(impl, true);
 			// The GPU still runs the stuck work, so the crash markers name the list and the label it stopped after.
-			Dx12DumpCrashMarkers();
+			std::vector<Dx12TapStuck> stuck;
+			Dx12DumpCrashMarkers(&stuck);
+			Dx12TapReport(impl, "stall", false, stuck);
 			return logged;
 		}
 

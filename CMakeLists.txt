@@ -631,6 +631,15 @@ if(BASICRHI_BUILD_TESTS)
             add_test(NAME BasicRHIPipelineCacheSmoke.Vulkan COMMAND BasicRHIPipelineCacheSmoke vulkan)
             add_test(NAME BasicRHIAllocatorPlacementSmoke.Vulkan COMMAND BasicRHIAllocatorPlacementSmoke vulkan)
             add_test(NAME BasicRHIAllocatorDefragmentSmoke.Vulkan COMMAND BasicRHIAllocatorDefragmentSmoke vulkan)
+            # The memory tap: spaces, placements, a kept list's bake set and uses at each submission, and frees.
+            set(_basicrhi_mt_spirv "${CMAKE_CURRENT_BINARY_DIR}/memory_tap_spirv")
+            basicrhi_compile_spirv(OUTPUT "${_basicrhi_mt_spirv}/CSMain.spv" SOURCE "${_basicrhi_pc_source}"
+                ENTRY CSMain PROFILE cs_6_6 DEFINES THREADS=1)
+            add_executable(BasicRHIMemoryTapSmoke tests/MemoryTapSmoke.cpp "${_basicrhi_mt_spirv}/CSMain.spv")
+            target_link_libraries(BasicRHIMemoryTapSmoke PRIVATE BasicRHI::BasicRHI)
+            basicrhi_link_test_host(BasicRHIMemoryTapSmoke)
+            target_compile_definitions(BasicRHIMemoryTapSmoke PRIVATE BASICRHI_MEMORY_TAP_SPIRV_DIR="${_basicrhi_mt_spirv}")
+            add_test(NAME BasicRHIMemoryTapSmoke.Vulkan COMMAND BasicRHIMemoryTapSmoke)
         endif()
         if(BASICRHI_ENABLE_D3D12)
             # The D3D12 shaders are compiled at run time (d3dcompiler).

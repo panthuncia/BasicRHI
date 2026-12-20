@@ -4828,3 +4828,4 @@ namespace rhi {
 	}
 
 }
+#include "rhi_memory_tap.h"
