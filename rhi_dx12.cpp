@@ -2349,8 +2349,8 @@ namespace rhi {
 		// A list submitted again without a reset runs what its recording baked in: the native resources its handles named then, the
 		// render target and depth descriptors it copied, and the heap slots it reads. The graph host's thread notes them while it
 		// records (its inline late lists, the ones ORG keeps). A stall or lost-device report then compares the stuck submission's kept
-		// lists with what happened since each was closed: resources freed, handles naming other resources, resources placed over the
-		// same heap bytes, and slots written again. Nothing is compared at submission, which would change the submission's timing.
+		// lists with what happened since each was closed: resources freed, handles naming other resources, and slots written again.
+		// Nothing is compared at submission, which would change the submission's timing.
 
 		static int Dx12KeptListCheckMode() noexcept {
 			static const int mode = [] {
@@ -3592,7 +3592,8 @@ namespace rhi {
 						pc.binding,
 						pc.num32BitValues,
 						/*rootIndex=*/i,
-						pc.type
+						pc.type,
+						pc.descriptorIndices
 						});
 				}
 			}
@@ -7537,30 +7538,8 @@ namespace rhi {
 							kept.handle.generation, static_cast<const void*>(kept.res), static_cast<const void*>(resource->res.Get()), Dx12KeptResourceName(*resource)));
 						continue;
 					}
-					if (!kept.heap || !kept.size)
-						continue;
-					std::lock_guard lock(check.mutex);
-					// Newest first, down to the last check.
-					for (auto it = check.placements.rbegin(); it != check.placements.rend() && it->seq > lastChecked; ++it) {
-						const auto& placed = *it;
-						if (placed.heap != kept.heap || placed.res == kept.res)
-							continue;
-						if (placed.offset >= kept.offset + kept.size || kept.offset >= placed.offset + placed.size)
-							continue;
-						// Named after the placement (SetName comes later): through the pointer only while no free names it since.
-						std::string placedName = placed.name;
-						bool freedSince = false;
-						for (const auto& freed : check.freed)
-							if (freed.res == placed.res && freed.seq > placed.seq) {
-								freedSince = true;
-								placedName = freed.name;
-							}
-						if (!freedSince)
-							placedName = Dx12KeptName(placed.res);
-						report(std::format("{} of pass '{}': resource '{}' at heap {} [{}, {}) shares bytes with '{}'{} placed at [{}, {}) at event {}", kept.use, pass,
-							Dx12KeptResourceName(*resource), static_cast<const void*>(kept.heap), kept.offset, kept.offset + kept.size, placedName,
-							freedSince ? " (freed since)" : "", placed.offset, placed.offset + placed.size, placed.seq));
-					}
+					// Another resource placed over its bytes is not reported: frame placement shares bytes between resources whose uses do
+					// not overlap in the frame, which this layer cannot see. A resource moved or freed shows above as freed or renamed.
 				}
 				for (const auto& kept : slots) {
 					const char* pass = Dx12LabelName(a_list, kept.label);
@@ -10637,8 +10616,8 @@ namespace rhi {
 		static void Dx12KeptBakeSlot(Dx12CommandList* l, SIZE_T a_cpu, uint32_t a_index, const char* a_use) noexcept {
 			if (!l || !a_cpu || l->keptSlots.size() >= 256 || !Dx12KeptNotes())
 				return;
-			// Root constants are noted for the list's first 256 values only: a list of many draws pushes many plain values. A value that
-			// names no written slot is dropped by the report.
+			// Root constants are noted for the list's first 256 values only: a list of many draws pushes many indices. A value that names
+			// no written slot is dropped by the report.
 			if (std::strcmp(a_use, "root constant") == 0 && ++l->keptRootLookups > 256)
 				return;
 			for (const auto& kept : l->keptSlots)
@@ -12640,6 +12619,12 @@ namespace rhi {
 
 			// Write to requested stages. On DX12, graphics/compute have distinct root constant slots, and raytracing shaders read the compute ones.
 			const auto* p32 = static_cast<const uint32_t*>(data);
+			// The words of a range declared as heap indices (ResourceDescriptorHeap[i]) are noted as slots. Other ranges mix indices with
+			// byte offsets and counts, which would be taken for slots.
+			if (rc->descriptorIndices && impl->csuHeapCpuStart.ptr && Dx12KeptNotes())
+				for (uint32_t w = 0; w < num32; ++w)
+					if (p32[w] < impl->csuHeapCapacity && p32[w] > 0)
+						Dx12KeptBakeSlot(impl, impl->csuHeapCpuStart.ptr + SIZE_T(p32[w]) * impl->csuHeapIncrement, p32[w], "root constant");
 			if (rc->type == PushConstantRangeType::RootConstants32) {
 				const bool compute = static_cast<uint32_t>(stages) & (static_cast<uint32_t>(ShaderStage::Compute) | static_cast<uint32_t>(ShaderStage::AllRayTracing));
 				const bool graphics = static_cast<uint32_t>(stages) & static_cast<uint32_t>(ShaderStage::AllGraphics);
@@ -12660,11 +12645,6 @@ namespace rhi {
 				}
 				std::memcpy(found->values.data() + dstOffset32, p32, static_cast<size_t>(num32) * sizeof(uint32_t));
 				found->written |= (num32 >= 64 ? ~0ull : ((1ull << num32) - 1ull)) << dstOffset32;
-				// A root constant may be a bindless heap index (ResourceDescriptorHeap[i]): any value inside the heap is noted as a slot.
-				if (impl->csuHeapCpuStart.ptr && Dx12KeptNotes())
-					for (uint32_t w = 0; w < num32; ++w)
-						if (p32[w] < impl->csuHeapCapacity && p32[w] > 0)
-							Dx12KeptBakeSlot(impl, impl->csuHeapCpuStart.ptr + SIZE_T(p32[w]) * impl->csuHeapIncrement, p32[w], "root constant");
 				found->graphics = found->graphics || graphics;
 				found->compute = found->compute || compute;
 				Dx12SetPushIndexTables(impl, rc->rootIndex, dstOffset32, num32);

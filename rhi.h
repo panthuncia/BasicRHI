@@ -789,6 +789,9 @@ namespace rhi {
 		uint32_t set = 0;            // maps to RegisterSpace on DX12 (ignored on Vulkan)
 		uint32_t binding = 0;        // maps to ShaderRegister on DX12 (ignored on Vulkan)
 		PushConstantRangeType type = PushConstantRangeType::RootConstants32;
+		// Every word is a CBV/SRV/UAV heap index or zero. Only the D3D12 kept list check (BASICRHI_KEPT_LIST_CHECK) reads it: it notes
+		// the heap slots of these words alone, because a range that mixes indices with other data (byte offsets, counts) cannot be told apart.
+		bool descriptorIndices = false;
 	};
 
 	struct StaticSamplerDesc {

@@ -104,7 +104,7 @@ namespace rhi {
 		std::shared_ptr<Dx12HeapSpan> span;  // the heap's shared buffers, for a packed buffer
 		std::string name;  // a packed buffer's name: the shared buffer cannot carry it
 		// Where a placed or packed resource sits: its heap and byte range (null heap for a committed one). The kept list check
-		// (BASICRHI_KEPT_LIST_CHECK) compares it with the resources placed later.
+		// (BASICRHI_KEPT_LIST_CHECK) names it in its report.
 		ID3D12Heap* placedHeap = nullptr;
 		uint64_t placedOffset = 0, placedSize = 0;
 
@@ -192,6 +192,7 @@ namespace rhi {
 			uint32_t num32;      // max 32-bit values in this range
 			uint32_t rootIndex;  // root parameter index in this RS
 			PushConstantRangeType type = PushConstantRangeType::RootConstants32;
+			bool descriptorIndices = false;  // PushConstantRangeDesc::descriptorIndices
 		};
 		std::vector<RootConstParam> rcParams;
 		// A LayoutRangeSource::PushIndex range: a root descriptor table after the root constants, set from a pushed heap slot.
