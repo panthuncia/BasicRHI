@@ -1381,13 +1381,43 @@ namespace rhi {
 			selectedFamilies.clear();
 			selectedQueueFamilies.fill(kVkInvalidQueueFamily);
 
+			// Each device the loader listed, with why it was passed over. Logged only when no device is chosen, so a user
+			// report names the cause: a device missing from the loader's list (a driver not registered, or an implicit
+			// layer hiding it) looks different from one listed under another LUID or without a graphics queue.
+			std::vector<std::string> candidates;
+			const auto reportNoDevice = [&](std::string_view a_why) {
+				spdlog::error("CreateVulkanDevice: no Vulkan device was chosen: {}.", a_why);
+				if (deviceCreateInfo.requireAdapterLuid)
+					spdlog::error("CreateVulkanDevice: the game's adapter has LUID {:#018x}.", deviceCreateInfo.adapterLuid);
+				for (const auto& line : candidates)
+					spdlog::error("CreateVulkanDevice:   {}", line);
+				uint32_t layerCount = 0;
+				if (vkEnumerateInstanceLayerProperties && vkEnumerateInstanceLayerProperties(&layerCount, nullptr) == VK_SUCCESS) {
+					std::vector<VkLayerProperties> layers(layerCount);
+					if (layerCount && vkEnumerateInstanceLayerProperties(&layerCount, layers.data()) == VK_SUCCESS) {
+						// Implicit layers load into every instance and can filter the device list; AMD's switchable
+						// graphics layer hides other vendors' GPUs on some systems with an AMD iGPU.
+						std::string names;
+						for (const auto& layer : layers)
+							names += std::format("{}{}", names.empty() ? "" : ", ", layer.layerName);
+						spdlog::error("CreateVulkanDevice: the loader knows {} layer(s): {}.", layerCount, names);
+					}
+				}
+			};
+
 			uint32_t physicalDeviceCount = 0;
-			if (vkEnumeratePhysicalDevices(instance, &physicalDeviceCount, nullptr) != VK_SUCCESS || physicalDeviceCount == 0) {
+			const VkResult countResult = vkEnumeratePhysicalDevices(instance, &physicalDeviceCount, nullptr);
+			if (countResult != VK_SUCCESS || physicalDeviceCount == 0) {
+				reportNoDevice(countResult != VK_SUCCESS ?
+								   std::format("vkEnumeratePhysicalDevices failed with VkResult {}", static_cast<int>(countResult)) :
+								   std::string("the Vulkan loader lists no devices (no driver is registered for Vulkan, or a layer hid them)"));
 				return false;
 			}
 
 			std::vector<VkPhysicalDevice> physicalDevices(physicalDeviceCount);
-			if (vkEnumeratePhysicalDevices(instance, &physicalDeviceCount, physicalDevices.data()) != VK_SUCCESS) {
+			const VkResult listResult = vkEnumeratePhysicalDevices(instance, &physicalDeviceCount, physicalDevices.data());
+			if (listResult != VK_SUCCESS) {
+				reportNoDevice(std::format("vkEnumeratePhysicalDevices failed with VkResult {}", static_cast<int>(listResult)));
 				return false;
 			}
 
@@ -1396,18 +1426,31 @@ namespace rhi {
 				VkPhysicalDevice candidate = physicalDevices[deviceIndex];
 				VkPhysicalDeviceProperties properties{};
 				vkGetPhysicalDeviceProperties(candidate, &properties);
+				VkPhysicalDeviceIDProperties ids{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+				VkPhysicalDeviceProperties2 properties2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+				properties2.pNext = &ids;
+				if (vkGetPhysicalDeviceProperties2)
+					vkGetPhysicalDeviceProperties2(candidate, &properties2);
+				uint64_t candidateLuid = 0;
+				static_assert(VK_LUID_SIZE == sizeof(candidateLuid));
+				std::memcpy(&candidateLuid, ids.deviceLUID, sizeof(candidateLuid));
+				const auto skip = [&](std::string_view a_why) {
+					candidates.push_back(std::format("device {}: {} (vendor {:#06x}, device {:#06x}, driver {:#x}, LUID {}): {}", deviceIndex,
+						properties.deviceName, properties.vendorID, properties.deviceID, properties.driverVersion,
+						ids.deviceLUIDValid ? std::format("{:#018x}", candidateLuid) : std::string("none"), a_why));
+				};
 				if (deviceCreateInfo.requireAdapterLuid) {
 #ifdef _WIN32
-					VkPhysicalDeviceIDProperties ids{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
-					VkPhysicalDeviceProperties2 properties2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-					properties2.pNext = &ids;
-					vkGetPhysicalDeviceProperties2(candidate, &properties2);
-					uint64_t candidateLuid = 0;
-					if (!ids.deviceLUIDValid) continue;
-					static_assert(VK_LUID_SIZE == sizeof(candidateLuid));
-					std::memcpy(&candidateLuid, ids.deviceLUID, sizeof(candidateLuid));
-					if (candidateLuid != deviceCreateInfo.adapterLuid) continue;
+					if (!ids.deviceLUIDValid) {
+						skip("skipped, it reports no LUID");
+						continue;
+					}
+					if (candidateLuid != deviceCreateInfo.adapterLuid) {
+						skip("skipped, not the game's adapter");
+						continue;
+					}
 #else
+					skip("skipped, adapter LUIDs are only matched on Windows");
 					continue;
 #endif
 				}
@@ -1415,6 +1458,7 @@ namespace rhi {
 				uint32_t familyCount = 0;
 				vkGetPhysicalDeviceQueueFamilyProperties(candidate, &familyCount, nullptr);
 				if (familyCount == 0) {
+					skip("skipped, it has no queue families");
 					continue;
 				}
 
@@ -1423,6 +1467,7 @@ namespace rhi {
 
 				const uint32_t graphicsFamily = VkFindQueueFamily(families, VK_QUEUE_GRAPHICS_BIT, 0);
 				if (graphicsFamily == kVkInvalidQueueFamily) {
+					skip("skipped, it has no graphics queue");
 					continue;
 				}
 
@@ -1446,6 +1491,7 @@ namespace rhi {
 				}
 
 				const int rank = VkDeviceTypeRank(properties.deviceType);
+				skip("usable");
 				if (rank >= bestRank) {
 					continue;
 				}
@@ -1459,7 +1505,13 @@ namespace rhi {
 				selectedQueueFamilies = { graphicsFamily, computeFamily, copyFamily };
 			}
 
-			return selectedDevice != VK_NULL_HANDLE;
+			if (selectedDevice == VK_NULL_HANDLE) {
+				reportNoDevice(deviceCreateInfo.requireAdapterLuid ?
+								   std::format("none of the loader's {} device(s) is the game's adapter with a graphics queue", physicalDeviceCount) :
+								   std::format("none of the loader's {} device(s) has a graphics queue", physicalDeviceCount));
+				return false;
+			}
+			return true;
 		}
 
 		static QueueHandle VkPrimaryQueueHandleForKind(const VulkanDevice* impl, QueueKind kind) noexcept {
