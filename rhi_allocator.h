@@ -367,6 +367,9 @@ namespace rhi::ma
         AllocationOwnerScope& operator=(const AllocationOwnerScope&) = delete;
     };
 
+    /** How many empty blocks a block vector keeps when PoolDesc does not say: the default pools' count. */
+    inline constexpr uint32_t kDefaultKeptEmptyBlocks = 4;
+
     struct PoolDesc
     {
         PoolFlags flags = PoolFlagsNone;
@@ -383,6 +386,10 @@ namespace rhi::ma
         // Optional backend-specific fields (kept generic).
         void* protectedSession = nullptr;
         ResidencyPriority residencyPriority = ResidencyPriorityNormal;
+
+        /** Empty blocks the pool keeps for its next allocations, against making and freeing blocks in turn. They go under
+        budget pressure, and with Allocator::ReleaseEmptyBlocks. 0 frees a block as soon as it is empty. */
+        uint32_t keptEmptyBlocks = kDefaultKeptEmptyBlocks;
 
         const char* debugName = nullptr;
     };
