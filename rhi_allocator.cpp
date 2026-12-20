@@ -5527,7 +5527,8 @@ Synchronized internally with a mutex.
             UINT32 algorithm,
             bool denyMsaaTextures,
             //ID3D12ProtectedResourceSession* pProtectedSession,
-            ResidencyPriority residencyPriority);
+            ResidencyPriority residencyPriority,
+            size_t keptEmptyBlocks = kDefaultKeptEmptyBlocks);
         ~BlockVector();
         [[nodiscard]] ResidencyPriority GetResidencyPriority() const { return m_ResidencyPriority; }
 
@@ -5593,10 +5594,10 @@ Synchronized internally with a mutex.
         const bool m_DenyMsaaTextures;
         //ID3D12ProtectedResourceSession* const m_ProtectedSession;
         const ResidencyPriority m_ResidencyPriority;
-        /* Up to kKeptEmptyBlocks blocks stay when they become empty, a hysteresis against making and freeing
+        /* Up to m_KeptEmptyBlocks blocks stay when they become empty, a hysteresis against making and freeing
         blocks as streaming allocations come and go: freeing device memory stalls command recording on other threads.
         Under budget pressure they go (Free, ReleaseEmptyBlocks). */
-        static constexpr size_t kKeptEmptyBlocks = 4;
+        const size_t m_KeptEmptyBlocks;
         D3D12MA_RW_MUTEX m_Mutex;
         // Incrementally sorted by sumFreeSize, ascending.
         Vector<NormalBlock*> m_Blocks;
@@ -8049,7 +8050,8 @@ Synchronized internally with a mutex.
         UINT32 algorithm,
         bool denyMsaaTextures,
         //ID3D12ProtectedResourceSession* pProtectedSession,
-        ResidencyPriority residencyPriority)
+        ResidencyPriority residencyPriority,
+        size_t keptEmptyBlocks)
         : m_hAllocator(hAllocator),
         m_HeapProps(heapProps),
         m_HeapFlags(heapFlags),
@@ -8062,6 +8064,7 @@ Synchronized internally with a mutex.
         m_DenyMsaaTextures(denyMsaaTextures),
         //m_ProtectedSession(pProtectedSession),
         m_ResidencyPriority(residencyPriority),
+        m_KeptEmptyBlocks(keptEmptyBlocks),
         m_Blocks(hAllocator->GetAllocs()),
         m_NextBlockId(0) {
     }
@@ -8169,7 +8172,7 @@ Synchronized internally with a mutex.
                     for (const NormalBlock* const pOther : m_Blocks)
                         if (pOther != pBlock && pOther->m_pMetadata->IsEmpty())
                             ++keptEmpty;
-                if ((keptEmpty >= kKeptEmptyBlocks || budgetExceeded || draining) &&
+                if ((keptEmpty >= m_KeptEmptyBlocks || budgetExceeded || draining) &&
                     blockCount > m_MinBlockCount && pBlock->m_OpenMoves == 0)
                 {
                     pBlockToDelete = pBlock;
@@ -9431,7 +9434,8 @@ Synchronized internally with a mutex.
             (desc.flags & PoolFlagsAlgorithmMask) != 0,
             (desc.flags & PoolFlagsMsaaTexturesAlwaysCommitted) != 0,
             //desc.pProtectedSession,
-            desc.residencyPriority);
+            desc.residencyPriority,
+            desc.keptEmptyBlocks);
     }
 
     PoolPimpl::~PoolPimpl()
