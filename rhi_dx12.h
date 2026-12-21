@@ -386,6 +386,11 @@ namespace rhi {
 		uint64_t lastSubmitValue = 0;
 		int lastSubmitQueueKind = -1;
 		uint64_t submitCount = 0;
+		// What Dx12StartsNewCall compares: this recording's number, whether it was submitted already, and the number of the recording
+		// it ran behind in its last ExecuteCommandLists call (0: it began the call).
+		uint64_t recording = 0;
+		bool executed = false;
+		uint64_t ranBehind = 0;
 		// BASICRHI_KEPT_LIST_CHECK: what the recording baked in, checked each time the list is submitted again without a reset.
 		struct KeptResource {
 			ResourceHandle handle{};
@@ -952,6 +957,8 @@ namespace rhi {
 		// so packed buffers written on two queues read as one resource in flight on both, and a real hazard on one buffer
 		// could not be told from its neighbours' (BF-14). With it on, each buffer keeps a resource of its own.
 		bool packSmallBuffers = true;
+		// Whether queues split their ExecuteCommandLists calls (Dx12StartsNewCall). On NVIDIA's driver only.
+		bool splitMovedLists = false;
 		ComPtr<IDXGIAdapter4>  adapter;
 		// DeviceCreateInfo::enableDebugLabels on an AMD driver: debug labels also go here, where RGP reads them.
 		ComPtr<Dx12AmdExtDevice1> amdMarkers;

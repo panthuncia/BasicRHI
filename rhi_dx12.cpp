@@ -7608,6 +7608,22 @@ namespace rhi {
 				"it was closed", a_queue, a_list.debugName, a_list.submitsSinceReset, a_list.keptResources.size(), a_list.keptSlots.size(), changes);
 		}
 
+		/**
+		 * @brief Whether a list has to begin an ExecuteCommandLists call of its own instead of following the recording a_behind in one,
+		 * and notes what it runs behind.
+		 *
+		 * D3D12 lets a closed list run again in any call. NVIDIA's driver (seen on 621.47) stops the queue for good when such a list
+		 * runs in one call with other lists behind another list than the last time, once the driver has swapped a pipeline for a version
+		 * it recompiled in the background (ID3D12Device6::SetBackgroundProcessingMode). The queue then waits at the first command of the
+		 * list, with the GPU idle and no device removal. So a list that ran before stays in the call only behind the same recording.
+		 */
+		static bool Dx12StartsNewCall(Dx12CommandList& a_list, uint64_t a_behind) noexcept {
+			const bool begins = a_list.executed && a_list.ranBehind != a_behind;
+			a_list.executed = true;
+			a_list.ranBehind = begins ? 0 : a_behind;
+			return begins;
+		}
+
 		static Result q_submit(Queue* q, Span<CommandList> lists, const SubmitDesc& s) noexcept {
 			auto* qs = dx12_detail::QState(q);
 			auto* dev = qs->dev;
@@ -7724,7 +7740,19 @@ namespace rhi {
 				}
 				Dx12StampCrashMarkerSubmit(lists, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
 				Dx12TapSubmit(dev, lists, q->GetKind(), *qs);
-				qs->pNativeQueue->ExecuteCommandLists(static_cast<uint32_t>(native.size()), native.data());
+				uint32_t first = 0;
+				if (dev->splitMovedLists && q->GetKind() != QueueKind::Copy) {
+					uint64_t behind = 0;
+					for (uint32_t i = 0; i < lists.size; ++i) {
+						auto& list = *dx12_detail::CL(&lists.data[i]);
+						if (Dx12StartsNewCall(list, behind) && i > first) {
+							qs->pNativeQueue->ExecuteCommandLists(i - first, native.data() + first);
+							first = i;
+						}
+						behind = list.recording;
+					}
+				}
+				qs->pNativeQueue->ExecuteCommandLists(static_cast<uint32_t>(native.size()) - first, native.data() + first);
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 				for (auto& L : lists) {
 					Dx12EmitSubmittedTracyGpuZones(*dx12_detail::CL(&L));
@@ -10680,6 +10708,10 @@ namespace rhi {
 		/** @brief Forgets the commands and labels of the last recording: the list starts recording again. */
 		static void Dx12ResetDiagnostics(Dx12CommandList& l) noexcept {
 			Dx12TapReset(l);
+			static std::atomic<uint64_t> recordings{ 0 };
+			l.recording = recordings.fetch_add(1, std::memory_order_relaxed) + 1;
+			l.executed = false;
+			l.ranBehind = 0;
 			l.recordedCount = 0;
 			l.labels.clear();
 			l.openLabels.clear();
@@ -14685,6 +14717,12 @@ namespace rhi {
 			adapterDesc.DeviceId,
 			static_cast<unsigned long long>(adapterDesc.DedicatedVideoMemory / (1024ull * 1024ull)),
 			adapterDesc.Flags);
+		{
+			// BASICRHI_DX12_SPLIT_CALLS: 1 or 0 for any vendor's driver, to see whether a driver still needs the split.
+			const char* split = std::getenv("BASICRHI_DX12_SPLIT_CALLS");
+			constexpr UINT kNvidia = 0x10DE;
+			impl->splitMovedLists = split && *split ? *split == '1' : adapterDesc.VendorId == kNvidia;
+		}
 
 		bool reshapeWrappedDevice = false;
 	#if BASICRHI_ENABLE_RESHAPE
