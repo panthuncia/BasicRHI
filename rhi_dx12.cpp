@@ -14878,6 +14878,16 @@ namespace rhi {
 		if (ci.enableDebug) {
 			EnableDebug(impl->pNativeDevice.Get());
 		}
+		// BASICRHI_DX12_BACKGROUND_WORK=0: the driver neither profiles pipelines nor recompiles them on idle CPU cores, to tell whether a
+		// fault that needs a quiet CPU comes from that. Windows allows it only in developer mode.
+		if (const char* background = std::getenv("BASICRHI_DX12_BACKGROUND_WORK"); background && *background == '0') {
+			ComPtr<ID3D12Device6> device6;
+			HRESULT hr = impl->pNativeDevice.As(&device6);
+			if (SUCCEEDED(hr))
+				hr = device6->SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM,
+					D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS, nullptr, nullptr);
+			spdlog::info("DX12 device setup: background pipeline work off: HRESULT 0x{:08X}", static_cast<unsigned>(hr));
+		}
 		impl->packSmallBuffers = ci.smallBufferPacking == DeviceCreateInfo::SmallBufferPacking::Forced ||
 			(ci.smallBufferPacking == DeviceCreateInfo::SmallBufferPacking::Default && !ci.enableDebug);
 
