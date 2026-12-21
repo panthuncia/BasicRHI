@@ -815,6 +815,12 @@ namespace rhi {
 		// acceleration structures.
 		bool uniformBuffers = false;
 		bool accelerationStructures = false;
+		// Acceleration structures are not in the mutable list: a heap slot holds a storage buffer descriptor over an 8-byte cell with the
+		// structure's device address, and lowered shaders convert the address (LoweringTarget::accelerationStructuresByAddress).
+		bool accelerationStructuresByAddress = false;
+		// The cells, one per distinct address, kept until the device goes. Under descriptorViewsMutex.
+		std::unordered_map<VkDeviceAddress, VkDeviceAddress> accelerationStructureCells;
+		std::vector<VulkanCommandList::EmulatedRootConstantScratchPage> accelerationStructureCellPages;
 		// Fragment modules that read the resource heap get a dead storage buffer read (LoweringTarget::fragmentHeapStorageUse), for
 		// AMD's GCN legacy driver.
 		bool fragmentHeapStorageUse = false;

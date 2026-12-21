@@ -104,7 +104,7 @@ struct MeshShaderFeatureInfo {
 };
 
 struct RayTracingFeatureInfo {
-    FeatureInfoHeader header{ FeatureInfoStructType::RayTracing, nullptr, sizeof(RayTracingFeatureInfo), 3 };
+    FeatureInfoHeader header{ FeatureInfoStructType::RayTracing, nullptr, sizeof(RayTracingFeatureInfo), 4 };
 
     bool pipeline = false;   // RT pipeline + shader tables (DXR pipeline / VK ray_tracing_pipeline)
     bool rayQuery = false;   // inline ray queries (DXR 1.1-ish / VK ray_query)
@@ -163,6 +163,11 @@ struct RayTracingFeatureInfo {
     uint64_t clusterTemplateAlignment = 0;
     uint64_t clusterBottomLevelAlignment = 0;
     uint64_t clusterTemplateBoundsAlignment = 0;
+
+    // (structVersion 4) A shader can read an acceleration structure from the resource descriptor heap: CreateShaderResourceView takes
+    // SrvDim::AccelerationStruct. Not every Vulkan driver that has ray queries can hold one in the heap's binding model.
+    // It says nothing about partitioned structures.
+    bool accelerationStructureViews = false;
 
     [[nodiscard]] constexpr RayTracingLevel Level() const noexcept {
         if (!pipeline) return RayTracingLevel::None;

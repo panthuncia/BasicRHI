@@ -3972,6 +3972,8 @@ namespace rhi {
 					out->clusterTemplateAlignment = hasRayTracing20 ? D3D12_RAYTRACING_CLUSTER_TEMPLATE_BYTE_ALIGNMENT : 0;
 					out->clusterBottomLevelAlignment = hasRayTracing20 ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT : 0;
 					out->clusterTemplateBoundsAlignment = hasRayTracing20 ? D3D12_RAYTRACING_CLUSTER_TEMPLATE_BOUNDS_BYTE_ALIGNMENT : 0;
+					if (h->structVersion >= 4)
+						out->accelerationStructureViews = hasRayTracing11;
 				} break;
 
 				case FeatureInfoStructType::ShadingRate: {

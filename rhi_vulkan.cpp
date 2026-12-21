@@ -2462,32 +2462,11 @@ namespace rhi {
 			page = {};
 		}
 
-		static bool VkEnsureEmulatedRootConstantScratchPage(VulkanDevice* impl, VulkanCommandList& commandListState, uint32_t minSize) noexcept {
-			if (!impl || impl->device == VK_NULL_HANDLE || !impl->bufferDeviceAddressEnabled || minSize == 0) {
-				return false;
-			}
-			const uint64_t alignment = VkEmulatedRootConstantAlignment(impl);
-			// A page another list gave back at its reset: the smallest that holds the data. It starts at offset 0, which is aligned.
-			{
-				std::scoped_lock poolLock(impl->scratchPoolMutex);
-				auto& pool = impl->scratchPool;
-				const uint64_t needed = VkAlignUp(minSize, alignment);
-				auto best = pool.end();
-				for (auto it = pool.begin(); it != pool.end(); ++it)
-					if (it->page.capacity >= needed && (best == pool.end() || it->page.capacity < best->page.capacity)) best = it;
-				if (best != pool.end()) {
-					auto page = best->page;
-					impl->scratchPoolBytes -= page.capacity;
-					*best = pool.back();
-					pool.pop_back();
-					page.cursor = 0;
-					commandListState.emulatedRootConstantScratchPages.push_back(page);
-					return true;
-				}
-			}
+		// A mapped, host-coherent buffer with a device address, for data the CPU writes and shaders read
+		// (VkDestroyEmulatedRootConstantScratchPage frees it).
+		static bool VkCreateHostAddressPage(VulkanDevice* impl, uint64_t capacity64, VkBufferUsageFlags usage,
+			VulkanCommandList::EmulatedRootConstantScratchPage& page) noexcept {
 			std::scoped_lock memoryLifetimeLock(impl->deviceMemoryMutex);
-
-			const uint64_t capacity64 = (std::max<uint64_t>)(VkAlignUp(minSize, alignment), 64ull * 1024ull);
 			if (capacity64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
 				return false;
 			}
@@ -2495,7 +2474,7 @@ namespace rhi {
 			VkBufferCreateInfo createInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 			createInfo.flags = VkBufferDeviceAddressCreateFlags(impl);
 			createInfo.size = capacity64;
-			createInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+			createInfo.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 			createInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
 			VkBuffer buffer = VK_NULL_HANDLE;
@@ -2554,7 +2533,7 @@ namespace rhi {
 				return false;
 			}
 
-			VulkanCommandList::EmulatedRootConstantScratchPage page{};
+			page = {};
 			page.buffer = buffer;
 			page.memory = memory;
 			page.mappedData = mappedData;
@@ -2563,6 +2542,37 @@ namespace rhi {
 			page.cursor = 0;
 			g_scratchPages.fetch_add(1, std::memory_order_relaxed);
 			g_scratchBytes.fetch_add(page.capacity, std::memory_order_relaxed);
+			return true;
+		}
+
+		static bool VkEnsureEmulatedRootConstantScratchPage(VulkanDevice* impl, VulkanCommandList& commandListState, uint32_t minSize) noexcept {
+			if (!impl || impl->device == VK_NULL_HANDLE || !impl->bufferDeviceAddressEnabled || minSize == 0) {
+				return false;
+			}
+			const uint64_t alignment = VkEmulatedRootConstantAlignment(impl);
+			// A page another list gave back at its reset: the smallest that holds the data. It starts at offset 0, which is aligned.
+			{
+				std::scoped_lock poolLock(impl->scratchPoolMutex);
+				auto& pool = impl->scratchPool;
+				const uint64_t needed = VkAlignUp(minSize, alignment);
+				auto best = pool.end();
+				for (auto it = pool.begin(); it != pool.end(); ++it)
+					if (it->page.capacity >= needed && (best == pool.end() || it->page.capacity < best->page.capacity)) best = it;
+				if (best != pool.end()) {
+					auto page = best->page;
+					impl->scratchPoolBytes -= page.capacity;
+					*best = pool.back();
+					pool.pop_back();
+					page.cursor = 0;
+					commandListState.emulatedRootConstantScratchPages.push_back(page);
+					return true;
+				}
+			}
+			VulkanCommandList::EmulatedRootConstantScratchPage page{};
+			if (!VkCreateHostAddressPage(impl, (std::max<uint64_t>)(VkAlignUp(minSize, alignment), 64ull * 1024ull),
+					VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, page)) {
+				return false;
+			}
 			commandListState.emulatedRootConstantScratchPages.push_back(std::move(page));
 			return true;
 		}
@@ -2896,6 +2906,31 @@ namespace rhi {
 			std::memset(slotAddress, 0, static_cast<size_t>(heap.descriptorStride));
 			vkGetDescriptorEXT(impl->device, &info, dataSize, slotAddress);
 			return Result::Ok;
+		}
+
+		// Descriptor-buffer model, accelerationStructuresByAddress: the device address of an 8-byte cell that holds `accelerationStructure`'s
+		// address, 0 if it cannot be made. A cell's content never changes, so a descriptor over it stays valid for as long as the device.
+		// Under descriptorViewsMutex.
+		static VkDeviceAddress VkAccelerationStructureAddressCell(VulkanDevice* impl, VkDeviceAddress accelerationStructure) noexcept {
+			auto& cells = impl->descriptorBuffer.accelerationStructureCells;
+			if (const auto found = cells.find(accelerationStructure); found != cells.end()) {
+				return found->second;
+			}
+			auto& pages = impl->descriptorBuffer.accelerationStructureCellPages;
+			const uint32_t step = static_cast<uint32_t>((std::max<VkDeviceSize>)(sizeof(VkDeviceAddress), impl->physicalDeviceProperties.limits.minStorageBufferOffsetAlignment));
+			if (pages.empty() || pages.back().cursor + step > pages.back().capacity) {
+				VulkanCommandList::EmulatedRootConstantScratchPage page{};
+				if (!VkCreateHostAddressPage(impl, 64ull * 1024ull, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, page)) {
+					return 0;
+				}
+				pages.push_back(page);
+			}
+			auto& page = pages.back();
+			std::memcpy(static_cast<std::byte*>(page.mappedData) + page.cursor, &accelerationStructure, sizeof(accelerationStructure));
+			const VkDeviceAddress cell = page.deviceAddress + page.cursor;
+			page.cursor += step;
+			cells.emplace(accelerationStructure, cell);
+			return cell;
 		}
 
 		// ---- Buffer view refs (rhi_shader_abi.h) ----
@@ -12446,6 +12481,7 @@ namespace rhi {
 			target.cbvAsStorageBuffer = !impl->descriptorBuffer.uniformBuffers;
 			// The driver's fragment-stage heap workaround (VkEvaluateBindingModels): one mutable binding only, so not the sets model.
 			target.fragmentHeapStorageUse = impl->descriptorBuffer.fragmentHeapStorageUse;
+			target.accelerationStructuresByAddress = impl->descriptorBuffer.accelerationStructuresByAddress;
 			// Descriptor-sets model: one binding per kind in set 0 (VulkanDescriptorSetsModel::kBinding). Uniform buffers have no
 			// binding there, so theirs (6) is past the last.
 			if (VkDescriptorSetsModel(impl)) {
@@ -12486,6 +12522,7 @@ namespace rhi {
 			hash.Add(target.staticSamplerElements.data(), target.staticSamplerElements.size_bytes());
 			hash.AddValue(target.perType); hash.AddValue(target.kindBindings); hash.AddValue(target.cbvAsStorageBuffer);
 			hash.AddValue(target.fragmentHeapStorageUse);
+			hash.AddValue(target.accelerationStructuresByAddress);
 		}
 
 		template<class Hasher>
@@ -16307,6 +16344,12 @@ namespace rhi {
 #else
 					out->maxPartitionCount = 0;
 #endif
+					if (header->structVersion >= 4) {
+						// The descriptor-sets model keeps its answer in the same flag.
+						const auto& model = impl->descriptorBuffer;
+						out->accelerationStructureViews = impl->accelerationStructureEnabled && VkBindlessModel(impl) &&
+							(!VkUniversalLayoutModel(impl) || model.accelerationStructures || model.accelerationStructuresByAddress);
+					}
 				} break;
 
 				case FeatureInfoStructType::ShadingRate: {
@@ -17321,9 +17364,11 @@ namespace rhi {
 				}
 
 				if (VkUniversalLayoutModel(impl)) {
-					// The descriptor-buffer model writes acceleration structures by address, when the resource heap's mutable list
-					// holds them (VulkanDescriptorBufferModel::accelerationStructures); partitioned ones have no descriptor-buffer form.
-					if (desc.accel.partitioned || !impl->descriptorBuffer.accelerationStructures) {
+					// The descriptor-buffer model writes acceleration structures by address: their own descriptor where the resource heap's
+					// mutable list holds them (VulkanDescriptorBufferModel::accelerationStructures), else a storage buffer descriptor over a
+					// cell with the address (accelerationStructuresByAddress). Partitioned ones have no descriptor-buffer form.
+					const bool byAddress = impl->descriptorBuffer.accelerationStructuresByAddress;
+					if (desc.accel.partitioned || (!impl->descriptorBuffer.accelerationStructures && !byAddress)) {
 						spdlog::error("Vulkan descriptor-buffer model: {} acceleration structure descriptors are not supported on this device",
 							desc.accel.partitioned ? "partitioned" : "heap");
 						RHI_FAIL(Result::Unsupported);
@@ -17335,6 +17380,16 @@ namespace rhi {
 					VkDescriptorGetInfoEXT getInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT };
 					getInfo.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 					getInfo.data.accelerationStructure = accelerationStructureAddress;
+					VkDescriptorAddressInfoEXT cellInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT };
+					if (byAddress) {
+						cellInfo.address = VkAccelerationStructureAddressCell(impl, accelerationStructureAddress);
+						cellInfo.range = sizeof(VkDeviceAddress);
+						if (cellInfo.address == 0) {
+							RHI_FAIL(Result::OutOfMemory);
+						}
+						getInfo.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+						getInfo.data.pStorageBuffer = &cellInfo;
+					}
 					// Descriptor sets name the acceleration structure object: one given only by address has no descriptor there.
 					VkSetsDescriptorSource source{};
 					if (const VulkanAccelerationStructure* accelerationStructure = VkAccelerationStructureState(impl, desc.accel.accelerationStructure)) {
@@ -20284,7 +20339,7 @@ namespace rhi {
 				evaluation.accelerationStructures = (std::min)(perStage, perSet) >= wanted;
 				checks.push_back(std::format("{}: acceleration structures in the resource heap: maxPerStageDescriptorAccelerationStructures {} and "
 					"maxDescriptorSetAccelerationStructures {} >= {}: {}", kBuffer, perStage, perSet, wanted,
-					evaluation.accelerationStructures ? "yes" : "no, acceleration structure SRVs are unsupported"));
+					evaluation.accelerationStructures ? "yes" : "no, shaders read their addresses"));
 				if (evaluation.accelerationStructures) {
 					resourceDescriptorSize = (std::max)(resourceDescriptorSize, static_cast<uint64_t>(bufferProperties.accelerationStructureDescriptorSize));
 				}
@@ -20503,7 +20558,10 @@ namespace rhi {
 			}
 			if (model.resourceSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(impl->device, model.resourceSetLayout, nullptr);
 			if (model.samplerSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(impl->device, model.samplerSetLayout, nullptr);
+			for (auto& page : model.accelerationStructureCellPages) VkDestroyEmulatedRootConstantScratchPage(impl, page);
 		}
+		model.accelerationStructureCellPages.clear();
+		model.accelerationStructureCells.clear();
 		model.samplerCache.clear();
 		model.samplerCacheKeys.clear();
 		impl->descriptorSets.boundUniformLayouts.clear();
@@ -20573,19 +20631,24 @@ namespace rhi {
 		};
 		// Some drivers reject a type in the mutable list at any count, which the evaluation cannot see without a device. AMD's
 		// Windows driver rejects acceleration structures there (as their own binding they are fine). Such a list fails even at
-		// the minimum count: acceleration structures then leave the list, and their SRVs are unsupported.
+		// the minimum count: acceleration structures then leave the list and shaders read their addresses instead
+		// (accelerationStructuresByAddress). BASICRHI_VK_ACCELERATION_STRUCTURE_ADDRESSES=1 does the same on any device.
 		uint32_t maxVariable = 0;
+		if (const char* forced = std::getenv("BASICRHI_VK_ACCELERATION_STRUCTURE_ADDRESSES"); model.accelerationStructures && forced && std::strcmp(forced, "1") == 0) {
+			mutableTypes.pop_back();
+			model.accelerationStructures = false;
+		}
 		if (model.accelerationStructures &&
 			!layoutSupport(mutableTypes, VK_DESCRIPTOR_TYPE_MUTABLE_EXT, requirements.heapCapacities.minResources, maxVariable)) {
 			mutableTypes.pop_back();
 			if (layoutSupport(mutableTypes, VK_DESCRIPTOR_TYPE_MUTABLE_EXT, requirements.heapCapacities.minResources, maxVariable)) {
-				spdlog::warn("{}: the device does not support acceleration structures in a mutable descriptor list; acceleration structure "
-					"SRVs are unsupported on the descriptor-buffer model", caller);
+				spdlog::info("{}: the device does not support acceleration structures in a mutable descriptor list; shaders read their addresses", caller);
 				model.accelerationStructures = false;
 			} else {
 				mutableTypes.push_back(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
 			}
 		}
+		model.accelerationStructuresByAddress = impl->accelerationStructureEnabled && !model.accelerationStructures;
 		const std::span<const VkDescriptorType> resourceTypes(mutableTypes.data(), mutableTypes.size());
 
 		const auto measureStride = [&](std::span<const VkDescriptorType> types, VkDescriptorType type, uint64_t& stride) -> bool {
@@ -20706,7 +20769,7 @@ namespace rhi {
 		spdlog::info("{}: descriptor-buffer model: resource heap {} descriptors x {} bytes (binding offset {}, uniform buffers {}, acceleration "
 			"structures {}), sampler heap {} + {} static x {} bytes (binding offset {}), push constants {} bytes (pushed prefix {} when spilling), "
 			"descriptorBufferOffsetAlignment {}, robust buffer descriptors {}, sampler budget {}", caller, model.resourceCapacity, model.resourceStride,
-			model.resourceBindingOffset, model.uniformBuffers, model.accelerationStructures, model.samplerCapacity,
+			model.resourceBindingOffset, model.uniformBuffers, model.accelerationStructuresByAddress ? "by address" : model.accelerationStructures ? "true" : "false", model.samplerCapacity,
 			model.staticSamplerCapacity, model.samplerStride, model.samplerBindingOffset, model.pushConstantBytes,
 			model.pushedPrefixBytes, static_cast<uint64_t>(properties.descriptorBufferOffsetAlignment), robust, model.samplerBudget);
 		return Result::Ok;
