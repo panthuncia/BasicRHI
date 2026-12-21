@@ -2154,6 +2154,13 @@ namespace rhi {
 			impl->deferredFrees.NoteInline();
 			VkFreeDeviceMemory(impl->device, memory);
 		}
+		// The first reference to a heap's memory (VulkanHeap::lifetime).
+		static std::shared_ptr<const void> VkHeapLifetime(VulkanDevice* impl, VkDeviceMemory memory) {
+			return { reinterpret_cast<const void*>(memory), [impl](const void* freed) {
+				if (impl->device != VK_NULL_HANDLE)
+					VkReleaseDeviceMemory(impl, reinterpret_cast<VkDeviceMemory>(const_cast<void*>(freed)));
+			} };
+		}
 		static void VkFreeDeferredMemory(void* owner, detail::DeferredFreeQueue::Entry& entry) noexcept {
 			auto* impl = static_cast<VulkanDevice*>(owner);
 			VkFreeDeviceMemory(impl->device, reinterpret_cast<VkDeviceMemory>(entry.handle));
@@ -6231,6 +6238,8 @@ namespace rhi {
 			const VkBuffer buffer = resource.ownsBuffer ? resource.buffer : VK_NULL_HANDLE;
 			const VkImage image = resource.ownsImage ? resource.image : VK_NULL_HANDLE;
 			const VkDeviceMemory memory = resource.ownsMemory ? resource.memory : VK_NULL_HANDLE;
+			// Dropped after the buffer or image is destroyed.
+			const std::shared_ptr<const void> heapMemory = std::move(resource.heapMemory);
 			{
 				const std::scoped_lock viewLock(impl->descriptorViewsMutex);
 				std::scoped_lock memoryLifetimeLock(impl->deviceMemoryMutex);
@@ -18420,7 +18429,7 @@ namespace rhi {
 				return ToRHI(result);
 			}
 
-			const HeapHandle handle = impl->heaps.alloc(VulkanHeap{ memory, desc.sizeBytes, memoryTypeIndex, desc.memory });
+			const HeapHandle handle = impl->heaps.alloc(VulkanHeap{ memory, desc.sizeBytes, memoryTypeIndex, desc.memory, false, VkHeapLifetime(impl, memory) });
 			Heap heap{ handle };
 			heap.impl = impl;
 			heap.vt = &g_vkhevt;
@@ -18439,9 +18448,6 @@ namespace rhi {
 				return;
 			}
 			VkTapHeapFreed(impl, handle);
-			if (heap->memory != VK_NULL_HANDLE) {
-				VkReleaseDeviceMemory(impl, heap->memory);
-			}
 			impl->heaps.free(handle);
 		}
 
@@ -18588,6 +18594,7 @@ namespace rhi {
 			VulkanResource resourceState{};
 			resourceState.image = image;
 			resourceState.memory = heapState->memory;
+			resourceState.heapMemory = heapState->lifetime;
 			resourceState.memoryOffset = offset;
 			resourceState.format = format;
 			resourceState.rhiFormat = desc.texture.format;
@@ -18666,6 +18673,7 @@ namespace rhi {
 			VulkanResource resourceState{};
 			resourceState.buffer = buffer;
 			resourceState.memory = heapState->memory;
+			resourceState.heapMemory = heapState->lifetime;
 			resourceState.memoryOffset = offset;
 			resourceState.bufferSize = desc.buffer.sizeBytes;
 			resourceState.type = ResourceType::Buffer;
@@ -23261,7 +23269,7 @@ namespace rhi {
 			result = vkAllocateMemory(impl->device, &allocation, nullptr, &memory);
 			if (result != VK_SUCCESS) return ToRHI(result);
 			VkNoteLiveMemory(impl->memoryProperties, memory, allocation.allocationSize, memoryTypeIndex, kAllocImport, desc.debugName);
-			const HeapHandle handle = impl->heaps.alloc(VulkanHeap{ memory, desc.sizeBytes, memoryTypeIndex, desc.memory, true });
+			const HeapHandle handle = impl->heaps.alloc(VulkanHeap{ memory, desc.sizeBytes, memoryTypeIndex, desc.memory, true, VkHeapLifetime(impl, memory) });
 			Heap heap{ handle }; heap.impl = impl; heap.vt = &g_vkhevt;
 			out = MakeHeapPtr(&device, heap, impl->selfWeak.lock());
 			if (desc.debugName) VkSetObjectName(impl, reinterpret_cast<uint64_t>(memory), VK_OBJECT_TYPE_DEVICE_MEMORY, desc.debugName);

@@ -288,6 +288,8 @@ namespace rhi {
 		bool ownsBuffer = false;
 		bool ownsImage = false;
 		bool ownsMemory = false;
+		// A placed resource's reference to its heap's memory (VulkanHeap::lifetime).
+		std::shared_ptr<const void> heapMemory;
 		// VK_SHARING_MODE_CONCURRENT: queue-family ownership barriers are ignored.
 		bool concurrentSharing = false;
 		// Simultaneous access (D3D12 RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, always COMMON): the image stays in
@@ -530,6 +532,9 @@ namespace rhi {
 		uint32_t memoryTypeIndex = 0;
 		HeapType heapType = HeapType::DeviceLocal;
 		bool externalD3D12 = false;
+		// Frees the memory with its last reference. The heap holds one and so does each resource placed in it, as D3D12's placed
+		// resources keep their heap: a heap may be released before them.
+		std::shared_ptr<const void> lifetime;
 	};
 
 	struct VulkanQueryPool {
