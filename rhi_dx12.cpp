@@ -6014,7 +6014,7 @@ namespace rhi {
 				initialLayout,
 				pClear,
 				/*numCastableFormats*/ static_cast<uint32_t>(castableFormats.size()),
-				/*pProtectedSession*/ castableFormats.data(),
+				/*pCastableFormats*/ castableFormats.data(),
 				IID_PPV_ARGS(&res));
 			if (FAILED(hr)) {
 				RHI_FAIL(ToRHI(hr));
@@ -6111,7 +6111,7 @@ namespace rhi {
 				initialLayout,
 				/*pOptimizedClearValue*/ nullptr,        // buffers: must be null
 				/*numCastableFormats*/   static_cast<uint32_t>(castableFormats.size()),
-				/*pProtectedSession*/   castableFormats.data(),
+				/*pCastableFormats*/   castableFormats.data(),
 				IID_PPV_ARGS(&res));
 			if (FAILED(hr)) {
 				spdlog::error("DX12 placed buffer '{}' ({} bytes) at {} failed: 0x{:08x}", bd.debugName ? bd.debugName : "", bd.buffer.sizeBytes, offset,
