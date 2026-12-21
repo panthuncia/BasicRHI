@@ -8137,6 +8137,19 @@ Synchronized internally with a mutex.
         return hr;
     }
 
+    // Reports to the memory tap that a range of a block was handed out or taken back. Empty without BASICRHI_ENABLE_MEMORY_TAP.
+    static void TapRange([[maybe_unused]] NormalBlock& a_block, [[maybe_unused]] AllocHandle a_handle, [[maybe_unused]] uint64_t a_size,
+        [[maybe_unused]] bool a_allocated)
+    {
+#if BASICRHI_ENABLE_MEMORY_TAP
+        if (auto* tap = rhi::ActiveMemoryTap()) {
+            const auto heap = a_block.GetHeap();
+            tap->AllocatorRange(rhi::MemorySpaceId(heap.index, heap.generation), a_block.m_pMetadata->GetAllocationOffset(a_handle), a_size, a_allocated,
+                a_allocated ? rhi::MemoryProgress{} : rhi::CurrentMemoryProgress());
+        }
+#endif
+    }
+
     void BlockVector::Free(Allocation* hAllocation)
     {
         NormalBlock* pBlockToDelete = nullptr;
@@ -8157,11 +8170,7 @@ Synchronized internally with a mutex.
 
             if (const auto& guard = m_hAllocator->GetGuard(); guard.margin && guard.observer && guard.observer->freed)
                 guard.observer->freed(guard.observer->user, pBlock->GetHeap(), pBlock->m_pMetadata->GetAllocationOffset(hAllocation->GetAllocHandle()));
-            if (auto* tap = rhi::GetMemoryTap(); tap && rhi::MemoryTapOn()) {
-                const auto heap = pBlock->GetHeap();
-                tap->AllocatorRange(rhi::MemorySpaceId(heap.index, heap.generation), pBlock->m_pMetadata->GetAllocationOffset(hAllocation->GetAllocHandle()),
-                    hAllocation->GetSize(), false, rhi::CurrentMemoryProgress());
-            }
+            TapRange(*pBlock, hAllocation->GetAllocHandle(), hAllocation->GetSize(), false);
             pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
             D3D12MA_HEAVY_ASSERT(pBlock->Validate());
 
@@ -8643,11 +8652,7 @@ Synchronized internally with a mutex.
         if (const auto& guard = m_hAllocator->GetGuard(); guard.margin && guard.observer && guard.observer->placed)
             guard.observer->placed(guard.observer->user, pBlock->GetHeap(), pBlock->m_pMetadata->GetAllocationOffset(allocRequest.allocHandle),
                 size, 0, guard.margin);
-        if (auto* tap = rhi::GetMemoryTap(); tap && rhi::MemoryTapOn()) {
-            const auto heap = pBlock->GetHeap();
-            tap->AllocatorRange(rhi::MemorySpaceId(heap.index, heap.generation), pBlock->m_pMetadata->GetAllocationOffset(allocRequest.allocHandle), size, true,
-                rhi::MemoryProgress{});
-        }
+        TapRange(*pBlock, allocRequest.allocHandle, size, true);
 
         D3D12MA_HEAVY_ASSERT(pBlock->Validate());
         m_hAllocator->m_Budget.AddAllocation(m_hAllocator->HeapPropertiesToMemorySegmentGroup(m_HeapProps), size);

@@ -1,7 +1,18 @@
 #pragma once
-// Included at the end of rhi.h, after the core types it uses.
+// Included at the end of rhi.h, after the core types it uses. Everything here is compiled only with BASICRHI_ENABLE_MEMORY_TAP:
+// without it, BasicRHI has no tap, its resources and lists carry no data for one, and the backends' tap functions are empty.
+#if BASICRHI_ENABLE_MEMORY_TAP
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <new>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace rhi {
 
@@ -10,16 +21,18 @@ namespace rhi {
 	 * touches, and when lists are submitted. BasicRHI only reports; the host decides what is safe and when bytes are free.
 	 *
 	 * Levels (SetMemoryTap):
-	 * - Bakes: placements, frees and, per submission, each list's bake set: every resource the list touches, once. A kept list
-	 *   reports its bake set at every submission, as it touches the same memory each time.
-	 * - Stream: also every use in record order (barriers with their layouts and syncs, render-target binds, indirect argument
-	 *   buffers, descriptor slots), for checks that need the order.
+	 * - Bakes: placements, frees and, per submission, each list's recording: every resource the list touches, and the indirect
+	 *   arguments and constants it reads. A kept list hands over the same recording at every submission.
+	 * - Stream: recordings also hold every use in record order (barriers with their layouts and syncs, render-target binds), for
+	 *   checks that need the order.
 	 *
 	 * The calls come from the threads that create, free and submit. A tap must be quick and must not call back into BasicRHI,
-	 * except Report's readback.
+	 * except Report's readback. A submission costs no work per resource: the tap takes a reference to each list's recording and
+	 * reads it later, on a thread of its own.
 	 *
-	 * Objects are named by MemoryObjectId (a resource handle's index and generation), unique while the resource lives. Spaces
-	 * are heaps, named by MemorySpaceId (the heap handle's index and generation); 0 for a resource with memory of its own.
+	 * Objects are named by MemoryObjectId (a resource handle's index and generation), unique while the resource lives. The index
+	 * is dense, so a tap can find an object's record in an array. Spaces are heaps, named by MemorySpaceId (the heap handle's
+	 * index and generation); 0 for a resource with memory of its own.
 	 */
 	enum class MemoryTapLevel : uint8_t { Off = 0, Bakes = 1, Stream = 2 };
 
@@ -56,7 +69,7 @@ namespace rhi {
 	struct MemoryPlacement {
 		uint64_t object = 0;
 		uint64_t space = 0;  // 0: memory of its own (committed or dedicated)
-		uint64_t offset = 0, size = 0;
+		uint64_t offset = 0, size = 0;  // size 0: not known (a D3D12 texture with memory of its own)
 		MemoryObjectKind kind = MemoryObjectKind::Buffer;
 		ContentLifetime content = ContentLifetime::Unspecified;
 		const char* name = "";
@@ -76,10 +89,9 @@ namespace rhi {
 		Barrier,            // a barrier on the object (layout, access and sync before and after)
 		RenderTarget,       // bound as a colour attachment
 		DepthTarget,        // bound as a depth attachment
-		IndirectArguments,  // read as indirect arguments: [offset, offset + size) of the object
+		IndirectArguments,  // read as indirect arguments
 		IndirectCount,      // read as an indirect count
-		DescriptorSlot,     // a descriptor heap slot the list reads (push-index table, root heap index); slot names it
-		ConstantBuffer,     // a constant buffer range the list binds by address or through a slot
+		ConstantBuffer,     // read as a constant buffer, through a descriptor slot the list pushes
 	};
 
 	enum MemoryUseFlags : uint8_t {
@@ -91,30 +103,243 @@ namespace rhi {
 		MemoryUseNoAccessBefore = 32,  // a buffer barrier from no access: what was there is not read
 	};
 
-	// One use of memory, in record order.
+	// One use of memory, in record order. The object's placement says which bytes.
 	struct MemoryUse {
-		uint64_t object = 0;  // 0 for a descriptor slot whose resource the backend does not know
-		uint64_t space = 0;
-		uint64_t offset = 0, size = 0;  // the object's placement; for indirect and constant-buffer uses, the range read within it
-		uint32_t label = UINT32_MAX;    // the index of the list's debug label then open, if any
-		uint32_t call = 0;              // barriers of one barrier call share it
+		uint64_t object = 0;
+		uint32_t label = UINT32_MAX;  // the index of the list's debug label then open, if any
+		uint32_t call = 0;            // barriers of one barrier call share it
 		uint32_t before = 0, after = 0, syncBefore = 0, syncAfter = 0;  // native layout or access, and sync, before and after
-		uint32_t slot = UINT32_MAX;     // DescriptorSlot: the heap slot
-		uint16_t mip = 0, mips = 0, slice = 0, slices = 0;
 		MemoryUseKind kind = MemoryUseKind::Barrier;
 		uint8_t flags = 0;
 	};
 
-	// One command list of a submission.
-	struct MemoryList {
-		const void* list = nullptr;    // the backend's list, for this submission only
-		uint64_t recording = 0;        // which recording of the list: a kept list resubmitted keeps its number
-		const char* name = "";
-		Span<const uint64_t> bakes;    // every object the list touches, once, sorted
-		Span<const MemoryUse> uses;    // Stream only: every use in record order
-		// The list's debug labels, for MemoryUse::label: label i is the null-terminated text at labelText + labelStarts[i].
-		const char* labelText = "";
-		Span<const uint32_t> labelStarts;
+	// A range a list reads to decide how much work to do, or as constants: what a report reads back.
+	struct MemoryRead {
+		uint64_t object = 0;
+		uint64_t offset = 0, size = 0;  // within the object
+		uint32_t label = UINT32_MAX;
+		uint32_t slot = UINT32_MAX;     // ConstantBuffer: the descriptor slot it was read through
+		uint32_t maxCount = 0;          // IndirectArguments: the most commands
+		MemoryUseKind kind = MemoryUseKind::IndirectArguments;
+	};
+
+	/**
+	 * @brief What a command list touched since its reset. The list records into it on its recording thread. From the first
+	 * submission on it does not change, and whoever holds a reference may read it on any thread: a list reset while someone
+	 * still holds its recording takes another one. SortObjects is for the one reader that owns the tap's data.
+	 */
+	struct MemoryRecording {
+		// Reads kept per recording. The rest of a longer list's are not read back.
+		static constexpr size_t kReads = 4096;
+
+		uint64_t number = 0;            // which recording: a kept list submitted again keeps its number
+		std::vector<uint64_t> objects;  // every object the list touches. Repeats are possible until SortObjects
+		std::vector<MemoryUse> uses;    // Stream only: every use, in record order
+		std::vector<MemoryRead> reads;
+		std::string name;               // the list's, set at its first submission
+		// The list's debug labels: label i is the null-terminated text at labelText[labelStarts[i]].
+		std::string labelText;
+		std::vector<uint32_t> labelStarts;
+		std::vector<uint32_t> openLabels;  // begun and not yet ended, innermost last (backends that keep no labels of their own)
+		uint32_t calls = 0;             // barrier calls so far, for MemoryUse::call
+		bool stream = false;
+		bool sealed = false;            // submitted at least once
+		bool sorted = false;
+
+		void Clear(uint64_t a_number, bool a_stream) noexcept {
+			number = a_number;
+			stream = a_stream;
+			objects.clear();
+			uses.clear();
+			reads.clear();
+			name.clear();
+			labelText.clear();
+			labelStarts.clear();
+			openLabels.clear();
+			calls = 0;
+			sealed = sorted = false;
+			m_recent.fill(0);
+		}
+
+		// The list touches an object. Most repeats are dropped here, by the last object seen of each index modulo the array.
+		void Touch(uint64_t a_object) noexcept {
+			auto& recent = m_recent[a_object % m_recent.size()];
+			if (!a_object || recent == a_object) return;
+			try {
+				objects.push_back(a_object);
+				recent = a_object;
+			} catch (...) {
+			}
+		}
+		void Use(const MemoryUse& a_use) noexcept {
+			Touch(a_use.object);
+			if (!stream) return;
+			try {
+				uses.push_back(a_use);
+			} catch (...) {
+			}
+		}
+		void Read(const MemoryRead& a_read) noexcept {
+			MemoryUse use;
+			use.object = a_read.object;
+			use.label = a_read.label;
+			use.kind = a_read.kind;
+			Use(use);
+			// The same constants bound again and again are one read.
+			if (reads.size() >= kReads || (!reads.empty() && reads.back().object == a_read.object && reads.back().offset == a_read.offset &&
+				reads.back().kind == a_read.kind && reads.back().label == a_read.label)) return;
+			try {
+				reads.push_back(a_read);
+			} catch (...) {
+			}
+		}
+		// The list runs another one's recording (a secondary or bundle) under the label open now.
+		void Run(const MemoryRecording& a_other, uint32_t a_label) noexcept {
+			for (const uint64_t object : a_other.objects) Touch(object);
+			try {
+				const uint32_t firstCall = calls;
+				calls += a_other.calls;
+				if (stream)
+					for (auto use : a_other.uses) {
+						use.label = a_label;
+						if (use.call) use.call += firstCall;
+						uses.push_back(use);
+					}
+				for (auto read : a_other.reads) {
+					if (reads.size() >= kReads) break;
+					read.label = a_label;
+					reads.push_back(read);
+				}
+			} catch (...) {
+			}
+		}
+		void BeginLabel(const char* a_name) noexcept {
+			try {
+				const auto start = static_cast<uint32_t>(labelText.size());
+				labelText.append(a_name ? a_name : "");
+				labelText.push_back('\0');
+				labelStarts.push_back(start);
+				openLabels.push_back(static_cast<uint32_t>(labelStarts.size() - 1));
+			} catch (...) {
+			}
+		}
+		void EndLabel() noexcept {
+			if (!openLabels.empty()) openLabels.pop_back();
+		}
+		uint32_t OpenLabel() const noexcept { return openLabels.empty() ? UINT32_MAX : openLabels.back(); }
+		std::string_view Label(uint32_t a_label) const noexcept {
+			return a_label < labelStarts.size() ? std::string_view(labelText.c_str() + labelStarts[a_label]) : std::string_view{};
+		}
+		// Sorts the objects and removes the repeats, once. Only the tap's reader calls it, and only after a submission.
+		const std::vector<uint64_t>& SortObjects() {
+			if (!sorted) {
+				std::sort(objects.begin(), objects.end());
+				objects.erase(std::unique(objects.begin(), objects.end()), objects.end());
+				sorted = true;
+			}
+			return objects;
+		}
+
+	private:
+		friend class MemoryRecordingRef;
+		std::atomic<uint32_t> m_refs{ 0 };
+		std::array<uint64_t, 64> m_recent{};
+	};
+
+	namespace memory_tap_detail {
+		// Recordings nobody holds, kept for their arrays' capacity.
+		struct RecordingPool {
+			static constexpr size_t kKept = 1024;
+			std::mutex mutex;
+			std::vector<MemoryRecording*> free;
+		};
+		inline RecordingPool& Pool() noexcept {
+			// Never destroyed: a list or a tap may drop its last reference while the process ends.
+			static RecordingPool* const pool = new RecordingPool;
+			return *pool;
+		}
+	}
+
+	/** @brief A counted reference to a recording. The last one gives it back for another list. */
+	class MemoryRecordingRef {
+	public:
+		MemoryRecordingRef() noexcept = default;
+		explicit MemoryRecordingRef(MemoryRecording* a_recording) noexcept : m_recording(a_recording) { AddRef(); }
+		MemoryRecordingRef(const MemoryRecordingRef& a_other) noexcept : m_recording(a_other.m_recording) { AddRef(); }
+		MemoryRecordingRef(MemoryRecordingRef&& a_other) noexcept : m_recording(std::exchange(a_other.m_recording, nullptr)) {}
+		MemoryRecordingRef& operator=(MemoryRecordingRef a_other) noexcept {
+			std::swap(m_recording, a_other.m_recording);
+			return *this;
+		}
+		~MemoryRecordingRef() { Reset(); }
+
+		MemoryRecording* get() const noexcept { return m_recording; }
+		MemoryRecording* operator->() const noexcept { return m_recording; }
+		MemoryRecording& operator*() const noexcept { return *m_recording; }
+		explicit operator bool() const noexcept { return m_recording != nullptr; }
+
+		void Reset() noexcept {
+			auto* recording = std::exchange(m_recording, nullptr);
+			if (!recording || recording->m_refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+			auto& pool = memory_tap_detail::Pool();
+			try {
+				const std::lock_guard lock(pool.mutex);
+				if (pool.free.size() < pool.kKept) {
+					pool.free.push_back(recording);
+					return;
+				}
+			} catch (...) {
+			}
+			delete recording;
+		}
+
+		// An empty recording with a number of its own: this one again when nobody else holds it, else another.
+		void Renew(bool a_stream) noexcept {
+			static std::atomic<uint64_t> numbers{ 0 };
+			if (!m_recording || m_recording->m_refs.load(std::memory_order_acquire) != 1) {
+				Reset();
+				MemoryRecording* taken = nullptr;
+				auto& pool = memory_tap_detail::Pool();
+				{
+					const std::lock_guard lock(pool.mutex);
+					if (!pool.free.empty()) {
+						taken = pool.free.back();
+						pool.free.pop_back();
+					}
+				}
+				if (!taken) taken = new (std::nothrow) MemoryRecording;
+				if (!taken) return;
+				m_recording = taken;
+				AddRef();
+			}
+			m_recording->Clear(numbers.fetch_add(1, std::memory_order_relaxed) + 1, a_stream);
+		}
+
+	private:
+		void AddRef() const noexcept {
+			if (m_recording) m_recording->m_refs.fetch_add(1, std::memory_order_relaxed);
+		}
+		MemoryRecording* m_recording = nullptr;
+	};
+
+	/**
+	 * @brief The constant buffer range each slot of a descriptor heap holds, for a backend with no record of its own. A slot
+	 * is written before the lists that read it are recorded, so no lock is taken.
+	 */
+	class MemorySlotTable {
+	public:
+		struct Range {
+			uint64_t object = 0, offset = 0, size = 0;
+		};
+		explicit MemorySlotTable(uint32_t a_slots) : m_slots(a_slots) {}
+		void Set(uint32_t a_slot, const Range& a_range) noexcept {
+			if (a_slot < m_slots.size()) m_slots[a_slot] = a_range;
+		}
+		Range Get(uint32_t a_slot) const noexcept { return a_slot < m_slots.size() ? m_slots[a_slot] : Range{}; }
+		uint32_t Size() const noexcept { return static_cast<uint32_t>(m_slots.size()); }
+
+	private:
+		std::vector<Range> m_slots;
 	};
 
 	struct MemorySubmission {
@@ -122,7 +347,7 @@ namespace rhi {
 		uint64_t point = 0;   // the queue progress value this submission signals; 0 when the queue has none
 		uint64_t seq = 0;     // the backend's submission number (the crash markers' number)
 		const char* backend = "";  // "d3d12" or "vulkan"
-		Span<const MemoryList> lists;
+		Span<const MemoryRecordingRef> lists;  // each command list's recording. Copy a reference to keep it
 	};
 
 	// A list the GPU has not finished when a report runs.
@@ -167,7 +392,7 @@ namespace rhi {
 		virtual void Placed(const MemoryPlacement& placement) noexcept = 0;
 		virtual void Freed(uint64_t object, const MemoryProgress& progress) noexcept = 0;
 		virtual void Renamed(uint64_t object, const char* name) noexcept = 0;
-		/** @brief Before the lists go to the queue, on the submitting thread, under the queue's submission order. */
+		/** @brief Before the lists go to the queue, on the submitting thread, in the queue's submission order. */
 		virtual void Submitted(const MemorySubmission& submission) noexcept = 0;
 		/** @brief From a device-loss report (inside DeviceLossReportScope) or a stall report, on the reporting thread. */
 		virtual void Report(const MemoryReport& report) noexcept = 0;
@@ -233,45 +458,9 @@ namespace rhi {
 
 	inline bool MemoryTapOn() noexcept { return GetMemoryTapLevel() != MemoryTapLevel::Off; }
 	inline bool MemoryTapStreams() noexcept { return GetMemoryTapLevel() == MemoryTapLevel::Stream; }
-
-	/**
-	 * @brief Backends: the memory a command list touched since its reset, its bake set and (Stream) its uses. Kept by the list
-	 * until it is reset, so a kept list reports the same at each submission.
-	 */
-	struct MemoryTapRecord {
-		std::vector<uint64_t> bakes;
-		std::vector<MemoryUse> uses;
-		uint64_t recording = 0;
-		bool sorted = true;
-
-		void Clear(uint64_t a_recording) noexcept {
-			bakes.clear();
-			uses.clear();
-			recording = a_recording;
-			sorted = true;
-		}
-		// An object the list touches, with no use the checks look at (vertex and index buffers, copies).
-		void AddBake(uint64_t object) {
-			if (!object || (!bakes.empty() && bakes.back() == object)) return;
-			if (!bakes.empty() && bakes.back() > object) sorted = false;
-			bakes.push_back(object);
-		}
-		void Add(const MemoryUse& use) {
-			AddBake(use.object);
-			// Indirect arguments and constants are kept at every level, for a report's readbacks. They are few.
-			if (MemoryTapStreams() || use.kind == MemoryUseKind::IndirectArguments || use.kind == MemoryUseKind::IndirectCount ||
-				use.kind == MemoryUseKind::ConstantBuffer)
-				uses.push_back(use);
-		}
-		// Sorts and removes repeats once, before the first submission.
-		Span<const uint64_t> Bakes() {
-			if (!sorted) {
-				std::sort(bakes.begin(), bakes.end());
-				bakes.erase(std::unique(bakes.begin(), bakes.end()), bakes.end());
-				sorted = true;
-			}
-			return { bakes.data(), static_cast<uint32_t>(bakes.size()) };
-		}
-	};
+	// The tap while it is on, else null.
+	inline MemoryTap* ActiveMemoryTap() noexcept { return MemoryTapOn() ? GetMemoryTap() : nullptr; }
 
 }  // namespace rhi
+
+#endif  // BASICRHI_ENABLE_MEMORY_TAP

@@ -19,6 +19,9 @@ option(BASICRHI_BUILD_TESTS "Build BasicRHI smoke tests" OFF)
 # Memory write validation (rhi_memcheck.h, memcheck/): the BasicRHI::MemCheck layer library. Off builds none of it, and
 # rhi::memcheck::Active() is a constant null.
 option(BASICRHI_ENABLE_MEMCHECK "Build the memory write validation layer (BasicRHI::MemCheck)" OFF)
+# The memory tap (rhi_memory_tap.h): reports placements, frees and what each submission touches to a host. Off compiles all of it
+# out: no call, no branch and no data in resources and lists.
+option(BASICRHI_ENABLE_MEMORY_TAP "Build the memory tap (rhi::MemoryTap)" OFF)
 set(BASICRHI_STREAMLINE_HEADERS_DIR "" CACHE PATH "Optional directory containing Streamline headers")
 set(BASICRHI_PIX_HEADERS_DIR "" CACHE PATH "Optional directory containing PIX headers")
 
@@ -288,6 +291,7 @@ set(_basicrhi_public_headers
     "rhi_helpers.h"
     "rhi_shader_abi.h"
     "rhi_memcheck.h"
+    "rhi_memory_tap.h"
     "rhi_c.h")
 if(BASICRHI_ENABLE_IMGUI)
     list(APPEND _basicrhi_public_headers "rhi_imgui_widgets.h")
@@ -421,6 +425,7 @@ target_compile_definitions(BasicRHI PUBLIC
     BASICRHI_ENABLE_D3D12=$<IF:$<BOOL:${BASICRHI_ENABLE_D3D12}>,1,0>
     BASICRHI_ENABLE_VULKAN=$<IF:$<BOOL:${BASICRHI_ENABLE_VULKAN}>,1,0>
     BASICRHI_ENABLE_MEMCHECK=$<IF:$<BOOL:${BASICRHI_ENABLE_MEMCHECK}>,1,0>
+    BASICRHI_ENABLE_MEMORY_TAP=$<BOOL:${BASICRHI_ENABLE_MEMORY_TAP}>
 )
 target_compile_definitions(BasicRHI PUBLIC NOMINMAX)
 
@@ -631,15 +636,18 @@ if(BASICRHI_BUILD_TESTS)
             add_test(NAME BasicRHIPipelineCacheSmoke.Vulkan COMMAND BasicRHIPipelineCacheSmoke vulkan)
             add_test(NAME BasicRHIAllocatorPlacementSmoke.Vulkan COMMAND BasicRHIAllocatorPlacementSmoke vulkan)
             add_test(NAME BasicRHIAllocatorDefragmentSmoke.Vulkan COMMAND BasicRHIAllocatorDefragmentSmoke vulkan)
-            # The memory tap: spaces, placements, a kept list's bake set and uses at each submission, and frees.
-            set(_basicrhi_mt_spirv "${CMAKE_CURRENT_BINARY_DIR}/memory_tap_spirv")
-            basicrhi_compile_spirv(OUTPUT "${_basicrhi_mt_spirv}/CSMain.spv" SOURCE "${_basicrhi_pc_source}"
-                ENTRY CSMain PROFILE cs_6_6 DEFINES THREADS=1)
-            add_executable(BasicRHIMemoryTapSmoke tests/MemoryTapSmoke.cpp "${_basicrhi_mt_spirv}/CSMain.spv")
-            target_link_libraries(BasicRHIMemoryTapSmoke PRIVATE BasicRHI::BasicRHI)
-            basicrhi_link_test_host(BasicRHIMemoryTapSmoke)
-            target_compile_definitions(BasicRHIMemoryTapSmoke PRIVATE BASICRHI_MEMORY_TAP_SPIRV_DIR="${_basicrhi_mt_spirv}")
-            add_test(NAME BasicRHIMemoryTapSmoke.Vulkan COMMAND BasicRHIMemoryTapSmoke)
+            if(BASICRHI_ENABLE_MEMORY_TAP)
+                # The memory tap: spaces, placements, a kept list's recording at each submission, a list reset while the tap
+                # holds its recording, and frees.
+                set(_basicrhi_mt_spirv "${CMAKE_CURRENT_BINARY_DIR}/memory_tap_spirv")
+                basicrhi_compile_spirv(OUTPUT "${_basicrhi_mt_spirv}/CSMain.spv" SOURCE "${_basicrhi_pc_source}"
+                    ENTRY CSMain PROFILE cs_6_6 DEFINES THREADS=1)
+                add_executable(BasicRHIMemoryTapSmoke tests/MemoryTapSmoke.cpp "${_basicrhi_mt_spirv}/CSMain.spv")
+                target_link_libraries(BasicRHIMemoryTapSmoke PRIVATE BasicRHI::BasicRHI)
+                basicrhi_link_test_host(BasicRHIMemoryTapSmoke)
+                target_compile_definitions(BasicRHIMemoryTapSmoke PRIVATE BASICRHI_MEMORY_TAP_SPIRV_DIR="${_basicrhi_mt_spirv}")
+                add_test(NAME BasicRHIMemoryTapSmoke.Vulkan COMMAND BasicRHIMemoryTapSmoke vulkan)
+            endif()
         endif()
         if(BASICRHI_ENABLE_D3D12)
             # The D3D12 shaders are compiled at run time (d3dcompiler).
@@ -647,6 +655,10 @@ if(BASICRHI_BUILD_TESTS)
             add_test(NAME BasicRHIPipelineCacheSmoke.D3D12 COMMAND BasicRHIPipelineCacheSmoke d3d12)
             add_test(NAME BasicRHIAllocatorPlacementSmoke.D3D12 COMMAND BasicRHIAllocatorPlacementSmoke d3d12)
             add_test(NAME BasicRHIAllocatorDefragmentSmoke.D3D12 COMMAND BasicRHIAllocatorDefragmentSmoke d3d12)
+            if(TARGET BasicRHIMemoryTapSmoke)
+                target_link_libraries(BasicRHIMemoryTapSmoke PRIVATE d3dcompiler)
+                add_test(NAME BasicRHIMemoryTapSmoke.D3D12 COMMAND BasicRHIMemoryTapSmoke d3d12)
+            endif()
         endif()
     endif()
 endif()

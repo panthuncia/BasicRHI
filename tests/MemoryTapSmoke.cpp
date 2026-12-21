@@ -1,6 +1,7 @@
-// The memory tap (rhi_memory_tap.h) on the Vulkan backend. A heap with two buffers and a render-target texture placed in it,
+// The memory tap (rhi_memory_tap.h) on the backend named by the first argument (vulkan or d3d12). A heap with two buffers and a render-target texture placed in it,
 // a list kept and submitted twice that barriers all three and reads one as indirect arguments. The tap must see the heap, the
-// placements, the same bake set and recording at both submissions, the barrier and indirect uses, and the frees.
+// placements, the same recording at both submissions, the barriers, the indirect arguments and the frees. Then a list is reset and recorded
+// again while the tap still holds what it submitted, which must not change.
 #include "rhi.h"
 #include "rhi_helpers.h"
 
@@ -10,7 +11,9 @@
 #include <mutex>
 #include <vector>
 
-#include "rhi_memory_tap.h"
+#if BASICRHI_ENABLE_D3D12
+#include <d3dcompiler.h>
+#endif
 
 #include <algorithm>
 #include <filesystem>
@@ -41,26 +44,35 @@ namespace {
 		return bytes;
 	}
 
+	std::vector<uint8_t> LoadShader(bool d3d12) {
+#if BASICRHI_ENABLE_D3D12
+		if (d3d12) {
+			constexpr char source[] = "[numthreads(1, 1, 1)] void CSMain() {}";
+			ID3DBlob* code = nullptr;
+			if (FAILED(D3DCompile(source, sizeof(source) - 1, "MemoryTapSmoke", nullptr, nullptr, "CSMain", "cs_5_1", 0, 0, &code, nullptr))) return {};
+			const auto* bytes = static_cast<const uint8_t*>(code->GetBufferPointer());
+			std::vector<uint8_t> shader(bytes, bytes + code->GetBufferSize());
+			code->Release();
+			return shader;
+		}
+#endif
+		(void)d3d12;
+		return ReadBytes(std::filesystem::path(BASICRHI_MEMORY_TAP_SPIRV_DIR) / "CSMain.spv");
+	}
+
 	uint64_t Id(const rhi::ResourcePtr& resource) {
 		const rhi::ResourceHandle handle = resource->GetHandle();
 		return rhi::MemoryObjectId(handle.index, handle.generation);
 	}
 
-	// Copies of everything the tap is told; the pointers it gets live only for the call.
+	// Everything the tap is told. It holds references to the recordings, as a ledger does, and copies the rest.
 	class Recorder final : public rhi::MemoryTap {
 	public:
-		struct List {
-			const void* list = nullptr;
-			uint64_t recording = 0;
-			std::string name;
-			std::vector<uint64_t> bakes;
-			std::vector<rhi::MemoryUse> uses;
-		};
 		struct Submission {
 			rhi::QueueKind queue = rhi::QueueKind::Graphics;
 			uint64_t point = 0, seq = 0;
 			std::string backend;
-			std::vector<List> lists;
+			std::vector<rhi::MemoryRecordingRef> lists;
 		};
 		struct Placement {
 			rhi::MemoryPlacement placement;
@@ -114,15 +126,7 @@ namespace {
 				copy.point = submission.point;
 				copy.seq = submission.seq;
 				copy.backend = submission.backend ? submission.backend : "";
-				for (const rhi::MemoryList& list : submission.lists) {
-					List entry;
-					entry.list = list.list;
-					entry.recording = list.recording;
-					entry.name = list.name ? list.name : "";
-					entry.bakes.assign(list.bakes.begin(), list.bakes.end());
-					entry.uses.assign(list.uses.begin(), list.uses.end());
-					copy.lists.push_back(std::move(entry));
-				}
+				copy.lists.assign(submission.lists.begin(), submission.lists.end());
 				const std::lock_guard lock(mutex);
 				submissions.push_back(std::move(copy));
 			} catch (...) {
@@ -140,7 +144,7 @@ namespace {
 		}
 	};
 
-	const rhi::MemoryUse* FindUse(const Recorder::List& list, uint64_t object, rhi::MemoryUseKind kind) {
+	const rhi::MemoryUse* FindUse(const rhi::MemoryRecording& list, uint64_t object, rhi::MemoryUseKind kind) {
 		for (const auto& use : list.uses)
 			if (use.object == object && use.kind == kind) return &use;
 		return nullptr;
@@ -154,8 +158,8 @@ namespace {
 	constexpr uint64_t kArgumentsOffset = 2ull << 20;
 	constexpr uint64_t kBufferBytes = 64ull << 10;
 
-	bool Run(rhi::Device& device, Recorder& tap) {
-		const std::vector<uint8_t> shader = ReadBytes(std::filesystem::path(BASICRHI_MEMORY_TAP_SPIRV_DIR) / "CSMain.spv");
+	bool Run(rhi::Device& device, Recorder& tap, const char* backend) {
+		const std::vector<uint8_t> shader = LoadShader(std::strcmp(backend, "d3d12") == 0);
 		if (!Expect(!shader.empty(), "the compute shader loads")) return false;
 
 		rhi::HeapDesc heapDesc{};
@@ -210,10 +214,11 @@ namespace {
 		if (!Check(device.CreateCommandSignature(signatureDesc, layout->GetHandle(), signature), "CreateCommandSignature")) return false;
 
 		auto queue = device.GetQueue(rhi::QueueKind::Graphics);
-		rhi::CommandAllocatorPtr commandAllocator;
+		rhi::CommandAllocatorPtr commandAllocator, setupAllocator;  // each has one open list, as D3D12 asks
 		rhi::CommandListPtr setup, kept;
 		if (!Check(device.CreateCommandAllocator(rhi::QueueKind::Graphics, commandAllocator), "CreateCommandAllocator") ||
-			!Check(device.CreateCommandList(rhi::QueueKind::Graphics, commandAllocator.Get(), setup), "CreateCommandList setup") ||
+			!Check(device.CreateCommandAllocator(rhi::QueueKind::Graphics, setupAllocator), "CreateCommandAllocator setup") ||
+			!Check(device.CreateCommandList(rhi::QueueKind::Graphics, setupAllocator.Get(), setup), "CreateCommandList setup") ||
 			!Check(device.CreateCommandList(rhi::QueueKind::Graphics, commandAllocator.Get(), kept), "CreateCommandList kept")) {
 			return false;
 		}
@@ -264,6 +269,16 @@ namespace {
 			if (!Check(queue.Submit(lists, {}), "Submit kept") || !Check(device.WaitIdle(), "WaitIdle kept")) return false;
 		}
 
+		// The list is recorded again while the tap holds its recording, and touches the buffer only.
+		commandAllocator->Recycle();
+		kept->Recycle(commandAllocator.Get());
+		kept->Barriers(rhi::BarrierBatch{ .buffers = { buffers, 1 } });
+		kept->End();
+		{
+			const rhi::CommandList lists[] = { kept.Get() };
+			if (!Check(queue.Submit(lists, {}), "Submit again") || !Check(device.WaitIdle(), "WaitIdle again")) return false;
+		}
+
 		bool ok = true;
 		{
 			const std::lock_guard lock(tap.mutex);
@@ -271,7 +286,7 @@ namespace {
 			for (size_t index = 0; index < tap.spaces.size(); ++index)
 				if (tap.spaces[index].space == spaceId) {
 					space = &tap.spaces[index];
-					ok = Expect(tap.spaceBackends[index] == "vulkan", "the space's backend is vulkan") && ok;
+					ok = Expect(tap.spaceBackends[index] == backend, "the space names its backend") && ok;
 				}
 			ok = Expect(space && space->size == kHeapBytes && space->kinds != 0, "the heap is reported as a space") && ok;
 
@@ -290,34 +305,35 @@ namespace {
 			ok = Expect(placedArguments && placedArguments->name == "MemoryTapSmoke arguments", "a placement carries its name") && ok;
 			ok = Expect(placedUpload && placedUpload->placement.space == 0, "a committed buffer has memory of its own") && ok;
 
-			std::vector<const Recorder::List*> keptLists;
+			std::vector<rhi::MemoryRecording*> keptLists;
 			for (const auto& submission : tap.submissions) {
-				ok = Expect(submission.backend == "vulkan" && submission.seq != 0, "a submission names its backend and number") && ok;
+				ok = Expect(submission.backend == backend && submission.seq != 0, "a submission names its backend and number") && ok;
 				for (const auto& list : submission.lists)
-					if (list.name == "MemoryTapSmoke kept") keptLists.push_back(&list);
+					if (list && list->name == "MemoryTapSmoke kept") keptLists.push_back(list.get());
 			}
-			if (!Expect(keptLists.size() == 2, "the kept list is reported at both submissions")) return false;
-			const Recorder::List& first = *keptLists[0];
-			const Recorder::List& second = *keptLists[1];
-			ok = Expect(first.recording == second.recording && first.recording != 0, "both submissions carry the same recording") && ok;
-			ok = Expect(first.bakes == second.bakes, "both submissions carry the same bake set") && ok;
-			ok = Expect(std::is_sorted(first.bakes.begin(), first.bakes.end()) && first.bakes.size() == 3 && Contains(first.bakes, textureId) &&
-					Contains(first.bakes, bufferId) && Contains(first.bakes, argumentsId), "the bake set is the three resources, sorted") && ok;
-			ok = Expect(first.uses.size() == second.uses.size(), "both submissions carry the same uses") && ok;
+			if (!Expect(keptLists.size() == 3, "the kept list is reported at every submission")) return false;
+			rhi::MemoryRecording& first = *keptLists[0];
+			rhi::MemoryRecording& again = *keptLists[2];
+			ok = Expect(keptLists[0] == keptLists[1] && first.number != 0, "both submissions of the kept list carry the same recording") && ok;
+			const auto& objects = first.SortObjects();
+			ok = Expect(objects.size() == 3 && Contains(objects, textureId) && Contains(objects, bufferId) && Contains(objects, argumentsId),
+					"the recording has the three resources, once each") && ok;
+			ok = Expect(&again != &first && again.number != first.number && again.SortObjects() == std::vector<uint64_t>{ bufferId },
+					"the list recorded again has a recording of its own") && ok;
 
 			const rhi::MemoryUse* textureBarrier = FindUse(first, textureId, rhi::MemoryUseKind::Barrier);
 			const rhi::MemoryUse* bufferBarrier = FindUse(first, bufferId, rhi::MemoryUseKind::Barrier);
 			const rhi::MemoryUse* argumentsBarrier = FindUse(first, argumentsId, rhi::MemoryUseKind::Barrier);
 			const uint8_t targetFlags = rhi::MemoryUseTexture | rhi::MemoryUseTarget | rhi::MemoryUseDiscard;
-			ok = Expect(textureBarrier && (textureBarrier->flags & targetFlags) == targetFlags && textureBarrier->space == spaceId &&
-					textureBarrier->offset == kTextureOffset, "the texture barrier discards a target in the heap") && ok;
-			ok = Expect(bufferBarrier && (bufferBarrier->flags & rhi::MemoryUseNoAccessBefore) != 0 && bufferBarrier->offset == kBufferOffset,
+			ok = Expect(textureBarrier && (textureBarrier->flags & targetFlags) == targetFlags, "the texture barrier discards a target") && ok;
+			ok = Expect(bufferBarrier && (bufferBarrier->flags & rhi::MemoryUseNoAccessBefore) != 0,
 					"the buffer barrier is from no access") && ok;
 			ok = Expect(argumentsBarrier && (argumentsBarrier->flags & rhi::MemoryUseNoAccessBefore) == 0, "the arguments barrier follows the copy") && ok;
 			ok = Expect(textureBarrier && bufferBarrier && argumentsBarrier && textureBarrier->call != 0 && textureBarrier->call == bufferBarrier->call &&
 					bufferBarrier->call == argumentsBarrier->call, "one barrier call's barriers share its number") && ok;
-			const rhi::MemoryUse* indirect = FindUse(first, argumentsId, rhi::MemoryUseKind::IndirectArguments);
-			ok = Expect(indirect && indirect->offset == 0 && indirect->size == 12 && indirect->call == 1, "the indirect arguments are the first 12 bytes") && ok;
+			ok = Expect(FindUse(first, argumentsId, rhi::MemoryUseKind::IndirectArguments) != nullptr, "the dispatch uses the arguments") && ok;
+			ok = Expect(first.reads.size() == 1 && first.reads[0].object == argumentsId && first.reads[0].offset == 0 && first.reads[0].size == 12 &&
+					first.reads[0].maxCount == 1, "the indirect arguments are the first 12 bytes") && ok;
 		}
 
 		kept.Reset();
@@ -338,24 +354,26 @@ namespace {
 	}
 }
 
-int main() {
+int main(int argc, char** argv) {
+	const char* const backend = argc > 1 ? argv[1] : "vulkan";
+	const bool d3d12 = std::strcmp(backend, "d3d12") == 0;
 	Recorder tap;
 	rhi::SetMemoryTap(&tap, rhi::MemoryTapLevel::Stream);
 	bool ok = false;
 	{
 		rhi::DeviceCreateInfo createInfo{};
-		createInfo.backend = rhi::Backend::Vulkan;
+		createInfo.backend = d3d12 ? rhi::Backend::D3D12 : rhi::Backend::Vulkan;
 		createInfo.enableDebug = true;
 		rhi::DevicePtr device;
-		if (!Check(rhi::CreateVulkanDevice(createInfo, device), "create device")) {
+		if (!Check(d3d12 ? rhi::CreateD3D12Device(createInfo, device) : rhi::CreateVulkanDevice(createInfo, device), "create device")) {
 			rhi::SetMemoryTap(nullptr, rhi::MemoryTapLevel::Off);
 			return 1;
 		}
-		ok = Run(device.Get(), tap);
+		ok = Run(device.Get(), tap, backend);
 		device->CheckDebugMessages();
 	}
 	rhi::SetMemoryTap(nullptr, rhi::MemoryTapLevel::Off);
 	if (!ok) return 1;
-	std::printf("BasicRHIMemoryTapSmoke (vulkan): success\n");
+	std::printf("BasicRHIMemoryTapSmoke (%s): success\n", backend);
 	return 0;
 }

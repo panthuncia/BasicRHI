@@ -293,11 +293,9 @@ namespace rhi {
 		// Simultaneous access (D3D12 RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, always COMMON): the image stays in
 		// VK_IMAGE_LAYOUT_GENERAL, so views and attachments of it are used in GENERAL.
 		bool generalLayoutOnly = false;
-		// The memory tap's placement, set when the tap is on at its creation: its space (MemorySpaceId of its heap; 0 for memory
-		// of its own), and the offset and size of its memory requirements there.
-		uint64_t tapSpace = 0;
-		uint64_t tapOffset = 0, tapSize = 0;
-		bool tapped = false;
+#if BASICRHI_ENABLE_MEMORY_TAP
+		bool tapped = false;  // the memory tap was told of its creation
+#endif
 	};
 
 	struct VulkanImageViewSlot {
@@ -742,13 +740,9 @@ namespace rhi {
 		std::vector<TracyGpuOpenZone> tracyGpuZoneStack;
 		std::vector<TracyGpuZoneEvent> tracyGpuZoneEvents;
 		bool tracyGpuZoneEventsSubmitted = false;
-		// What the list touched since its reset, for the memory tap (rhi::MemoryTapRecord), and with the tap on, its debug labels
-		// since the reset: label i is the null-terminated text at tapLabelText[tapLabelStarts[i]]; tapOpenLabels are the ones
-		// begun and not yet ended, innermost last.
-		MemoryTapRecord memoryTap;
-		std::string tapLabelText;
-		std::vector<uint32_t> tapLabelStarts;
-		std::vector<uint32_t> tapOpenLabels;
+#if BASICRHI_ENABLE_MEMORY_TAP
+		MemoryRecordingRef tapRecording;  // with the memory tap on: what the list touched since its reset, and its debug labels
+#endif
 	};
 
 	// How shaders reach descriptor heaps; fixed for a device (rhi_interop_vulkan.h BindingModelBits).
@@ -889,11 +883,13 @@ namespace rhi {
 		};
 		std::unordered_set<std::string, NameHash, std::equal_to<>> names;
 		std::unordered_map<const char*, const char*> endNames;  // an interned label's "end: <label>" name
+#if BASICRHI_ENABLE_MEMORY_TAP
 		// With the memory tap on: each submission's number, and per slot the number and queue kind of the last submission that
 		// carried its list, so a report names the submission of a list still on the GPU (MemoryStuck).
 		uint64_t nextSubmit = 1;
 		std::array<uint64_t, kSlots> slotSubmits{};
 		std::array<uint8_t, kSlots> slotQueueKinds{};
+#endif
 	};
 
 	struct VulkanDevice {
@@ -1385,12 +1381,14 @@ namespace rhi {
 			};
 			MissTimes missTimes[2];
 		} pipelineBinaries;
+#if BASICRHI_ENABLE_MEMORY_TAP
 		// The memory tap: whether this device is the progress source (SetMemoryProgressSource), and the submission numbers
 		// used when the crash markers number none (bit 62 set).
 		struct TapState {
 			std::atomic<bool> progressSource{ false };
 			std::atomic<uint64_t> submissions{ 0 };
 		} tap;
+#endif
 		std::weak_ptr<VulkanDevice> selfWeak;
 	};
 

@@ -107,9 +107,9 @@ namespace rhi {
 		// (BASICRHI_KEPT_LIST_CHECK) names it in its report.
 		ID3D12Heap* placedHeap = nullptr;
 		uint64_t placedOffset = 0, placedSize = 0;
-		// The memory tap's space (MemorySpaceId of its heap; 0 for memory of its own), set when the tap is on at its creation.
-		uint64_t tapSpace = 0;
-		bool tapped = false;
+#if BASICRHI_ENABLE_MEMORY_TAP
+		bool tapped = false;  // the memory tap was told of its creation
+#endif
 
 		/** @brief Where the buffer starts in res. 0 for a texture or a buffer of its own. */
 		uint64_t BufferOffset() const noexcept { return kind == Dx12ResourceKind::Buffer ? buf.offset : 0; }
@@ -356,8 +356,11 @@ namespace rhi {
 		};
 		LabelStore labels;
 		std::vector<uint32_t> openLabels;
-		// What the list touched since its reset, for the memory tap (rhi::MemoryTapRecord).
-		MemoryTapRecord memoryTap;
+#if BASICRHI_ENABLE_MEMORY_TAP
+		// With the memory tap on: what the list touched since its reset, and the bound resource heap's constant buffers.
+		MemoryRecordingRef tapRecording;
+		const MemorySlotTable* tapSlots = nullptr;
+#endif
 		// With the submit log on (Dx12SubmitLogEnabled): the list's first indirect commands since the reset, for a stall report. The
 		// argument buffer is held, so the report can read what a stuck command reads.
 		struct IndirectRecord {
@@ -479,6 +482,9 @@ namespace rhi {
 		D3D12_GPU_DESCRIPTOR_HANDLE gpuStart{};
 		Dx12Device* dev = nullptr;
 		std::shared_ptr<void> live;  // the live ledger's token
+#if BASICRHI_ENABLE_MEMORY_TAP
+		std::shared_ptr<MemorySlotTable> tapSlots;  // with the memory tap on: a shader-visible heap's constant buffers
+#endif
 	};
 
 	/**
@@ -998,15 +1004,15 @@ namespace rhi {
 			detail::PipelineCacheCounters counters;
 		} pipelineCache;
 
-		// The memory tap: the constant buffer views by descriptor address, so a list's push-index tables name the buffer ranges
-		// they read; the first queue of each kind, whose progress the tap reports; the heap tier.
+#if BASICRHI_ENABLE_MEMORY_TAP
+		// The memory tap: the first queue of each kind, whose progress the tap reports; the heap tier; the submission numbers used
+		// when the crash markers number none (bit 62 set).
 		struct TapState {
-			std::mutex mutex;
-			std::unordered_map<SIZE_T, MemoryUse> cbvs;
 			std::array<std::atomic<ID3D12CommandQueue*>, 3> primary{};
 			uint32_t heapTier = 0;
 			std::atomic<uint64_t> submissions{ 0 };
 		} tap;
+#endif
 
 		// lifetime anchor
 		std::weak_ptr<Dx12Device> selfWeak;
