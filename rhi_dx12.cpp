@@ -13699,11 +13699,14 @@ namespace rhi {
 				BreakIfDebugging();
 				return;
 			}
-			if (B->packed) {
+			if (B->packed)
 				B->name = n;
-				return;
+			else
+				B->res->SetName(s2ws(n).c_str());
+			if (B->tapped && MemoryTapOn()) {
+				const auto handle = r->GetHandle();
+				if (auto* tap = GetMemoryTap()) tap->Renamed(MemoryObjectId(handle.index, handle.generation), n);
 			}
-			B->res->SetName(s2ws(n).c_str());
 		}
 
 		static void tex_map(Resource* r, void** data, uint64_t /*offset*/, uint64_t /*size*/) noexcept {
@@ -13741,6 +13744,10 @@ namespace rhi {
 				return;
 			}
 			T->res->SetName(s2ws(n).c_str());
+			if (T->tapped && MemoryTapOn()) {
+				const auto handle = r->GetHandle();
+				if (auto* tap = GetMemoryTap()) tap->Renamed(MemoryObjectId(handle.index, handle.generation), n);
+			}
 		}
 
 		static void as_setName(AccelerationStructure* as, const char* n) noexcept {

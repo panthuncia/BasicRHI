@@ -9062,6 +9062,10 @@ namespace rhi {
 			if (resourceState) {
 				VkKeepResourceName(*resourceState, name);
 				VkSetObjectName(impl, reinterpret_cast<uint64_t>(resourceState->buffer), VK_OBJECT_TYPE_BUFFER, name);
+				if (resourceState->tapped && name && MemoryTapOn()) {
+					const auto handle = resource->GetHandle();
+					if (auto* tap = GetMemoryTap()) tap->Renamed(MemoryObjectId(handle.index, handle.generation), name);
+				}
 			}
 		}
 
@@ -9082,6 +9086,10 @@ namespace rhi {
 			if (resourceState) {
 				VkKeepResourceName(*resourceState, name);
 				VkSetObjectName(impl, reinterpret_cast<uint64_t>(resourceState->image), VK_OBJECT_TYPE_IMAGE, name);
+				if (resourceState->tapped && name && MemoryTapOn()) {
+					const auto handle = resource->GetHandle();
+					if (auto* tap = GetMemoryTap()) tap->Renamed(MemoryObjectId(handle.index, handle.generation), name);
+				}
 			}
 		}
 
