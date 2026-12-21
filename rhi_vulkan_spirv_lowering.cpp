@@ -260,6 +260,8 @@ namespace rhi::vulkan_binding {
 			bool usesPhysicalPointers = false;
 			bool usesHeapAliases = false;
 			bool usesStorageBufferCbvs = false;
+			bool usesAccelerationStructureAddresses = false;
+			uint32_t addressHeap = 0;  // AddressHeap's variable
 
 			// Type and constant caches (the type manager is not used: the pass adds raw types it would not know).
 			uint32_t uintType = 0, uvec2Type = 0, carryType = 0;
@@ -1389,6 +1391,86 @@ namespace rhi::vulkan_binding {
 				}
 			}
 
+			// accelerationStructuresByAddress: the resource heap as storage buffers { uvec2 address }, read-only.
+			uint32_t AddressHeap() {
+				if (addressHeap == 0) {
+					// A block of its own, so its decorations touch nothing the module already has.
+					const uint32_t block = AddType(spv::Op::OpTypeStruct, { { SPV_OPERAND_TYPE_ID, { Uvec2() } } });
+					Decorate(block, spv::Decoration::Block);
+					DecorateMember(block, 0, spv::Decoration::Offset, 0);
+					Name(block, "BasicRHIAccelerationStructureAddress");
+					const uint32_t array = RuntimeArray(block);
+					addressHeap = AddVariable(Pointer(array, spv::StorageClass::StorageBuffer), spv::StorageClass::StorageBuffer, "BasicRHIAccelerationStructureHeap");
+					Decorate(addressHeap, spv::Decoration::DescriptorSet, target.resourceSet);
+					Decorate(addressHeap, spv::Decoration::Binding, target.resourceBinding);
+					Decorate(addressHeap, spv::Decoration::NonWritable);
+					usesHeapAliases = true;
+					usesAccelerationStructureAddresses = true;
+				}
+				return addressHeap;
+			}
+
+			// a_load, a load of an acceleration structure descriptor, becomes the address at heap element a_element converted to one. The
+			// load keeps its result id, so its users stay as they are.
+			void LoadByAddress(Instruction* a_load, uint32_t a_element, bool a_nonUniform) {
+				const uint32_t heap = AddressHeap();
+				opt::InstructionBuilder builder = Builder(a_load);
+				const uint32_t pointer =
+					builder.AddAccessChain(Pointer(Uvec2(), spv::StorageClass::StorageBuffer), heap, { a_element, UintConstant(0) })->result_id();
+				const uint32_t address = builder.AddLoad(Uvec2(), pointer)->result_id();
+				if (a_nonUniform) {
+					Decorate(pointer, spv::Decoration::NonUniform);
+					Decorate(address, spv::Decoration::NonUniform);
+					context()->AddCapability(spv::Capability::ShaderNonUniform);
+					context()->AddCapability(spv::Capability::StorageBufferArrayNonUniformIndexing);
+				}
+				a_load->SetOpcode(spv::Op::OpConvertUToAccelerationStructureKHR);
+				a_load->SetInOperands({ Operand(SPV_OPERAND_TYPE_ID, { address }) });
+				Update(a_load);
+			}
+
+			// RewriteDescriptor for an acceleration structure in a heap that holds addresses.
+			void RewriteAccelerationStructure(Resource& a_resource) {
+				const uint32_t var = a_resource.var->result_id();
+				const auto load = [&](Instruction* a_user, uint32_t a_pointer, uint32_t a_element, bool a_nonUniform) {
+					if (a_user->opcode() != spv::Op::OpLoad || InOp(a_user, 0) != a_pointer) {
+						CheckDescriptorUse(a_resource, a_user);
+						Fail(a_resource.description, " is used by ", spvOpcodeString(a_user->opcode()), "; only loads of an acceleration structure can be lowered");
+					}
+					LoadByAddress(a_user, a_element, a_nonUniform);
+				};
+				for (Instruction* user : Users(var)) {
+					if (IsBookkeeping(user)) {
+						continue;
+					}
+					const uint32_t element = HeapElement(user, a_resource);
+					if (!a_resource.arrayed) {
+						load(user, var, element, false);
+						continue;
+					}
+					if (!IsAccessChain(user->opcode()) || InOp(user, 0) != var || user->NumInOperands() != 2) {
+						CheckDescriptorUse(a_resource, user);
+						Fail(a_resource.description, ": the descriptor array is used by ", spvOpcodeString(user->opcode()), "; only access chains into it can be lowered");
+					}
+					const uint32_t arrayIndex = InOp(user, 1);
+					const bool nonUniform = Decoration(arrayIndex, spv::Decoration::NonUniform).has_value() ||
+					                        Decoration(user->result_id(), spv::Decoration::NonUniform).has_value();
+					uint32_t index = arrayIndex;
+					if (ConstantValue(element).value_or(1u) != 0) {
+						index = Builder(user).AddIAdd(Uint(), element, arrayIndex)->result_id();
+						if (nonUniform) {
+							Decorate(index, spv::Decoration::NonUniform);
+						}
+					}
+					for (Instruction* chainUser : Users(user->result_id())) {
+						if (!IsBookkeeping(chainUser)) {
+							load(chainUser, user->result_id(), index, nonUniform);
+						}
+					}
+					context()->KillInst(user);
+				}
+			}
+
 			// ---- Blocks: push constants and PhysicalStorageBuffer pointers -------------------------------------------------
 
 			void Step(Walk& a_walk, std::optional<uint32_t> a_index, uint32_t a_stride) const {
@@ -1617,6 +1699,10 @@ namespace rhi::vulkan_binding {
 			void Rewrite(Resource& a_resource) {
 				const BindingMapping& mapping = *a_resource.mapping;
 				const bool sampler = a_resource.kind == VK_SPIRV_RESOURCE_TYPE_SAMPLER_BIT_EXT;
+				if (target.accelerationStructuresByAddress && !target.perType && a_resource.kind == VK_SPIRV_RESOURCE_TYPE_ACCELERATION_STRUCTURE_BIT_EXT) {
+					RewriteAccelerationStructure(a_resource);
+					return;
+				}
 				switch (mapping.source) {
 				case BindingSource::Heap:
 				case BindingSource::StaticSampler: {
@@ -1672,7 +1758,7 @@ namespace rhi::vulkan_binding {
 					context()->AddCapability(spv::Capability::PhysicalStorageBufferAddresses);
 					get_module()->GetMemoryModel()->SetInOperand(0, { uint32_t(spv::AddressingModel::PhysicalStorageBuffer64) });
 				}
-				if (usesStorageBufferCbvs && get_module()->version() < 0x00010300u) {
+				if ((usesStorageBufferCbvs || usesAccelerationStructureAddresses) && get_module()->version() < 0x00010300u) {
 					// The StorageBuffer storage class is core in SPIR-V 1.3; older modules need the extension.
 					bool declared = false;
 					for (Instruction& extension : get_module()->extensions()) {

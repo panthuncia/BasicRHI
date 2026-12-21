@@ -31,6 +31,7 @@ function(_basicrhi_lowering_fixture NAME PROFILE)
 endfunction()
 
 _basicrhi_lowering_fixture(heap_types cs_6_6)
+_basicrhi_lowering_fixture(accel_nonuniform cs_6_6)
 _basicrhi_lowering_fixture(root_constants vs_6_6)
 _basicrhi_lowering_fixture(spill cs_6_6)
 _basicrhi_lowering_fixture(indirect ps_6_6)

@@ -279,6 +279,8 @@ namespace {
 			return false;
 		}
 		a_case.target.staticSamplerElements = a_case.staticSamplerElements;
+		// Structures by address are a mutable heap's form only; with perType a structure keeps its descriptor.
+		a_case.target.accelerationStructuresByAddress = false;
 		LoweringTarget perType = a_case.target;
 		perType.perType = true;
 		for (uint32_t& binding : perType.kindBindings) {
@@ -787,6 +789,31 @@ namespace {
 				a_checks.BoundAt(a_text, "type_FrameC", 0, 14);
 				a_checks.Count(a_text, "= OpVariable %\\S+ Uniform$", 2, "uniform variables (FrameA, FrameB)");
 				a_checks.Has(a_text, "= OpIAdd %uint %\\S+ %uint_10$", "no index + 10 (FrameC)");			};
+			cases.push_back(std::move(c));
+		}
+		{
+			// Acceleration structures by address: the heap slot is read as a storage buffer, the address converted.
+			Case c{ .name = "acceleration structures by address", .fixture = "heap_types", .stage = VK_SHADER_STAGE_COMPUTE_BIT };
+			AddAbiHeaps(c.plan);
+			c.target.accelerationStructuresByAddress = true;
+			c.expect = [](Checks& a_checks, const std::string& a_text) {
+				a_checks.Has(a_text, "OpDecorate %BasicRHIAccelerationStructureHeap Binding 0$", "the address heap is not on the resource heap");
+				a_checks.Has(a_text, "OpDecorate %BasicRHIAccelerationStructureHeap NonWritable$", "the address heap is writable");
+				a_checks.Count(a_text, "= OpConvertUToAccelerationStructureKHR ", 1, "address conversions");
+				a_checks.HasNo(a_text, "= OpTypePointer UniformConstant %accelerationStructureNV$", "acceleration structure descriptors left");
+				a_checks.HasNo(a_text, "OpCapability StorageBufferArrayNonUniformIndexing$", "a non-uniform capability for a uniform index");
+			};
+			cases.push_back(std::move(c));
+		}
+		{
+			// The same with an index that differs between invocations.
+			Case c{ .name = "acceleration structures by address, non-uniform", .fixture = "accel_nonuniform", .stage = VK_SHADER_STAGE_COMPUTE_BIT };
+			AddAbiHeaps(c.plan);
+			c.target.accelerationStructuresByAddress = true;
+			c.expect = [](Checks& a_checks, const std::string& a_text) {
+				a_checks.Count(a_text, "= OpConvertUToAccelerationStructureKHR ", 1, "address conversions");
+				a_checks.Has(a_text, "OpCapability StorageBufferArrayNonUniformIndexing$", "no non-uniform storage buffer indexing capability");
+			};
 			cases.push_back(std::move(c));
 		}
 		{

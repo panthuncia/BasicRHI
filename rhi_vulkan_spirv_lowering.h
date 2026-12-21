@@ -55,6 +55,10 @@ namespace rhi::vulkan_binding {
 		// pipeline whose vertex stage reads the heap as storage buffers and whose fragment stage reads it only as other kinds;
 		// the dead load satisfies it and is dropped when the driver compiles the stage.
 		bool fragmentHeapStorageUse = false;
+		// For a mutable heap (not perType) whose driver takes no acceleration structures in the mutable list: the heap slot of an
+		// acceleration structure holds a storage buffer descriptor over its 8-byte device address, and a load of the descriptor
+		// becomes a load of that address and OpConvertUToAccelerationStructureKHR.
+		bool accelerationStructuresByAddress = false;
 	};
 
 	// Lowers one stage's module. False (and a message in a_error) when the module cannot be lowered: a binding the plan does not
