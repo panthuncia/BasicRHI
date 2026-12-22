@@ -135,6 +135,7 @@ namespace rhi {
             if (!rec || rec->commandBuffer == VK_NULL_HANDLE) return false;
             auto* out = reinterpret_cast<VulkanCmdBufInfo*>(outStruct);
             out->commandBuffer = NativeHandleToVoid(rec->commandBuffer);
+            notes::Opaque(cl, nullptr, {});
             out->version = 1;
             return true;
         }
@@ -159,6 +160,7 @@ namespace rhi {
 
         auto* out = reinterpret_cast<D3D12CmdListInfo*>(outStruct);
         out->cmdList = baseCl.Get();              // ID3D12GraphicsCommandList*
+        notes::Opaque(cl, nullptr, {});
 		out->allocator = requestStreamlineProxy && rec->slProxyCl
 			? nullptr
 			: rec->alloc.Get(); // ID3D12CommandAllocator* (may be null if not tracked)

@@ -3129,6 +3129,7 @@ namespace rhi {
 					}
 					const VkDeviceSize range = (std::min)(resource->bufferSize, maxRange);
 					VkWriteViewRefPair(impl, slot, resource->buffer, resource->deviceAddress, range);
+					notes::NoteBufferViewRef({ r.heap, slot }, address.buffer);
 					r.pairByResource.emplace(key, slot);
 					r.pairs[slot] = { resource->deviceAddress, range, key, true };
 					kept = true;
@@ -3166,6 +3167,7 @@ namespace rhi {
 					const uint64_t poison = VulkanDevice::ViewRefPairs::kPoisonBase + slot * VulkanDevice::ViewRefPairs::kPoisonSpan;
 					const VkDeviceSize span = (std::min<VkDeviceSize>)(VulkanDevice::ViewRefPairs::kPoisonSpan, impl->physicalDeviceProperties.limits.maxStorageBufferRange);
 					VkWriteViewRefPair(impl, slot, VK_NULL_HANDLE, poison, span);
+					notes::NoteBufferViewRef({ r.heap, slot }, {});
 					const VulkanResource* resource = VkResourceState(impl, handle);
 					spdlog::info("Vulkan buffer view ref poison: pair at slot {} released by buffer {}:{} '{}' ({} bytes at 0x{:x}); now covers 0x{:x}", slot,
 						handle.index, handle.generation, resource ? resource->name.data() : "?", record.range, record.address, poison);
@@ -3176,6 +3178,7 @@ namespace rhi {
 					}
 				} else {
 					VkWriteViewRefPair(impl, slot, VK_NULL_HANDLE, 0, 0);
+					notes::NoteBufferViewRef({ r.heap, slot }, {});
 					giveBack = slot;
 				}
 				record.live = false;  // the address stays: the fault report names the freed buffer
@@ -3218,6 +3221,7 @@ namespace rhi {
 			const VkDeviceSize maxRange = impl->physicalDeviceProperties.limits.maxStorageBufferRange;
 			const VkDeviceSize range = (std::min)(static_cast<VkDeviceSize>(resource->bufferSize), maxRange);
 			VkWriteViewRefPair(impl, slot, resource->buffer, resource->deviceAddress, range);
+			notes::NoteBufferViewRef({ r.heap, slot }, to);
 			r.pairByResource.emplace(toKey, slot);
 			r.pairs[slot] = { resource->deviceAddress, range, toKey, true };
 			return Result::Ok;
@@ -6796,6 +6800,7 @@ namespace rhi {
 				{
 					const VkQueueAccessGuard queueAccess(impl, queueState->queue);
 					const int64_t tracedBegin = submittrace::Enabled() ? VkTraceNow() : 0;
+					notes::NativeSubmit(QueueKind::Graphics, "swapchain acquire");
 					submitResult = vkQueueSubmit(queueState->queue, 1, &acquireSubmit, swapchain.acquireFences[slot]);
 					if (tracedBegin && submitResult == VK_SUCCESS) {
 						submittrace::Record record;
@@ -7144,6 +7149,8 @@ namespace rhi {
 				resource.currentLayout = ResourceLayout::Undefined;
 				resource.isSwapchainImage = true;
 				swapchain.imageHandles.push_back(impl->resources.alloc(resource));
+				notes::NoteImported(swapchain.imageHandles.back(), ResourceType::Texture2D, FromVkFormat(swapchain.format), swapchain.width, swapchain.height, 1, 1, 0,
+					"Swapchain image");
 			}
 
 			swapchain.imageCount = imageCount;
@@ -8030,6 +8037,7 @@ namespace rhi {
 			if (!impl || impl->device == VK_NULL_HANDLE) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
+			notes::NativeSubmit(queue->GetKind());
 			// An adopted device presents through its host, so the live memory report (and BASICRHI_MEMORY_DUMP) runs from submits.
 			if (!impl->ownsDevice) {
 				static std::atomic<uint64_t> submits{ 0 };
@@ -9057,7 +9065,6 @@ namespace rhi {
 				return;
 			}
 			VkFlushPreprocessBarrier(*commandListState);
-			if (auto* sink = notes::Current()) sink->Pass(passInfo);
 
 			// On the stack: a pass has at most eight render targets (D3D11's limit, and every Vulkan device's minimum).
 			constexpr size_t kMaxColorAttachments = 8;
@@ -10105,7 +10112,6 @@ namespace rhi {
 			if (!impl || !commandListState || !commandListState->isRecording || commandListState->commandBuffer == VK_NULL_HANDLE || viewports.size == 0) {
 				return;
 			}
-			if (auto* sink = notes::Current()) sink->Area(viewports[0]);
 			if (viewports.size > VMAX_VIEWPORTS(impl)) {
 				spdlog::error("Vulkan SetViewports: {} viewports, the device takes {}", viewports.size, VMAX_VIEWPORTS(impl));
 				VkMarkCommandListError(commandListState, Result::Unsupported);
@@ -10137,7 +10143,6 @@ namespace rhi {
 			if (!impl || !commandListState || !commandListState->isRecording || commandListState->commandBuffer == VK_NULL_HANDLE || scissors.size == 0) {
 				return;
 			}
-			if (auto* sink = notes::Current()) sink->Scissor(scissors[0]);
 			if (scissors.size > VMAX_VIEWPORTS(impl)) {
 				spdlog::error("Vulkan SetScissors: {} scissors, the device takes {}", scissors.size, VMAX_VIEWPORTS(impl));
 				VkMarkCommandListError(commandListState, Result::Unsupported);
@@ -10272,7 +10277,6 @@ namespace rhi {
 				++counts->dispatches;
 				VkCensusWork(*commandListState);
 			}
-			if (auto* sink = notes::Current()) sink->Dispatch(x, y, z);
 
 			if (impl->detailedCheckpoints) {
 				char marker[160]{};
@@ -11018,7 +11022,6 @@ namespace rhi {
 			if (!commandListState || !signatureState || signatureState->args.empty() || !argumentResource || argumentResource->buffer == VK_NULL_HANDLE || maxCommandCount == 0) {
 				return;
 			}
-			if (auto* sink = notes::Current()) sink->Indirect();
 			VkTapIndirect(impl, *commandListState, argumentBuffer, argumentOffset, uint64_t(signatureState->byteStride) * maxCommandCount, maxCommandCount, countBuffer,
 				countOffset);
 
@@ -11484,7 +11487,7 @@ namespace rhi {
 			region.extent.width = src.width ? src.width : VkMipDim(srcTexture->width, src.mip);
 			region.extent.height = src.height ? src.height : VkMipDim(srcTexture->height, src.mip);
 			region.extent.depth = src.depth ? src.depth : (srcTexture->type == ResourceType::Texture3D ? VkMipDim(srcTexture->depthOrLayers, src.mip) : 1u);
-			if (auto* sink = notes::Current()) sink->Copy(region.extent.width, region.extent.height);
+			if (auto* sink = notes::For(*commandList)) sink->Copy(region.extent.width, region.extent.height);
 			VkTapTouch(*commandListState, src.texture);
 			VkTapTouch(*commandListState, dst.texture);
 			vkCmdCopyImage(commandListState->commandBuffer, srcTexture->image, VkCommandLayout(*srcTexture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), dstTexture->image,
@@ -11634,7 +11637,6 @@ namespace rhi {
 			if (!impl || !commandListState || !commandListState->isRecording || commandListState->commandBuffer == VK_NULL_HANDLE || num32 == 0 || !data || !VkBindlessModel(impl)) {
 				return;
 			}
-			if (auto* sink = notes::Current()) sink->Push(static_cast<const uint32_t*>(data), num32);
 
 			VulkanPipelineLayout* layoutState = VkPipelineLayoutState(impl, commandListState->boundLayout);
 			if (!layoutState) {
@@ -12139,6 +12141,7 @@ namespace rhi {
 					const int64_t tracedBegin = submittrace::Enabled() ? VkTraceNow() : 0;
 					signalQueueState->progressUnderWay = hasProgress;
 					timelineLock.unlock();
+					notes::NativeSubmit(QueueKind::Graphics, "present relay");
 					relayResult = vkQueueSubmit(signalQueueState->queue, 1, &relayInfo, VK_NULL_HANDLE);
 					timelineLock.lock();
 					signalQueueState->progressUnderWay = false;
@@ -15457,6 +15460,7 @@ namespace rhi {
 			if (!impl) {
 				return;
 			}
+			notes::NoteGone(handle);
 			VkReleaseViewsForResource(impl, handle);
 			VkReleaseViewRef(impl, handle);
 			if (VulkanResource* resource = VkResourceState(impl, handle)) {
@@ -22965,6 +22969,7 @@ namespace rhi {
 			texture.vt = &g_vktex_rvt;
 			if (desc.debugName) VkSetObjectName(impl, reinterpret_cast<uint64_t>(desc.image), VK_OBJECT_TYPE_IMAGE, desc.debugName);
 			out = MakeTexturePtr(&device, texture, impl->selfWeak.lock());
+			notes::NoteImported(handle, state.type, FromVkFormat(ci.format), ci.extent.width, ci.extent.height, state.depthOrLayers, ci.mipLevels, 0, desc.debugName);
 			return Result::Ok;
 		}
 
@@ -22996,6 +23001,7 @@ namespace rhi {
 			buffer.vt = &g_vkbuf_rvt;
 			if (desc.debugName) VkSetObjectName(impl, reinterpret_cast<uint64_t>(desc.buffer), VK_OBJECT_TYPE_BUFFER, desc.debugName);
 			out = MakeBufferPtr(&device, buffer, impl->selfWeak.lock());
+			notes::NoteImported(handle, ResourceType::Buffer, Format::Unknown, 0, 0, 1, 1, desc.size, desc.debugName);
 			return Result::Ok;
 		}
 
@@ -23297,6 +23303,7 @@ namespace rhi {
 			const ResourceHandle handle = impl->resources.alloc(state);
 			Resource texture{ handle, true }; texture.impl = impl; texture.vt = &g_vktex_rvt;
 			out = MakeTexturePtr(&device, texture, impl->selfWeak.lock());
+			notes::NoteResource(handle, desc);
 			return Result::Ok;
 #else
 			(void)device; (void)sharedHandle; (void)desc;
@@ -23445,6 +23452,7 @@ namespace rhi {
 			resource.impl = impl;
 			resource.vt = &g_vkbuf_rvt;
 			out = MakeBufferPtr(&device, resource, impl->selfWeak.lock());
+			notes::NoteResource(handle, desc);
 			return Result::Ok;
 #else
 			(void)device; (void)sharedHandle; (void)desc;

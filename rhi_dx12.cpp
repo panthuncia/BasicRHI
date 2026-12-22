@@ -2580,14 +2580,24 @@ namespace rhi {
 			Dx12NoteMemoryEvent("free", site, resource->committedBytes, resource->committedName.c_str());
 			impl->resources.free(h);
 		}
+		static Format DxFormatOf(DXGI_FORMAT a_format) noexcept {
+			for (uint32_t i = 1; i <= static_cast<uint32_t>(Format::A8_UNorm); ++i)
+				if (ToDxgi(static_cast<Format>(i)) == a_format) return static_cast<Format>(i);
+			return Format::Unknown;
+		}
+		static void DxNoteSwapchainImage(ResourceHandle a_handle, DXGI_FORMAT a_format, uint32_t a_width, uint32_t a_height) noexcept {
+			notes::NoteImported(a_handle, ResourceType::Texture2D, DxFormatOf(a_format), a_width, a_height, 1, 1, 0, "Swapchain image");
+		}
 		static void d_destroyBuffer(DeviceDeletionContext* d, ResourceHandle h) noexcept
 		{
+			notes::NoteGone(h);
 			Dx12KeptNoteFreed(dx12_detail::Dev(d), h);
 			Dx12ReleaseViewRef(dx12_detail::Dev(d), h);
 			Dx12FreeResource(dx12_detail::Dev(d), h, "Buffer");
 		}
 		static void d_destroyTexture(DeviceDeletionContext* d, ResourceHandle h) noexcept
 		{
+			notes::NoteGone(h);
 			Dx12KeptNoteFreed(dx12_detail::Dev(d), h);
 			Dx12FreeResource(dx12_detail::Dev(d), h, "Texture");
 		}
@@ -3036,7 +3046,7 @@ namespace rhi {
 				// Register as a TextureHandle
 				Dx12Resource t(imgs[i], desc.Format, w, h, 1, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, impl);
 				imgHandles[i] = impl->resources.alloc(t);
-
+				DxNoteSwapchainImage(imgHandles[i], desc.Format, w, h);
 			}
 
 			auto scWrap = Dx12Swapchain(
@@ -4609,6 +4619,7 @@ namespace rhi {
 					ref = refAt(found->second);  // another thread made it meanwhile
 				} else {
 					Dx12WriteViewRefPair(impl, slot, view.resource, view.width, view.unordered, view.start);
+					notes::NoteBufferViewRef({ r.heap, slot }, address.buffer);
 					r.pairByResource.emplace(key, slot);
 					kept = true;
 					ref = refAt(slot);
@@ -4650,6 +4661,7 @@ namespace rhi {
 			const uint32_t slot = found->second;
 			r.pairByResource.erase(found);
 			Dx12WriteViewRefPair(impl, slot, source.resource, source.width, source.unordered, source.start);
+			notes::NoteBufferViewRef({ r.heap, slot }, to);
 			r.pairByResource.emplace(toKey, slot);
 			return Result::Ok;
 		}
@@ -4686,6 +4698,7 @@ namespace rhi {
 				slot = found->second;
 				r.pairByResource.erase(found);
 				Dx12WriteViewRefPair(impl, slot, nullptr, 4, false);
+				notes::NoteBufferViewRef({ r.heap, slot }, {});
 				r.loggedFull = false;
 				source = r.source;
 			}
@@ -7307,6 +7320,7 @@ namespace rhi {
 					return;
 				}
 				ID3D12CommandList* lists[] = { list.Get() };
+				notes::NativeSubmit(QueueKind::Copy, "stall readback");
 				copyQueue->ExecuteCommandLists(1, lists);
 				copyQueue->Signal(fence.Get(), 1);
 				const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -7632,6 +7646,7 @@ namespace rhi {
 			if (!dev) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
+			notes::NativeSubmit(q->GetKind());
 			// Before the queue's lock: the signal may come from another thread's submission to this queue.
 			Dx12WaitForSubmittedSignals(dev, s, lists);
 			std::lock_guard progressLock(*qs->progressMutex);
@@ -12418,6 +12433,7 @@ namespace rhi {
 
 			Dx12NoteCommand(rec, "CopyTextureRegion(dst subresource, src subresource, width << 32 | height)", dxDst.SubresourceIndex, dxSrc.SubresourceIndex,
 				(uint64_t(srcW) << 32) | srcH);
+			if (auto* sink = notes::For(*cl)) sink->Copy(srcW, srcH);
 			// A whole subresource (no offset, zero extent; a depth of 1 is the whole of a 2D one) is copied with no box: D3D12 then
 			// copies the subresource as stored, which for a block-compressed mip smaller than a block (2x2, 1x1) is the whole block.
 			// A box of the mip's own size is not a multiple of the block there, and the copy is invalid.
@@ -13112,6 +13128,7 @@ namespace rhi {
 				{
 					s->imageHandles[i] = dev->resources.alloc(t);
 				}
+				DxNoteSwapchainImage(s->imageHandles[i], newFmt, s->w, s->h);
 			}
 
 			s->current = s->pSlProxySC->GetCurrentBackBufferIndex();
@@ -14983,6 +15000,16 @@ namespace rhi {
 	}
 
 	namespace dx12 {
+		// The name the resource's maker gave it, or an empty one.
+		static std::string NativeName(ID3D12Resource* resource) noexcept {
+			wchar_t name[128]{};
+			UINT size = sizeof(name) - sizeof(wchar_t);
+			std::string out;
+			if (FAILED(resource->GetPrivateData(WKPDID_D3DDebugObjectNameW, &size, name))) return out;
+			for (const wchar_t* c = name; *c; ++c) out.push_back(*c < 128 ? static_cast<char>(*c) : '?');
+			return out;
+		}
+
 		Result import_resource(Device device, ID3D12Resource* resource, ResourcePtr& out) noexcept
 		{
 			if (!device || device.vt != &g_devvt || !device.impl || !resource)
@@ -14998,6 +15025,7 @@ namespace rhi {
 				imported.impl = impl;
 				imported.vt = &g_buf_rvt;
 				out = MakeBufferPtr(&device, imported, impl->selfWeak.lock());
+				notes::NoteImported(handle, ResourceType::Buffer, Format::Unknown, 0, 0, 1, 1, desc.Width, NativeName(resource).c_str());
 			} else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
 				desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
 				desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
@@ -15010,6 +15038,9 @@ namespace rhi {
 				imported.impl = impl;
 				imported.vt = &g_tex_rvt;
 				out = MakeTexturePtr(&device, imported, impl->selfWeak.lock());
+				notes::NoteImported(handle, desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? ResourceType::Texture3D
+					: desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? ResourceType::Texture1D : ResourceType::Texture2D,
+					DxFormatOf(desc.Format), static_cast<uint32_t>(desc.Width), desc.Height, desc.DepthOrArraySize, desc.MipLevels, 0, NativeName(resource).c_str());
 			} else {
 				return Result::InvalidArgument;
 			}

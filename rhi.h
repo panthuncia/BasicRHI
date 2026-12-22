@@ -2667,6 +2667,18 @@ namespace rhi {
 		void (*setName)(Pipeline*, const char*) noexcept;
 		uint32_t abi_version = 1;
 	};
+	// Defined in rhi_object_notes.h.
+	namespace notes {
+		inline void NoteView(DescriptorSlot, ResourceHandle, const SrvDesc&) noexcept;
+		inline void NoteView(DescriptorSlot, ResourceHandle, const UavDesc&) noexcept;
+		inline void NoteView(DescriptorSlot, ResourceHandle, const CbvDesc&) noexcept;
+		inline void NoteView(DescriptorSlot, ResourceHandle, const RtvDesc&) noexcept;
+		inline void NoteView(DescriptorSlot, ResourceHandle, const DsvDesc&) noexcept;
+		inline void NoteSampler(DescriptorSlot) noexcept;
+		inline void NoteName(ResourceHandle, const char*) noexcept;
+		inline void NoteName(PipelineHandle, const char*) noexcept;
+	}
+
 	class Pipeline {
 	public:
 		Pipeline() = default;
@@ -2679,7 +2691,10 @@ namespace rhi {
 		constexpr bool IsValid() const noexcept { return static_cast<bool>(*this); }
 		constexpr void Reset() noexcept { impl = nullptr; vt = nullptr; }
 		const PipelineHandle& GetHandle() const noexcept { return handle; }
-		void SetName(const char* n) noexcept { vt->setName(this, n); }
+		void SetName(const char* n) noexcept {
+			notes::NoteName(handle, n);
+			vt->setName(this, n);
+		}
 	private:
 		PipelineHandle handle;
 	};
@@ -3012,6 +3027,7 @@ namespace rhi {
 		inline void Map(void** data, uint64_t offset = 0, uint64_t size = ~0ull) noexcept { vt->map(this, data, offset, size); }
 		inline void Unmap(uint64_t writeOffset, uint64_t writeSize) noexcept { vt->unmap(this, writeOffset, writeSize); }
 		inline void SetName(const char* n) noexcept {
+			notes::NoteName(handle, n);
 			vt->setName(this, n);
 		}
 	private:
@@ -3300,7 +3316,7 @@ namespace rhi {
 		bool SupportsCheckedEnd() const noexcept { return IsValid() && vt->abi_version >= 6 && vt->endChecked; }
 		bool SupportsDebugLabels() const noexcept { return IsValid() && vt->abi_version >= 7 && vt->beginDebugLabel && vt->endDebugLabel && vt->insertDebugLabel; }
 		bool SupportsSecondaryLists() const noexcept { return IsValid() && vt->abi_version >= 8 && vt->beginSecondary && vt->executeCommands; }
-		Result EndChecked() noexcept { return SupportsCheckedEnd() ? vt->endChecked(this) : Result::Unsupported; }
+		Result EndChecked() noexcept;
 		/**
 		 * @brief Resets the list onto `ca` and, for a primary list, begins it. When `ca` is the allocator the list came
 		 * from, only this list is reset. Several lists can then share one allocator, if it SupportsSharedLists. Any reset,
@@ -3328,10 +3344,8 @@ namespace rhi {
 		// Builds OMM arrays (see RayTracingOpacityMicromapArrayBuildDesc). Before a CLAS/BLAS build reads the result, barrier the
 		// array's buffer BuildRaytracingAccelerationStructure/RaytracingAccelerationStructureWrite -> same sync/RaytracingAccelerationStructureRead.
 		void BuildOpacityMicromapArrays(const RayTracingOpacityMicromapArrayBuildDesc* descs, uint32_t count) noexcept;
-		inline void ClearRenderTargetView(DescriptorSlot s, const ClearValue& c) noexcept { vt->clearRenderTargetViewBySlot(this, s, c); }
-		inline void ClearDepthStencilView(DescriptorSlot s, bool clearDepth, bool clearStencil, float depth, uint8_t stencil) noexcept {
-			vt->clearDepthStencilViewBySlot(this, s, clearDepth, clearStencil, depth, stencil);
-		}
+		void ClearRenderTargetView(DescriptorSlot s, const ClearValue& c) noexcept;
+		void ClearDepthStencilView(DescriptorSlot s, bool clearDepth, bool clearStencil, float depth, uint8_t stencil) noexcept;
 		void ExecuteIndirect(CommandSignatureHandle sig,
 			ResourceHandle argBuf, uint64_t argOff,
 			ResourceHandle cntBuf, uint64_t cntOff,
@@ -3371,25 +3385,19 @@ namespace rhi {
 		 * before the secondaries and drop a rebind of the same buffer. Secondaries that continue the rendering of a buffer
 		 * wrapped with AdoptCommandBuffer run in its owner's pass, so binding after them is left to the owner.
 		 */
-		void ExecuteCommands(Span<CommandList* const> lists) noexcept {
-			if (SupportsSecondaryLists()) vt->executeCommands(this, lists);
-		}
+		void ExecuteCommands(Span<CommandList* const> lists) noexcept;
 		/**
 		 * @brief Sets the stencil reference value that pipelines with DepthStencilState::stencilEnable compare and write.
 		 * Both faces use it, as OMSetStencilRef does. A list (and each secondary) starts at 0, and the value holds across
 		 * pipeline binds, passes and ExecuteCommands until it is set again. Valid inside and outside a pass.
 		 */
-		void SetStencilRef(uint32_t reference) noexcept {
-			if (IsValid() && vt->abi_version >= 9 && vt->setStencilRef) vt->setStencilRef(this, reference);
-		}
+		void SetStencilRef(uint32_t reference) noexcept;
 		/**
 		 * @brief Sets the constant that BlendFactor::BlendFactor and InvBlendFactor read, as OMSetBlendFactor does.
 		 * A list (and each secondary) starts at {1, 1, 1, 1}, D3D11's default, and the value holds across pipeline binds,
 		 * passes and ExecuteCommands until it is set again. Valid inside and outside a pass.
 		 */
-		void SetBlendFactor(const float rgba[4]) noexcept {
-			if (IsValid() && vt->abi_version >= 9 && vt->setBlendFactor && rgba) vt->setBlendFactor(this, rgba);
-		}
+		void SetBlendFactor(const float rgba[4]) noexcept;
 		/**
 		 * @brief Sets viewports 0..n-1 (Viewport: D3D's convention on every backend). BeginPass and BeginSecondary set
 		 * viewport 0 to the render area; this replaces it for the draws after it, inside the pass. More than one needs
@@ -3397,16 +3405,12 @@ namespace rhi {
 		 * device supports fails the list. D3D12 bundles cannot set viewports: in a secondary this needs
 		 * FixedFunctionFeatureInfo::secondaryViewportScissor (Vulkan only), and fails the list without it.
 		 */
-		void SetViewports(Span<const Viewport> viewports) noexcept {
-			if (IsValid() && vt->abi_version >= 9 && vt->setViewports && viewports.size != 0) vt->setViewports(this, viewports);
-		}
+		void SetViewports(Span<const Viewport> viewports) noexcept;
 		/**
 		 * @brief Sets scissors 0..n-1, as SetViewports sets viewports. Scissoring is always on, on both backends. In a
 		 * secondary it needs FixedFunctionFeatureInfo::secondaryViewportScissor, as SetViewports.
 		 */
-		void SetScissors(Span<const ScissorRect> scissors) noexcept {
-			if (IsValid() && vt->abi_version >= 9 && vt->setScissors && scissors.size != 0) vt->setScissors(this, scissors);
-		}
+		void SetScissors(Span<const ScissorRect> scissors) noexcept;
 		void ClearUavUint(const UavClearInfo& u, const UavClearUint& v) noexcept;
 		void ClearUavFloat(const UavClearInfo& u, const UavClearFloat& v) noexcept;
 		void CopyTextureToBuffer(const BufferTextureCopyFootprint& r) noexcept;
@@ -3856,7 +3860,7 @@ namespace rhi {
 		}
 		constexpr bool IsValid() const noexcept { return static_cast<bool>(*this); }
 		constexpr void Reset() noexcept { impl = nullptr; vt = nullptr; }
-		Result CreatePipeline(const PipelineStreamItem* items, uint32_t count, PipelinePtr& out) noexcept { return vt->createPipelineFromStream(this, items, count, out); }
+		Result CreatePipeline(const PipelineStreamItem* items, uint32_t count, PipelinePtr& out) noexcept;
 		Result CreateWorkGraph(const WorkGraphDesc& d, WorkGraphPtr& out) noexcept {
 			return vt->createWorkGraph ? vt->createWorkGraph(this, d, out) : Result::Unsupported;
 		}
@@ -3890,7 +3894,7 @@ namespace rhi {
 		void DestroySwapchain(Swapchain* sc) noexcept { deletionContext.DestroySwapchain(sc); }
 		Result CreatePipelineLayout(const PipelineLayoutDesc& d, PipelineLayoutPtr& out) noexcept { return vt->createPipelineLayout(this, d, out); }
 		void DestroyPipelineLayout(PipelineLayoutHandle h) noexcept { deletionContext.DestroyPipelineLayout(h); }
-		Result CreateCommandSignature(const CommandSignatureDesc& d, const PipelineLayoutHandle layout, CommandSignaturePtr& out) noexcept { return vt->createCommandSignature(this, d, layout, out); }
+		Result CreateCommandSignature(const CommandSignatureDesc& d, const PipelineLayoutHandle layout, CommandSignaturePtr& out) noexcept;
 		void DestroyCommandSignature(CommandSignatureHandle h) noexcept { deletionContext.DestroyCommandSignature(h); }
 		Result CreateIndirectPipelineSet(const IndirectPipelineSetDesc& d, IndirectPipelineSetPtr& out) noexcept {
 			return vt->createIndirectPipelineSet ? vt->createIndirectPipelineSet(this, d, out) : Result::Unsupported;
@@ -3901,36 +3905,54 @@ namespace rhi {
 		void DestroyIndirectPipelineSet(IndirectPipelineSetHandle h) noexcept { deletionContext.DestroyIndirectPipelineSet(h); }
 		Result CreateDescriptorHeap(const DescriptorHeapDesc& d, DescriptorHeapPtr& out) noexcept { return vt->createDescriptorHeap(this, d, out); }
 		void DestroyDescriptorHeap(DescriptorHeapHandle h) noexcept { deletionContext.DestroyDescriptorHeap(h); }
-		Result CreateConstantBufferView(DescriptorSlot s, const ResourceHandle& b, const CbvDesc& d) noexcept { return vt->createConstantBufferView(this, s, b, d); }
+		Result CreateConstantBufferView(DescriptorSlot s, const ResourceHandle& b, const CbvDesc& d) noexcept { 
+			notes::NoteView(s, b, d);
+			return vt->createConstantBufferView(this, s, b, d);
+		}
 		// An invalid resource writes a null view (reads return zero; textures need a format). Vulkan needs
 		// VK_EXT_robustness2 nullDescriptor and returns Unsupported without it.
-		Result CreateShaderResourceView(DescriptorSlot s, const ResourceHandle& resource, const SrvDesc& d) noexcept { return vt->createShaderResourceView(this, s, resource, d); }
-		Result CreateUnorderedAccessView(DescriptorSlot s, const ResourceHandle& resource, const UavDesc& d) noexcept { return vt->createUnorderedAccessView(this, s, resource, d); }
-		Result CreateSampler(DescriptorSlot s, const SamplerDesc& d) noexcept { return vt->createSampler(this, s, d); }
-		Result CreateRenderTargetView(DescriptorSlot s, const ResourceHandle& resource, const RtvDesc& d) noexcept { return vt->createRenderTargetView(this, s, resource, d); }
-		Result CreateDepthStencilView(DescriptorSlot s, const ResourceHandle& resource, const DsvDesc& d) noexcept { return vt->createDepthStencilView(this, s, resource, d); }
+		Result CreateShaderResourceView(DescriptorSlot s, const ResourceHandle& resource, const SrvDesc& d) noexcept { 
+			notes::NoteView(s, resource, d);
+			return vt->createShaderResourceView(this, s, resource, d);
+		}
+		Result CreateUnorderedAccessView(DescriptorSlot s, const ResourceHandle& resource, const UavDesc& d) noexcept { 
+			notes::NoteView(s, resource, d);
+			return vt->createUnorderedAccessView(this, s, resource, d);
+		}
+		Result CreateSampler(DescriptorSlot s, const SamplerDesc& d) noexcept {
+			notes::NoteSampler(s);
+			return vt->createSampler(this, s, d);
+		}
+		Result CreateRenderTargetView(DescriptorSlot s, const ResourceHandle& resource, const RtvDesc& d) noexcept { 
+			notes::NoteView(s, resource, d);
+			return vt->createRenderTargetView(this, s, resource, d);
+		}
+		Result CreateDepthStencilView(DescriptorSlot s, const ResourceHandle& resource, const DsvDesc& d) noexcept { 
+			notes::NoteView(s, resource, d);
+			return vt->createDepthStencilView(this, s, resource, d);
+		}
 		Result CreateCommandAllocator(const QueueKind q, CommandAllocatorPtr& out) noexcept { return vt->createCommandAllocator(this, q, out); }
 		/** @brief A command allocator for the lists submitted to this queue (its family, which its kind's primary queue may not share). */
 		Result CreateCommandAllocator(const Queue& q, CommandAllocatorPtr& out) noexcept {
 			return vt->createCommandAllocatorForQueue ? vt->createCommandAllocatorForQueue(this, q, out) : vt->createCommandAllocator(this, q.GetKind(), out);
 		}
 		void DestroyCommandAllocator(CommandAllocator* a) noexcept { deletionContext.DestroyCommandAllocator(a); }
-		Result CreateCommittedResource(const ResourceDesc& d, ResourcePtr& out) noexcept { return vt->createCommittedResource(this, d, out); }
+		Result CreateCommittedResource(const ResourceDesc& d, ResourcePtr& out) noexcept;
 		void DestroySampler(SamplerHandle h) noexcept { deletionContext.DestroySampler(h); }
 		void DestroyPipeline(PipelineHandle h) noexcept { deletionContext.DestroyPipeline(h); }
 		void DestroyWorkGraph(WorkGraphHandle h) noexcept { deletionContext.DestroyWorkGraph(h); }
 		void DestroyBuffer(ResourceHandle h) noexcept { deletionContext.DestroyBuffer(h); }
 		void DestroyTexture(ResourceHandle h) noexcept { deletionContext.DestroyTexture(h); }
 		uint32_t GetDescriptorHandleIncrementSize(DescriptorHeapType t) noexcept { return vt->getDescriptorHandleIncrementSize(this, t); }
-		Result CreateTimeline(TimelinePtr& out, uint64_t initial = 0, const char* name = nullptr, bool shared = false) noexcept { return vt->createTimeline(this, initial, name, shared, out); }
+		Result CreateTimeline(TimelinePtr& out, uint64_t initial = 0, const char* name = nullptr, bool shared = false) noexcept;
 		void DestroyTimeline(TimelineHandle t) noexcept { deletionContext.DestroyTimeline(t); }
 		Result CreateHeap(const HeapDesc& h, HeapPtr& out) const noexcept { return vt->createHeap(this, h, out); }
 		void DestroyHeap(HeapHandle h) noexcept { deletionContext.DestroyHeap(h); }
-		Result CreatePlacedResource(const HeapHandle heap, const uint64_t offset, const ResourceDesc& rd, ResourcePtr& out) noexcept { return vt->createPlacedResource(this, heap, offset, rd, out); }
+		Result CreatePlacedResource(const HeapHandle heap, const uint64_t offset, const ResourceDesc& rd, ResourcePtr& out) noexcept;
 		Result CreateQueryPool(const QueryPoolDesc& d, QueryPoolPtr& out) noexcept { return vt->createQueryPool(this, d, out); }
 		void DestroyQueryPool(QueryPoolHandle h) noexcept { deletionContext.DestroyQueryPool(h); }
 		Result GetAccelerationStructurePrebuildInfo(const AccelerationStructureBuildInputs& inputs, AccelerationStructurePrebuildInfo& out) noexcept { return vt->getAccelerationStructurePrebuildInfo(this, inputs, &out); }
-		Result CreateAccelerationStructure(const AccelerationStructureDesc& d, AccelerationStructurePtr& out) noexcept { return vt->createAccelerationStructure(this, d, out); }
+		Result CreateAccelerationStructure(const AccelerationStructureDesc& d, AccelerationStructurePtr& out) noexcept;
 		void DestroyAccelerationStructure(AccelerationStructureHandle h) noexcept { deletionContext.DestroyAccelerationStructure(h); }
 		uint64_t GetAccelerationStructureDeviceAddress(AccelerationStructureHandle h) noexcept { return vt->getAccelerationStructureDeviceAddress(this, h); }
 		uint64_t GetBufferDeviceAddress(GpuBufferAddress address) noexcept { return vt->getBufferDeviceAddress ? vt->getBufferDeviceAddress(this, address) : 0; }
@@ -4187,53 +4209,219 @@ namespace rhi {
 	};
 
 
-	inline Result Queue::Submit(Span<CommandList> lists, const SubmitDesc& s) noexcept { return vt->submit(this, lists, s); }
-	inline Result Queue::Signal(const TimelinePoint& p) noexcept { return vt->signal(this, p); }
-	inline Result Queue::Wait(const TimelinePoint& p) noexcept { return vt->wait(this, p); }
+}
+
+#include "rhi_notes.h"
+#include "rhi_object_notes.h"
+
+namespace rhi {
+	inline Result Device::CreatePipeline(const PipelineStreamItem* items, uint32_t count, PipelinePtr& out) noexcept {
+		const Result result = vt->createPipelineFromStream(this, items, count, out);
+		if (result == Result::Ok && out) notes::NotePipeline(out->GetHandle(), items, count);
+		return result;
+	}
+	inline Result Device::CreateCommittedResource(const ResourceDesc& d, ResourcePtr& out) noexcept {
+		const Result result = vt->createCommittedResource(this, d, out);
+		if (result == Result::Ok && out) notes::NoteResource(out->GetHandle(), d);
+		return result;
+	}
+	inline Result Device::CreatePlacedResource(const HeapHandle heap, const uint64_t offset, const ResourceDesc& rd, ResourcePtr& out) noexcept {
+		const Result result = vt->createPlacedResource(this, heap, offset, rd, out);
+		if (result == Result::Ok && out) notes::NoteResource(out->GetHandle(), rd, heap, offset);
+		return result;
+	}
+	inline Result Device::CreateCommandSignature(const CommandSignatureDesc& d, const PipelineLayoutHandle layout, CommandSignaturePtr& out) noexcept {
+		const Result result = vt->createCommandSignature(this, d, layout, out);
+		if (result == Result::Ok && out) notes::NoteSignature(out->GetHandle(), d);
+		return result;
+	}
+	inline Result Device::CreateAccelerationStructure(const AccelerationStructureDesc& d, AccelerationStructurePtr& out) noexcept {
+		const Result result = vt->createAccelerationStructure(this, d, out);
+		if (result == Result::Ok && out) notes::NoteAccelerationStructure(out->GetHandle(), d);
+		return result;
+	}
+	inline Result Device::CreateTimeline(TimelinePtr& out, uint64_t initial, const char* name, bool shared) noexcept {
+		const Result result = vt->createTimeline(this, initial, name, shared, out);
+		if (result == Result::Ok && out) notes::NoteTimeline(out->GetHandle(), name);
+		return result;
+	}
+
+	inline Result Queue::Submit(Span<CommandList> lists, const SubmitDesc& s) noexcept {
+		if (auto* sink = notes::Submissions().load(std::memory_order_acquire)) sink->Submit(*this, lists, s);
+		const notes::SubmitScope submitting;
+		return vt->submit(this, lists, s);
+	}
+	inline Result Queue::Signal(const TimelinePoint& p) noexcept {
+		if (auto* sink = notes::Submissions().load(std::memory_order_acquire)) sink->Signal(*this, p);
+		return vt->signal(this, p);
+	}
+	inline Result Queue::Wait(const TimelinePoint& p) noexcept {
+		if (auto* sink = notes::Submissions().load(std::memory_order_acquire)) sink->Wait(*this, p);
+		return vt->wait(this, p);
+	}
 	inline void Queue::CheckDebugMessages() noexcept { if (vt->checkDebugMessages) vt->checkDebugMessages(this); }
 
 	inline uint32_t Swapchain::ImageCount() noexcept { return vt->imageCount(this); }
 	inline uint32_t Swapchain::CurrentImageIndex() noexcept { return vt->currentImageIndex(this); }
 	//inline ViewHandle Swapchain::RTV(uint32_t i) noexcept { return vt->rtv(this, i); }
 	inline ResourceHandle Swapchain::Image(uint32_t i) noexcept { return vt->image(this, i); }
-	inline Result Swapchain::Present(bool vsync) noexcept { return vt->present(this, vsync, nullptr); }
-	inline Result Swapchain::Present(bool vsync, const PresentSyncDesc& sync) noexcept { return vt->present(this, vsync, &sync); }
+	inline Result Swapchain::Present(bool vsync) noexcept {
+		if (auto* sink = notes::Submissions().load(std::memory_order_acquire)) sink->Present(*this, nullptr);
+		return vt->present(this, vsync, nullptr);
+	}
+	inline Result Swapchain::Present(bool vsync, const PresentSyncDesc& sync) noexcept {
+		if (auto* sink = notes::Submissions().load(std::memory_order_acquire)) sink->Present(*this, &sync);
+		return vt->present(this, vsync, &sync);
+	}
 
-	inline void CommandList::End() noexcept { vt->end(this); }
-	inline void CommandList::Recycle(const CommandAllocator& alloc) noexcept { vt->recycle(this, alloc); }
-	inline void CommandList::BeginPass(const PassBeginInfo& p) noexcept { vt->beginPass(this, p); }
-	inline void CommandList::EndPass() noexcept { vt->endPass(this); }
-	inline void CommandList::Barriers(const BarrierBatch& b) noexcept { vt->barriers(this, b); }
-	inline void CommandList::BindLayout(PipelineLayoutHandle l) noexcept { vt->bindLayout(this, l); }
-	inline void CommandList::BindPipeline(PipelineHandle p) noexcept { vt->bindPipeline(this, p); }
-	inline void CommandList::SetVertexBuffers(uint32_t startSlot, uint32_t numViews, VertexBufferView* pBufferViews) noexcept { vt->setVertexBuffers(this, startSlot, numViews, pBufferViews); }
-	inline void CommandList::SetIndexBuffer(const IndexBufferView& v) noexcept { vt->setIndexBuffer(this, v); }
-	inline void CommandList::Draw(uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) noexcept { vt->draw(this, v, i, fv, fi); }
-	inline void CommandList::DrawIndexed(uint32_t i, uint32_t inst, uint32_t firstIdx, int32_t vOff, uint32_t firstI) noexcept { vt->drawIndexed(this, i, inst, firstIdx, vOff, firstI); }
-	inline void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) noexcept { vt->dispatch(this, x, y, z); }
-	inline void CommandList::BuildAccelerationStructures(const AccelerationStructureBuildDesc* descs, uint32_t count) noexcept { vt->buildAccelerationStructures(this, descs, count); }
-	inline void CommandList::CopyAccelerationStructure(const AccelerationStructureCopyDesc& desc) noexcept { vt->copyAccelerationStructure(this, desc); }
-	inline void CommandList::WriteAccelerationStructureProperties(const AccelerationStructurePropertiesDesc& desc) noexcept { vt->writeAccelerationStructureProperties(this, desc); }
-	inline void CommandList::TraceRays(const RayTracingDispatchDesc& desc) noexcept { vt->traceRays(this, desc); }
-	inline void CommandList::TraceRaysIndirect(const RayTracingDispatchIndirectDesc& desc) noexcept { vt->traceRaysIndirect(this, desc); }
-	inline void CommandList::ExecuteIndirectRtasOperations(const RayTracingRtasOperationDesc* descs, uint32_t count) noexcept { if (vt->executeIndirectRtasOperations) vt->executeIndirectRtasOperations(this, descs, count); }
-	inline void CommandList::BuildOpacityMicromapArrays(const RayTracingOpacityMicromapArrayBuildDesc* descs, uint32_t count) noexcept { if (vt->buildOpacityMicromapArrays) vt->buildOpacityMicromapArrays(this, descs, count); }
+	inline void CommandList::End() noexcept {
+		if (auto* lists = notes::Lists().load(std::memory_order_acquire)) lists->Ended(*this);
+		vt->end(this);
+	}
+	inline Result CommandList::EndChecked() noexcept {
+		if (!SupportsCheckedEnd()) return Result::Unsupported;
+		if (auto* lists = notes::Lists().load(std::memory_order_acquire)) lists->Ended(*this);
+		return vt->endChecked(this);
+	}
+	inline void CommandList::ClearRenderTargetView(DescriptorSlot s, const ClearValue& c) noexcept {
+		if (auto* sink = notes::For(*this)) sink->ClearRenderTarget(s, c);
+		vt->clearRenderTargetViewBySlot(this, s, c);
+	}
+	inline void CommandList::ClearDepthStencilView(DescriptorSlot s, bool clearDepth, bool clearStencil, float depth, uint8_t stencil) noexcept {
+		if (auto* sink = notes::For(*this)) sink->ClearDepthStencil(s, clearDepth, clearStencil, depth, stencil);
+		vt->clearDepthStencilViewBySlot(this, s, clearDepth, clearStencil, depth, stencil);
+	}
+	inline void CommandList::ExecuteCommands(Span<CommandList* const> lists) noexcept {
+		if (!SupportsSecondaryLists()) return;
+		if (auto* sink = notes::For(*this)) sink->ExecuteLists(lists);
+		vt->executeCommands(this, lists);
+	}
+	inline void CommandList::SetStencilRef(uint32_t reference) noexcept {
+		if (!IsValid() || vt->abi_version < 9 || !vt->setStencilRef) return;
+		if (auto* sink = notes::For(*this)) sink->StencilRef(reference);
+		vt->setStencilRef(this, reference);
+	}
+	inline void CommandList::SetBlendFactor(const float rgba[4]) noexcept {
+		if (!IsValid() || vt->abi_version < 9 || !vt->setBlendFactor || !rgba) return;
+		if (auto* sink = notes::For(*this)) sink->BlendFactor(rgba);
+		vt->setBlendFactor(this, rgba);
+	}
+	inline void CommandList::SetViewports(Span<const Viewport> viewports) noexcept {
+		if (!IsValid() || vt->abi_version < 9 || !vt->setViewports || viewports.size == 0) return;
+		if (auto* sink = notes::For(*this)) sink->Viewports(viewports);
+		vt->setViewports(this, viewports);
+	}
+	inline void CommandList::SetScissors(Span<const ScissorRect> scissors) noexcept {
+		if (!IsValid() || vt->abi_version < 9 || !vt->setScissors || scissors.size == 0) return;
+		if (auto* sink = notes::For(*this)) sink->Scissors(scissors);
+		vt->setScissors(this, scissors);
+	}
+	inline void CommandList::Recycle(const CommandAllocator& alloc) noexcept {
+		if (auto* lists = notes::Lists().load(std::memory_order_acquire)) lists->Begun(*this);
+		vt->recycle(this, alloc);
+	}
+	inline void CommandList::BeginPass(const PassBeginInfo& p) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Pass(p);
+		vt->beginPass(this, p);
+	}
+	inline void CommandList::EndPass() noexcept {
+		if (auto* sink = notes::For(*this)) sink->EndPass();
+		vt->endPass(this);
+	}
+	inline void CommandList::Barriers(const BarrierBatch& b) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Barriers(b);
+		vt->barriers(this, b);
+	}
+	inline void CommandList::BindLayout(PipelineLayoutHandle l) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Layout(l);
+		vt->bindLayout(this, l);
+	}
+	inline void CommandList::BindPipeline(PipelineHandle p) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Pipeline(p);
+		vt->bindPipeline(this, p);
+	}
+	inline void CommandList::SetVertexBuffers(uint32_t startSlot, uint32_t numViews, VertexBufferView* pBufferViews) noexcept {
+		if (auto* sink = notes::For(*this)) sink->VertexBuffers(startSlot, { pBufferViews, numViews });
+		vt->setVertexBuffers(this, startSlot, numViews, pBufferViews);
+	}
+	inline void CommandList::SetIndexBuffer(const IndexBufferView& v) noexcept {
+		if (auto* sink = notes::For(*this)) sink->IndexBuffer(v);
+		vt->setIndexBuffer(this, v);
+	}
+	inline void CommandList::Draw(uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Draw(v, i, fv, fi);
+		vt->draw(this, v, i, fv, fi);
+	}
+	inline void CommandList::DrawIndexed(uint32_t i, uint32_t inst, uint32_t firstIdx, int32_t vOff, uint32_t firstI) noexcept {
+		if (auto* sink = notes::For(*this)) sink->DrawIndexed(i, inst, firstIdx, vOff, firstI);
+		vt->drawIndexed(this, i, inst, firstIdx, vOff, firstI);
+	}
+	inline void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Dispatch(x, y, z);
+		vt->dispatch(this, x, y, z);
+	}
+	inline void CommandList::BuildAccelerationStructures(const AccelerationStructureBuildDesc* descs, uint32_t count) noexcept {
+		if (auto* sink = notes::For(*this)) sink->BuildAccelerationStructures({ descs, count });
+		vt->buildAccelerationStructures(this, descs, count);
+	}
+	inline void CommandList::CopyAccelerationStructure(const AccelerationStructureCopyDesc& desc) noexcept {
+		if (auto* sink = notes::For(*this)) sink->CopyAccelerationStructure(desc);
+		vt->copyAccelerationStructure(this, desc);
+	}
+	inline void CommandList::WriteAccelerationStructureProperties(const AccelerationStructurePropertiesDesc& desc) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Other("acceleration structure properties", desc.accelerationStructures.size);
+		vt->writeAccelerationStructureProperties(this, desc);
+	}
+	inline void CommandList::TraceRays(const RayTracingDispatchDesc& desc) noexcept {
+		if (auto* sink = notes::For(*this)) sink->TraceRays(desc);
+		vt->traceRays(this, desc);
+	}
+	inline void CommandList::TraceRaysIndirect(const RayTracingDispatchIndirectDesc& desc) noexcept {
+		if (auto* sink = notes::For(*this)) sink->TraceRaysIndirect(desc);
+		vt->traceRaysIndirect(this, desc);
+	}
+	inline void CommandList::ExecuteIndirectRtasOperations(const RayTracingRtasOperationDesc* descs, uint32_t count) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Other("acceleration structure operations", count);
+		if (vt->executeIndirectRtasOperations) vt->executeIndirectRtasOperations(this, descs, count);
+	}
+	inline void CommandList::BuildOpacityMicromapArrays(const RayTracingOpacityMicromapArrayBuildDesc* descs, uint32_t count) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Other("micromap array builds", count);
+		if (vt->buildOpacityMicromapArrays) vt->buildOpacityMicromapArrays(this, descs, count);
+	}
 	inline void CommandList::ExecuteIndirect(CommandSignatureHandle sig, ResourceHandle argBuf, uint64_t argOff, ResourceHandle cntBuf, uint64_t cntOff, uint32_t maxCount) noexcept {
+		if (auto* sink = notes::For(*this)) sink->ExecuteIndirect(sig, argBuf, argOff, cntBuf, cntOff, maxCount);
 		vt->executeIndirect(this, sig, argBuf, argOff, cntBuf, cntOff, maxCount);
 	}
 	inline void CommandList::PreprocessIndirect(CommandList& state, CommandSignatureHandle sig, ResourceHandle argBuf, uint64_t argOff, ResourceHandle cntBuf, uint64_t cntOff, uint32_t maxCount) noexcept {
+		if (auto* sink = notes::For(*this)) sink->PreprocessIndirect(sig, argBuf, argOff, cntBuf, cntOff, maxCount);
 		if (vt->preprocessIndirect) vt->preprocessIndirect(this, state, sig, argBuf, argOff, cntBuf, cntOff, maxCount);
 	}
-	inline void CommandList::SetDescriptorHeaps(DescriptorHeapHandle csu, std::optional<DescriptorHeapHandle> samp) noexcept { vt->setDescriptorHeaps(this, csu, samp); }
-	inline void CommandList::ClearUavUint(const UavClearInfo& i, const UavClearUint& v) noexcept { vt->clearUavUint(this, i, v); }
+	inline void CommandList::SetDescriptorHeaps(DescriptorHeapHandle csu, std::optional<DescriptorHeapHandle> samp) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Heaps(csu, samp ? *samp : DescriptorHeapHandle{});
+		vt->setDescriptorHeaps(this, csu, samp);
+	}
+	inline void CommandList::ClearUavUint(const UavClearInfo& i, const UavClearUint& v) noexcept {
+		if (auto* sink = notes::For(*this)) sink->ClearUav(i, v.v, false);
+		vt->clearUavUint(this, i, v);
+	}
 	inline void CommandList::CopyTextureToBuffer(const BufferTextureCopyFootprint& r) noexcept {
+		if (auto* sink = notes::For(*this)) sink->CopyTextureBuffer(r, false);
 		vt->copyTextureToBuffer(this, r);
 	}
 	inline void CommandList::CopyBufferToTexture(const BufferTextureCopyFootprint& r) noexcept {
+		if (auto* sink = notes::For(*this)) sink->CopyTextureBuffer(r, true);
 		vt->copyBufferToTexture(this, r);
-	}    inline void CommandList::ClearUavFloat(const UavClearInfo& i, const UavClearFloat& v) noexcept { vt->clearUavFloat(this, i, v); }
-	inline void CommandList::CopyTextureRegion(const TextureCopyRegion& dst, const TextureCopyRegion& src) noexcept { vt->copyTextureRegion(this, dst, src); }
+	}
+	inline void CommandList::ClearUavFloat(const UavClearInfo& i, const UavClearFloat& v) noexcept {
+		if (auto* sink = notes::For(*this)) sink->ClearUav(i, reinterpret_cast<const uint32_t*>(v.v), true);
+		vt->clearUavFloat(this, i, v);
+	}
+	inline void CommandList::CopyTextureRegion(const TextureCopyRegion& dst, const TextureCopyRegion& src) noexcept {
+		if (auto* sink = notes::For(*this)) sink->CopyTexture(dst, src);
+		vt->copyTextureRegion(this, dst, src);
+	}
 	inline void CommandList::CopyBufferRegion(ResourceHandle dst, uint64_t dstOffset, ResourceHandle src, uint64_t srcOffset, uint64_t numBytes) noexcept {
+		if (auto* sink = notes::For(*this)) sink->CopyBuffer(dst, dstOffset, src, srcOffset, numBytes);
 		vt->copyBufferRegion(this, dst, dstOffset, src, srcOffset, numBytes);
 	}
 	inline void CommandList::WriteTimestamp(QueryPoolHandle p, uint32_t idx, Stage s) noexcept { vt->writeTimestamp(this, p, idx, s); }
@@ -4249,23 +4437,32 @@ namespace rhi {
 		uint32_t set, uint32_t binding,
 		uint32_t dstOffset32, uint32_t num32,
 		const uint32_t* data) noexcept {
+		if (num32 && data)
+			if (auto* sink = notes::For(*this)) sink->PushConstants(set, binding, dstOffset32, data, num32);
 		vt->pushConstants(this, stages, set, binding, dstOffset32, num32, data);
 	}
 	inline void CommandList::PushConstants(ShaderStage stages,
 		uint32_t set, uint32_t binding,
 		uint32_t dstOffset32, uint32_t num32,
 		const float* data) noexcept {
+		if (num32 && data)
+			if (auto* sink = notes::For(*this)) sink->PushConstants(set, binding, dstOffset32, reinterpret_cast<const uint32_t*>(data), num32);
 		vt->pushConstants(this, stages, set, binding, dstOffset32, num32, data);
 	}
-	inline void CommandList::SetPrimitiveTopology(PrimitiveTopology t) noexcept { vt->setPrimitiveTopology(this, t); }
+	inline void CommandList::SetPrimitiveTopology(PrimitiveTopology t) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Topology(t);
+		vt->setPrimitiveTopology(this, t);
+	}
 	inline void CommandList::SetName(const char* n) noexcept { vt->setName(this, n); }
 	inline void CommandList::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) noexcept {
+		if (auto* sink = notes::For(*this)) sink->DispatchMesh(x, y, z);
 		vt->dispatchMesh(this, x, y, z);
 	}
 	inline void CommandList::SetWorkGraph(const WorkGraphHandle& wg, const ResourceHandle& backingMemory, bool resetBackingMemory) noexcept {
 		vt->setWorkGraph(this, wg, backingMemory, resetBackingMemory);
 	}
 	inline void CommandList::DispatchWorkGraph( const WorkGraphDispatchDesc& desc) noexcept {
+		if (auto* sink = notes::For(*this)) sink->Other("work graph", 1);
 		vt->dispatchWorkGraph(this, desc);
 	}
 
