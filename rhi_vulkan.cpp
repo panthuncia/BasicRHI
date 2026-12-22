@@ -4920,17 +4920,12 @@ namespace rhi {
 			if (completed >= list.submittedProgress) return nullptr;
 			// A batch's signals are not updated at once: its own signal can read reached a moment before the progress one. Any
 			// signal of that submission reached means it completed.
-			const auto& log = queue->submitLog;
-			for (uint64_t index = log.count > VulkanSubmitLog::kEntries ? log.count - VulkanSubmitLog::kEntries : 0; index < log.count; ++index) {
-				const auto& entry = log.entries[index % VulkanSubmitLog::kEntries];
-				if (entry.progress != list.submittedProgress) continue;
-				for (uint8_t i = 0; i < entry.signalCount; ++i) {
-					const VulkanTimeline* timeline = VkTimelineState(impl, entry.signals[i].t);
-					uint64_t reached = 0;
-					if (timeline && timeline->semaphore != VK_NULL_HANDLE && vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &reached) == VK_SUCCESS &&
-						reached >= entry.signals[i].value)
-						return nullptr;
-				}
+			for (const TimelinePoint& signal : list.submittedSignals) {
+				const VulkanTimeline* timeline = VkTimelineState(impl, signal.t);
+				uint64_t reached = 0;
+				if (timeline && timeline->semaphore != VK_NULL_HANDLE && vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &reached) == VK_SUCCESS &&
+					reached >= signal.value)
+					return nullptr;
 			}
 			a_completed = completed;
 			return queue;
@@ -7296,6 +7291,11 @@ namespace rhi {
 			VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
 			result = VkCreateSwapchainKHRHooked(impl->device, &createInfo, nullptr, &newSwapchain);
 			if (result != VK_SUCCESS) {
+				spdlog::error("BasicRHI Vulkan: vkCreateSwapchainKHR failed with VkResult {}: {}x{}, {} images (surface {} to {}), format {}, colour space {}, present mode {}, "
+							  "presentation layer {}, old swapchain {}",
+					static_cast<int>(result), extent.width, extent.height, imageCount, capabilities.minImageCount, capabilities.maxImageCount,
+					static_cast<int>(surfaceFormat.format), static_cast<int>(surfaceFormat.colorSpace), static_cast<int>(presentMode), swapchain.presentationLayer,
+					oldSwapchain != VK_NULL_HANDLE);
 				restoreOld(VK_NULL_HANDLE);
 				return ToRHI(result);
 			}
@@ -8380,6 +8380,7 @@ namespace rhi {
 						if (VulkanCommandList* commandListState = VkCommandListState(impl, lists.data[index].GetHandle())) {
 							commandListState->submittedQueue = queue->GetQueueHandle();
 							commandListState->submittedProgress = queueState->progressSubmitted;
+							commandListState->submittedSignals.assign(submit.signals.begin(), submit.signals.end());
 						}
 					}
 				}
