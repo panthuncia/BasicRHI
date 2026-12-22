@@ -30,6 +30,23 @@ find_package(spdlog CONFIG REQUIRED)
 # otherwise the header-only definitions compiled into BasicRHI collide with theirs at link time.
 set(BASICRHI_SPDLOG_TARGET "spdlog::spdlog_header_only" CACHE STRING "spdlog target linked by BasicRHI")
 find_package(fmt CONFIG REQUIRED)
+# vcpkg's fmt and spdlog, built with cl, pass cl's options (/Zc:...) on to whoever links them. clang++ with the GNU driver reads those as
+# file names, and behaves as they ask anyway. A host's own fmt or spdlog, built from source, is left alone.
+if(NOT MSVC AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    foreach(_package_target fmt::fmt fmt::fmt-header-only spdlog::spdlog spdlog::spdlog_header_only)
+        set(_package_imported FALSE)
+        if(TARGET ${_package_target})
+            get_target_property(_package_imported ${_package_target} IMPORTED)
+        endif()
+        if(_package_imported)
+            get_target_property(_package_options ${_package_target} INTERFACE_COMPILE_OPTIONS)
+            if(_package_options)
+                list(FILTER _package_options EXCLUDE REGEX "^/")
+                set_property(TARGET ${_package_target} PROPERTY INTERFACE_COMPILE_OPTIONS "${_package_options}")
+            endif()
+        endif()
+    endforeach()
+endif()
 # D3D12 types also back the shared allocator and format helpers; off Windows, DirectX-Headers
 # supplies them (and its WSL adapter the Win32 scalar types).
 if(BASICRHI_ENABLE_D3D12 OR NOT WIN32)
