@@ -12,7 +12,11 @@ namespace rhi {
 		Unknown,
 		D3D12Resource,
 		D3D12Heap,
-		D3D12Fence
+		D3D12Fence,
+		// POSIX file descriptors of Vulkan memory and semaphores (OPAQUE_FD). The value is one more than the descriptor, so
+		// that descriptor 0 isn't null: read it with OpaqueFd.
+		VulkanOpaqueFdMemory,
+		VulkanOpaqueFdSemaphore
 	};
 	enum class ExternalHandleImportOwnership : uint8_t {
 		RetainedByCaller,
@@ -71,6 +75,12 @@ namespace rhi {
 		ExternalHandleImportOwnership m_importOwnership = ExternalHandleImportOwnership::RetainedByCaller;
 		CloseFunction m_close = nullptr;
 	};
+
+	// The descriptor of a VulkanOpaqueFd handle, which keeps it; -1 for another handle, or none.
+	inline int OpaqueFd(const ExternalHandle& handle) noexcept {
+		const bool fd = handle.GetType() == ExternalHandleType::VulkanOpaqueFdMemory || handle.GetType() == ExternalHandleType::VulkanOpaqueFdSemaphore;
+		return handle && fd ? static_cast<int>(reinterpret_cast<intptr_t>(handle.Get()) - 1) : -1;
+	}
 
 	// --- Generic native handle (opaque)
 	struct NativeHandle { void* ptr{}; uint32_t tag{}; uint32_t version{}; };

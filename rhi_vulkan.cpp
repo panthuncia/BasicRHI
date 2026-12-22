@@ -1455,6 +1455,15 @@ namespace rhi {
 #endif
 				}
 
+				if (deviceCreateInfo.requireAdapterUuid) {
+					VkPhysicalDeviceIDProperties ids{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+					VkPhysicalDeviceProperties2 properties2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+					properties2.pNext = &ids;
+					vkGetPhysicalDeviceProperties2(candidate, &properties2);
+					static_assert(sizeof(deviceCreateInfo.adapterUuid) == VK_UUID_SIZE);
+					if (std::memcmp(ids.deviceUUID, deviceCreateInfo.adapterUuid, VK_UUID_SIZE) != 0) continue;
+				}
+
 				uint32_t familyCount = 0;
 				vkGetPhysicalDeviceQueueFamilyProperties(candidate, &familyCount, nullptr);
 				if (familyCount == 0) {
@@ -19968,6 +19977,8 @@ namespace rhi {
 		bool swapchain = false;
 		bool externalMemoryWin32 = false;
 		bool externalSemaphoreWin32 = false;
+		bool externalMemoryFd = false;     // VK_KHR_external_memory_fd enabled
+		bool externalSemaphoreFd = false;  // VK_KHR_external_semaphore_fd enabled
 		bool maintenance5 = false;  // VK_KHR_maintenance5 enabled
 		bool memoryBudget = false;  // VK_EXT_memory_budget enabled
 		bool pushDescriptor = false;  // VK_KHR_push_descriptor enabled
@@ -20056,6 +20067,8 @@ namespace rhi {
 		impl->timelineSemaphoreEnabled = e.vulkan12.timelineSemaphore == VK_TRUE;
 		impl->externalMemoryWin32Enabled = e.externalMemoryWin32;
 		impl->externalSemaphoreWin32Enabled = e.externalSemaphoreWin32;
+		impl->externalMemoryFdEnabled = e.externalMemoryFd;
+		impl->externalSemaphoreFdEnabled = e.externalSemaphoreFd;
 		impl->descriptorIndexingEnabled = e.vulkan12.descriptorIndexing == VK_TRUE;
 		impl->runtimeDescriptorArrayEnabled = e.vulkan12.runtimeDescriptorArray == VK_TRUE;
 		impl->scalarBlockLayoutEnabled = e.vulkan12.scalarBlockLayout == VK_TRUE;
@@ -21491,8 +21504,14 @@ namespace rhi {
 #else
 			false;
 #endif
-		if (ci.enableExternalInterop && (!hasExternalMemoryWin32Extension || !hasExternalSemaphoreWin32Extension)) {
-			spdlog::error("CreateVulkanDevice: selected adapter lacks required Win32 external memory/semaphore extensions.");
+#ifdef _WIN32
+		const bool hasExternalInterop = hasExternalMemoryWin32Extension && hasExternalSemaphoreWin32Extension;
+#else
+		const bool hasExternalInterop = VkHasDeviceExtension(physicalDevice, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+			VkHasDeviceExtension(physicalDevice, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+#endif
+		if (ci.enableExternalInterop && !hasExternalInterop) {
+			spdlog::error("CreateVulkanDevice: selected adapter lacks the platform's external memory/semaphore extensions.");
 			vkDestroyInstance(instance, nullptr);
 			RHI_FAIL(Result::Unsupported);
 		}
@@ -21501,6 +21520,9 @@ namespace rhi {
 #ifdef _WIN32
 			enabledDeviceExtensions.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
 			enabledDeviceExtensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+#else
+			enabledDeviceExtensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+			enabledDeviceExtensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 #endif
 		}
 		if (enableSwapchainExtension) {
@@ -22231,6 +22253,9 @@ namespace rhi {
 #ifdef _WIN32
 			enabled.externalMemoryWin32 = deviceExtensionEnabled(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
 			enabled.externalSemaphoreWin32 = deviceExtensionEnabled(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+#else
+			enabled.externalMemoryFd = deviceExtensionEnabled(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+			enabled.externalSemaphoreFd = deviceExtensionEnabled(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 #endif
 			enabled.maintenance5 = deviceExtensionEnabled(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
 			enabled.memoryBudget = deviceExtensionEnabled(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -23459,6 +23484,233 @@ namespace rhi {
 			return Result::Unsupported;
 #endif
 		}
+
+		// ---- POSIX file descriptors (OPAQUE_FD) ----
+
+#ifndef _WIN32
+		static void CloseExternalFd(void* value) noexcept {
+			::close(static_cast<int>(reinterpret_cast<intptr_t>(value) - 1));
+		}
+
+		static ExternalHandle MakeOpaqueFdHandle(int fd, ExternalHandleType type) noexcept {
+			return ExternalHandle(reinterpret_cast<void*>(static_cast<intptr_t>(fd) + 1), type, ExternalHandleImportOwnership::ConsumedOnSuccessfulImport,
+				&CloseExternalFd);
+		}
+#endif
+
+		OpaqueFdInteropCapabilities query_opaque_fd_interop(Device device) noexcept {
+			OpaqueFdInteropCapabilities caps{};
+			if (!device || device.vt != &g_vkdevvt || !device.impl) return caps;
+			auto* impl = static_cast<VulkanDevice*>(device.impl);
+			VkPhysicalDeviceIDProperties ids{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+			VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+			properties.pNext = &ids;
+			vkGetPhysicalDeviceProperties2(impl->physicalDevice, &properties);
+			std::memcpy(caps.deviceUuid, ids.deviceUUID, VK_UUID_SIZE);
+			std::memcpy(caps.driverUuid, ids.driverUUID, VK_UUID_SIZE);
+			caps.memory = impl->externalMemoryFdEnabled;
+			if (impl->externalSemaphoreFdEnabled) {
+				VkPhysicalDeviceExternalSemaphoreInfo info{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO };
+				info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+				VkExternalSemaphoreProperties semaphore{ VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES };
+				vkGetPhysicalDeviceExternalSemaphoreProperties(impl->physicalDevice, &info, &semaphore);
+				caps.semaphore = (semaphore.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0;
+			}
+			return caps;
+		}
+
+		Result create_shared_texture(Device device, const ResourceDesc& desc, ResourcePtr& out, SharedTextureMemory& memory) noexcept {
+			out.Reset();
+			memory = {};
+			if (!device || device.vt != &g_vkdevvt || !device.impl || desc.type != ResourceType::Texture2D ||
+				desc.heapType != HeapType::DeviceLocal || desc.texture.width == 0 || desc.texture.height == 0 ||
+				desc.texture.depthOrLayers == 0 || desc.texture.mipLevels == 0 || desc.texture.sampleCount != 1) return Result::InvalidArgument;
+			auto* impl = static_cast<VulkanDevice*>(device.impl);
+			if (!impl->externalMemoryFdEnabled) return Result::Unsupported;
+			const VkFormat format = ToVkFormat(desc.texture.format);
+			if (format == VK_FORMAT_UNDEFINED || VkIsDepthStencilFormat(format)) return Result::Unsupported;
+
+			VkPhysicalDeviceExternalImageFormatInfo externalQuery{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO };
+			externalQuery.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+			VkPhysicalDeviceImageFormatInfo2 query{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2 };
+			query.pNext = &externalQuery;
+			query.format = format;
+			query.type = VK_IMAGE_TYPE_2D;
+			query.tiling = VK_IMAGE_TILING_OPTIMAL;
+			query.usage = VkImageUsageForDesc(desc, format);
+			VkExternalImageFormatProperties externalProperties{ VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
+			VkImageFormatProperties2 properties{ VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+			properties.pNext = &externalProperties;
+			VkResult result = vkGetPhysicalDeviceImageFormatProperties2(impl->physicalDevice, &query, &properties);
+			if (result != VK_SUCCESS) return result == VK_ERROR_FORMAT_NOT_SUPPORTED ? Result::Unsupported : ToRHI(result);
+			const auto features = externalProperties.externalMemoryProperties.externalMemoryFeatures;
+			if ((features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0) return Result::Unsupported;
+			if (desc.texture.width > properties.imageFormatProperties.maxExtent.width ||
+				desc.texture.height > properties.imageFormatProperties.maxExtent.height) return Result::InvalidArgument;
+			memory.dedicated = (features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
+
+			VkExternalMemoryImageCreateInfo externalInfo{ VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+			externalInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+			VkImageCreateInfo createInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+			createInfo.pNext = &externalInfo;
+			createInfo.imageType = VK_IMAGE_TYPE_2D;
+			createInfo.format = format;
+			createInfo.extent = { desc.texture.width, desc.texture.height, 1 };
+			createInfo.mipLevels = desc.texture.mipLevels;
+			createInfo.arrayLayers = desc.texture.depthOrLayers;
+			createInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+			createInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+			createInfo.usage = query.usage;
+			// Queue sharing as CreateCommittedResource applies it.
+			uint32_t sharingFamilies[kVkMaxSharingFamilies]{};
+			bool concurrentSharing = false;
+			VkApplyImageSharing(impl, desc, createInfo, sharingFamilies, concurrentSharing);
+			createInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			VkImage image = VK_NULL_HANDLE;
+			result = vkCreateImage(impl->device, &createInfo, nullptr, &image);
+			if (result != VK_SUCCESS) return ToRHI(result);
+			VkMemoryRequirements requirements{};
+			vkGetImageMemoryRequirements(impl->device, image, &requirements);
+			uint32_t memoryTypeIndex = 0;
+			if (!VkFindMemoryTypeIndex(impl->memoryProperties, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memoryTypeIndex)) {
+				vkDestroyImage(impl->device, image, nullptr);
+				return Result::Unsupported;
+			}
+			VkMemoryDedicatedAllocateInfo dedicated{ VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+			dedicated.image = image;
+			VkExportMemoryAllocateInfo exportInfo{ VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
+			exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+			// Only when the driver demands it: an importer has to be told, and OpenGL's importers often can't be.
+			if (memory.dedicated) exportInfo.pNext = &dedicated;
+			VkMemoryAllocateInfo allocation{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+			allocation.pNext = &exportInfo;
+			allocation.allocationSize = requirements.size;
+			allocation.memoryTypeIndex = memoryTypeIndex;
+			VkDeviceMemory deviceMemory = VK_NULL_HANDLE;
+			result = vkAllocateMemory(impl->device, &allocation, nullptr, &deviceMemory);
+			if (result == VK_SUCCESS) {
+				VkNoteLiveMemory(impl->memoryProperties, deviceMemory, allocation.allocationSize, memoryTypeIndex, kAllocImport, desc.debugName);
+				result = VkBindImageMemorySynchronized(impl, image, deviceMemory, 0);
+			}
+			if (result != VK_SUCCESS) {
+				if (deviceMemory) VkFreeDeviceMemory(impl->device, deviceMemory);
+				vkDestroyImage(impl->device, image, nullptr);
+				return ToRHI(result);
+			}
+			memory.size = requirements.size;
+			memory.offset = 0;
+
+			VulkanResource state{};
+			state.image = image; state.memory = deviceMemory; state.format = format; state.type = ResourceType::Texture2D;
+			state.currentLayout = ResourceLayout::Undefined; state.submittedLayout = ResourceLayout::Undefined;
+			state.width = desc.texture.width; state.height = desc.texture.height;
+			state.depthOrLayers = desc.texture.depthOrLayers; state.mipLevels = desc.texture.mipLevels;
+			state.imageUsage = createInfo.usage; state.ownsImage = true; state.ownsMemory = true;
+			state.concurrentSharing = concurrentSharing;
+			const ResourceHandle handle = impl->resources.alloc(state);
+			Resource texture{ handle, true }; texture.impl = impl; texture.vt = &g_vktex_rvt;
+			out = MakeTexturePtr(&device, texture, impl->selfWeak.lock());
+			if (desc.debugName) out->SetName(desc.debugName);
+			return Result::Ok;
+		}
+
+		Result export_shared_texture(Device device, Resource texture, ExternalHandle& out) noexcept {
+			out.Reset();
+#ifndef _WIN32
+			if (!device || device.vt != &g_vkdevvt || !device.impl) return Result::InvalidArgument;
+			auto* impl = static_cast<VulkanDevice*>(device.impl);
+			const auto getMemoryFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(impl->device, "vkGetMemoryFdKHR"));
+			if (!impl->externalMemoryFdEnabled || !getMemoryFd) return Result::Unsupported;
+			const VulkanResource* state = VkResourceState(impl, texture.GetHandle());
+			if (!state || state->image == VK_NULL_HANDLE || state->memory == VK_NULL_HANDLE || !state->ownsMemory) return Result::InvalidArgument;
+			VkMemoryGetFdInfoKHR info{ VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
+			info.memory = state->memory;
+			info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+			int fd = -1;
+			const VkResult result = getMemoryFd(impl->device, &info, &fd);
+			if (result != VK_SUCCESS) return ToRHI(result);
+			out = MakeOpaqueFdHandle(fd, ExternalHandleType::VulkanOpaqueFdMemory);
+			return Result::Ok;
+#else
+			(void)device; (void)texture;
+			return Result::Unsupported;
+#endif
+		}
+
+		Result create_shared_semaphore(Device device, const char* debugName, VkSemaphore& out) noexcept {
+			out = VK_NULL_HANDLE;
+			if (!device || device.vt != &g_vkdevvt || !device.impl) return Result::InvalidArgument;
+			auto* impl = static_cast<VulkanDevice*>(device.impl);
+			if (!impl->externalSemaphoreFdEnabled) return Result::Unsupported;
+			VkExportSemaphoreCreateInfo exportInfo{ VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO };
+			exportInfo.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+			VkSemaphoreCreateInfo createInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+			createInfo.pNext = &exportInfo;
+			const VkResult result = vkCreateSemaphore(impl->device, &createInfo, nullptr, &out);
+			if (result != VK_SUCCESS) return ToRHI(result);
+			if (debugName) VkSetObjectName(impl, reinterpret_cast<uint64_t>(out), VK_OBJECT_TYPE_SEMAPHORE, debugName);
+			return Result::Ok;
+		}
+
+		Result export_shared_semaphore(Device device, VkSemaphore semaphore, ExternalHandle& out) noexcept {
+			out.Reset();
+#ifndef _WIN32
+			if (!device || device.vt != &g_vkdevvt || !device.impl || semaphore == VK_NULL_HANDLE) return Result::InvalidArgument;
+			auto* impl = static_cast<VulkanDevice*>(device.impl);
+			const auto getSemaphoreFd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(vkGetDeviceProcAddr(impl->device, "vkGetSemaphoreFdKHR"));
+			if (!impl->externalSemaphoreFdEnabled || !getSemaphoreFd) return Result::Unsupported;
+			VkSemaphoreGetFdInfoKHR info{ VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR };
+			info.semaphore = semaphore;
+			info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+			int fd = -1;
+			const VkResult result = getSemaphoreFd(impl->device, &info, &fd);
+			if (result != VK_SUCCESS) return ToRHI(result);
+			out = MakeOpaqueFdHandle(fd, ExternalHandleType::VulkanOpaqueFdSemaphore);
+			return Result::Ok;
+#else
+			(void)device; (void)semaphore;
+			return Result::Unsupported;
+#endif
+		}
+
+		void destroy_shared_semaphore(Device device, VkSemaphore semaphore) noexcept {
+			if (!device || device.vt != &g_vkdevvt || !device.impl || semaphore == VK_NULL_HANDLE) return;
+			vkDestroySemaphore(static_cast<VulkanDevice*>(device.impl)->device, semaphore, nullptr);
+		}
+
+		static Result SubmitSemaphoreOnly(Queue queue, VkSemaphore semaphore, bool wait) noexcept {
+			auto* impl = static_cast<VulkanDevice*>(queue.impl);
+			if (!impl || impl->device == VK_NULL_HANDLE || semaphore == VK_NULL_HANDLE) return Result::InvalidArgument;
+			// As q_submit: submitMutex orders the queue, and timelinesMutex guards its state only while it's looked up.
+			const std::lock_guard submitLock(impl->submitMutex);
+			VkQueue vkQueue = VK_NULL_HANDLE;
+			{
+				const std::lock_guard timelineLock(impl->timelinesMutex);
+				const VulkanQueueState* queueState = VkQueueStateForHandle(impl, queue.GetQueueHandle());
+				if (!queueState || queueState->queue == VK_NULL_HANDLE) return Result::InvalidArgument;
+				vkQueue = queueState->queue;
+			}
+			const VulkanDevice::SubmissionHooks* hooks = impl->submissionHooks.load(std::memory_order_acquire);
+			if (hooks && hooks->submit) return Result::Unsupported;  // The host orders its own stream.
+			const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			VkSubmitInfo submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+			if (wait) {
+				submitInfo.waitSemaphoreCount = 1;
+				submitInfo.pWaitSemaphores = &semaphore;
+				submitInfo.pWaitDstStageMask = &stage;
+			} else {
+				submitInfo.signalSemaphoreCount = 1;
+				submitInfo.pSignalSemaphores = &semaphore;
+			}
+			const VkQueueAccessGuard queueAccess(impl, vkQueue);
+			return ToRHI(VkCheckDeviceLost(impl, vkQueueSubmit(vkQueue, 1, &submitInfo, VK_NULL_HANDLE), "a shared semaphore's submission"));
+		}
+
+		Result queue_wait_semaphore(Queue queue, VkSemaphore semaphore) noexcept { return SubmitSemaphoreOnly(queue, semaphore, true); }
+
+		Result queue_signal_semaphore(Queue queue, VkSemaphore semaphore) noexcept { return SubmitSemaphoreOnly(queue, semaphore, false); }
+
 
 		Result import_d3d12_timeline(Device device, const ExternalHandle& sharedHandle, uint64_t initialValue,
 			const char* debugName, TimelinePtr& out) noexcept {

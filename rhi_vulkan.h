@@ -965,6 +965,8 @@ namespace rhi {
 		bool timelineSemaphoreEnabled = false;
 		bool externalMemoryWin32Enabled = false;
 		bool externalSemaphoreWin32Enabled = false;
+		bool externalMemoryFdEnabled = false;
+		bool externalSemaphoreFdEnabled = false;
 		bool descriptorIndexingEnabled = false;
 		bool runtimeDescriptorArrayEnabled = false;
 		bool scalarBlockLayoutEnabled = false;
