@@ -4675,7 +4675,7 @@ namespace rhi::ma {
             return CheckBlock(*m_NullBlock, m_ListsCount, allocSize, allocAlignment, pAllocationRequest);
 
         // Round up to the next block
-        const auto nextListSize = [this](UINT64 size)
+        const auto nextListSize = [this](UINT64 size) -> UINT64
         {
             const UINT16 smallSizeStep = SMALL_BUFFER_SIZE / (IsVirtual() ? 1 << SECOND_LEVEL_INDEX : 4);
             if (size > SMALL_BUFFER_SIZE)
