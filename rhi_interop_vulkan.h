@@ -72,6 +72,42 @@ namespace rhi::vulkan {
         rhi::TimelinePtr& out) noexcept;
 
     // ---------------------------------------------------------------------------
+    // Sharing with another API or process through POSIX file descriptors (OPAQUE_FD): OpenGL's GL_EXT_memory_object_fd and
+    // GL_EXT_semaphore_fd import them, as another Vulkan device does. For a device created with enableExternalInterop on a
+    // system other than Windows. Both sides must be on the device of one deviceUuid and driverUuid.
+
+    struct OpaqueFdInteropCapabilities {
+        bool memory = false;     // VK_KHR_external_memory_fd is enabled
+        bool semaphore = false;  // VK_KHR_external_semaphore_fd is enabled, and binary semaphores export
+        uint8_t deviceUuid[VK_UUID_SIZE]{};
+        uint8_t driverUuid[VK_UUID_SIZE]{};
+    };
+    OpaqueFdInteropCapabilities query_opaque_fd_interop(rhi::Device device) noexcept;
+
+    // What an importer must be told of a shared texture's memory. dedicated: the driver wants the allocation dedicated to
+    // the image, and an importer has to import it so (GL_DEDICATED_MEMORY_OBJECT_EXT).
+    struct SharedTextureMemory {
+        uint64_t size = 0;
+        uint64_t offset = 0;
+        bool dedicated = false;
+    };
+    // A device-local 2D texture with memory of its own that export_shared_texture can export. Its tiling is optimal. An
+    // importer recreates the image from the same size, format and usage.
+    Result create_shared_texture(rhi::Device device, const rhi::ResourceDesc& desc, rhi::ResourcePtr& out, SharedTextureMemory& memory) noexcept;
+    // Each call makes a new descriptor, which `out` closes. Importing one hands it to the importer: give it a duplicate,
+    // or release the handle to it (MarkConsumed).
+    Result export_shared_texture(rhi::Device device, rhi::Resource texture, ExternalHandle& out) noexcept;
+
+    // Binary semaphores: GL has no import for timelines' descriptors. The caller destroys one once no submission uses it.
+    Result create_shared_semaphore(rhi::Device device, const char* debugName, VkSemaphore& out) noexcept;
+    Result export_shared_semaphore(rhi::Device device, VkSemaphore semaphore, ExternalHandle& out) noexcept;
+    void destroy_shared_semaphore(rhi::Device device, VkSemaphore semaphore) noexcept;
+    // A submission with no command lists that waits on or signals a binary semaphore. Everything submitted to the queue after
+    // the wait runs after it, and the signal comes after everything submitted before it (Vulkan's submission order).
+    Result queue_wait_semaphore(rhi::Queue queue, VkSemaphore semaphore) noexcept;
+    Result queue_signal_semaphore(rhi::Queue queue, VkSemaphore semaphore) noexcept;
+
+    // ---------------------------------------------------------------------------
     // Adopting a host-created device (e.g. DXVK's). BasicRHI never destroys the
     // instance/device/queues it adopts, never calls vkDeviceWaitIdle/vkQueueWaitIdle
     // on them, and brackets every vkQueueSubmit with the host's submission lock.
