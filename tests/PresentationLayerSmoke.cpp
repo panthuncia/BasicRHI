@@ -3,7 +3,8 @@
 // clears and presents a few frames after every step, so a stale image fails the frame.
 // Vulkan: this executable plays the host's Streamline interposer (DeviceCreateInfo::streamlineHost). Its exports hand
 // BasicRHI swapchain functions that record every create and destroy. With the flag, a create must find no other swapchain
-// alive, pass no oldSwapchain and no pNext chain, and be followed by a read of the new swapchain's images. Without it, a
+// alive, pass no oldSwapchain and no pNext chain, and be followed by a read of the new swapchain's images. A destroy during a
+// rebuild must find the last acquire's batch done, which waits on a semaphore the swapchain signals. Without the flag, a
 // resize overlaps the old and new swapchains, which shows the recording sees the difference.
 // D3D12: StreamlineStubs in pass-through mode, whose native swapchain counts GetBuffer. With the flag, the images come from
 // the proxy, so the native swapchain is never asked, and the waitable object is still valid after every rebuild.
@@ -17,6 +18,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -60,7 +62,10 @@ namespace {
 			VkSwapchainKHR old = VK_NULL_HANDLE;
 			bool pNext = false;
 			size_t alive = 0;
+			bool acquirePending = false;
 		};
+		// Whether the last acquire's batch still runs. Set while a swapchain lives.
+		std::function<bool()> acquirePending;
 		std::vector<Event> events;
 		std::set<VkSwapchainKHR> alive;
 		PFN_vkGetInstanceProcAddr realGetInstanceProcAddr = nullptr;
@@ -82,7 +87,7 @@ namespace {
 
 		void VKAPI_CALL DestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* allocator) {
 			if (swapchain != VK_NULL_HANDLE) {
-				events.push_back({ Event::Kind::Destroy, swapchain, VK_NULL_HANDLE, false, alive.size() });
+				events.push_back({ Event::Kind::Destroy, swapchain, VK_NULL_HANDLE, false, alive.size(), acquirePending && acquirePending() });
 				alive.erase(swapchain);
 			}
 			realDestroy(device, swapchain, allocator);
@@ -118,6 +123,10 @@ namespace {
 			bool sawOverlap = false;
 			for (size_t i = from; i < events.size(); ++i) {
 				const Event& event = events[i];
+				if (event.acquirePending) {
+					std::fprintf(stderr, "  %s: a swapchain was destroyed while its last acquire's batch still ran\n", step);
+					ok = false;
+				}
 				if (event.kind != Event::Kind::Create) continue;
 				sawCreate = true;
 				if (event.alive != 0 || event.old != VK_NULL_HANDLE) sawOverlap = true;
@@ -283,8 +292,18 @@ namespace {
 	bool Replace(Context& c, const rhi::SwapchainDesc& desc) {
 		if (!Ok(c.device.WaitIdle(), "Device::WaitIdle")) return false;
 		for (Frame& frame : c.frames) frame.done = 0;
+		fake::acquirePending = {};
 		c.swapchain.Reset();
-		return Ok(c.device.CreateSwapchain(desc, c.swapchain), "CreateSwapchain(desc)") && Check(static_cast<bool>(c.swapchain), "a swapchain was made") &&
+		if (!Ok(c.device.CreateSwapchain(desc, c.swapchain), "CreateSwapchain(desc)")) return false;
+		fake::acquirePending = [&c] {
+			const rhi::TimelinePoint acquired = c.swapchain->AcquirePoint();
+			if (acquired.value == 0) return false;
+			rhi::Timeline timeline(acquired.t);
+			timeline.impl = c.timeline->impl;
+			timeline.vt = c.timeline->vt;
+			return timeline.GetCompletedValue() < acquired.value;
+		};
+		return Check(static_cast<bool>(c.swapchain), "a swapchain was made") &&
 			Ok(c.swapchain->SetMaximumFrameLatency(2), "SetMaximumFrameLatency");
 	}
 
@@ -427,6 +446,7 @@ namespace {
 			ready = ready && (vulkan ? RunVulkanChecks(c, hdr10) : RunD3D12Checks(c, hdr10));
 			if (!ready) status = 1;
 			if (!Ok(device->WaitIdle(), "Device::WaitIdle")) status = 1;
+			fake::acquirePending = {};
 		}
 		DestroyWindow(window);
 		UnregisterClassW(className, instance);

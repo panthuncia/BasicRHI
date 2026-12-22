@@ -7178,6 +7178,9 @@ namespace rhi {
 			VkFinishAcquire(impl, swapchain);
 			swapchain.acquireError = Result::Ok;
 			swapchain.acquireSuboptimal = false;
+			// That submits the acquire's batch, after the caller found the device idle. It waits on a semaphore the old swapchain
+			// signals, so it ends before that swapchain goes.
+			if (const Result waitResult = VkWaitSwapchainAcquireSlots(impl, swapchain); waitResult != Result::Ok) return waitResult;
 
 			VkBool32 graphicsPresentSupported = VK_FALSE;
 			const VulkanQueueState* graphicsQueueState = VkPrimaryQueueStateForKind(impl, QueueKind::Graphics);
