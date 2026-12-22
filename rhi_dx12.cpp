@@ -2979,6 +2979,14 @@ namespace rhi {
 		static bool sc_isColorSpaceSupported(Swapchain* sc, SwapchainColorSpace colorSpace) noexcept;
 		static DXGI_COLOR_SPACE_TYPE Dx12ColorSpace(SwapchainColorSpace colorSpace) noexcept;
 
+		// References to the native swap chain still held elsewhere after BasicRHI let go of the last one it destroyed. -1: none was destroyed.
+		// While one is held, DXGI refuses the window another flip-model swap chain.
+		static std::atomic<long> g_dx12LastSwapchainReferences{ -1 };
+		static std::string Dx12WindowClass(HWND hwnd) {
+			char name[128]{};
+			return GetClassNameA(hwnd, name, sizeof(name)) > 0 ? std::string(name) : std::string();
+		}
+
 		static Result d_createSwapchainFromDesc(Device* d, const SwapchainDesc& scDesc, SwapchainPtr& out) noexcept {
 			auto* impl = static_cast<Dx12Device*>(d->impl);
 			void* const hwnd = scDesc.hwnd;
@@ -3007,6 +3015,11 @@ namespace rhi {
 			ComPtr<IDXGISwapChain1> sc1;
 			auto* gfxState = impl->queues.get(impl->gfxHandle);
 			if (const auto hr = impl->pSLProxyFactory->CreateSwapChainForHwnd(gfxState->pSLProxyQueue.Get(), static_cast<HWND>(hwnd), &desc, nullptr, nullptr, &sc1); FAILED(hr)) {
+				// Access denied means that the window still has a flip-model swap chain, of ours or of another module.
+				spdlog::error("BasicRHI DX12: CreateSwapChainForHwnd failed with {:#010x} for window {} ({}, class '{}'): {}x{}, {} buffers, format {}, flags {:#x}, presentation layer {}; "
+							  "references left by the last swap chain released: {}",
+					static_cast<uint32_t>(hr), hwnd, IsWindow(static_cast<HWND>(hwnd)) ? "valid" : "not a window", Dx12WindowClass(static_cast<HWND>(hwnd)), w, h, bufferCount,
+					static_cast<int>(desc.Format), desc.Flags, scDesc.presentationLayer, g_dx12LastSwapchainReferences.load(std::memory_order_relaxed));
 				RHI_FAIL(ToRHI(hr));
 			}
 			ComPtr<IDXGISwapChain3> proxySc3;
@@ -3119,6 +3132,17 @@ namespace rhi {
 						s->dev->resources.free(h);
 					}
 				}
+				// The buffers first, then the proxy, which holds the native swap chain too.
+				s->images.clear();
+				const bool layered = s->presentationLayer;
+				const bool ownNative = s->pNativeSC.Get() != s->pSlProxySC.Get();
+				IDXGISwapChain3* const native = s->pNativeSC.Detach();
+				IDXGISwapChain3* const proxy = s->pSlProxySC.Detach();
+				const long proxyLeft = proxy ? static_cast<long>(proxy->Release()) : 0;
+				const long nativeLeft = native ? static_cast<long>(native->Release()) : 0;
+				g_dx12LastSwapchainReferences.store(nativeLeft, std::memory_order_relaxed);
+				spdlog::info("BasicRHI DX12: swap chain released (presentation layer {}); references left: proxy {}, native {}{}", layered, proxyLeft, nativeLeft,
+					ownNative ? "" : " (one object)");
 				s->dev->swapchains.free(sc->GetHandle());
 			}
 

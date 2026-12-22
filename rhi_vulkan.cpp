@@ -7287,6 +7287,11 @@ namespace rhi {
 			VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
 			result = VkCreateSwapchainKHRHooked(impl->device, &createInfo, nullptr, &newSwapchain);
 			if (result != VK_SUCCESS) {
+				spdlog::error("BasicRHI Vulkan: vkCreateSwapchainKHR failed with VkResult {}: {}x{}, {} images (surface {} to {}), format {}, colour space {}, present mode {}, "
+							  "presentation layer {}, old swapchain {}",
+					static_cast<int>(result), extent.width, extent.height, imageCount, capabilities.minImageCount, capabilities.maxImageCount,
+					static_cast<int>(surfaceFormat.format), static_cast<int>(surfaceFormat.colorSpace), static_cast<int>(presentMode), swapchain.presentationLayer,
+					oldSwapchain != VK_NULL_HANDLE);
 				restoreOld(VK_NULL_HANDLE);
 				return ToRHI(result);
 			}
