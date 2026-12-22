@@ -4498,6 +4498,11 @@ namespace rhi {
 		// matching physical adapter.
 		uint64_t adapterLuid = 0;
 		bool requireAdapterLuid = false;
+		// Vulkan: the deviceUUID (VkPhysicalDeviceIDProperties) of the adapter another API or process uses. When
+		// requireAdapterUuid is true, device creation must use the matching physical adapter: opaque handles are only shared
+		// between devices of one UUID. The form for systems without LUIDs.
+		uint8_t adapterUuid[16]{};
+		bool requireAdapterUuid = false;
 		// Optional borrowed IDXGIAdapter. D3D12 creation uses this exact adapter
 		// instead of performing adapter selection. BasicRHI does not retain it.
 		void* nativeAdapter = nullptr;
