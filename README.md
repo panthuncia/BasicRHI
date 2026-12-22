@@ -160,6 +160,8 @@ Where the underlying APIs disagree, the backend reconciles it.
     enable it: DXVK does for either switch, and without it nothing is captured.
   - Find a shader by a literal it uses, as its constants appear in the ISA. The label is the thread's
     `rhi::vulkan::set_pipeline_statistics_label`, else a compute shader's entry point.
+  - Intel's driver reports statistics but no internal representations. `rhi::vulkan::set_pipeline_cache_data_sink` gives a
+    graphics pipeline a cache of its own and hands over its data, where that driver stores the machine code as is.
 
 ## Notes
 

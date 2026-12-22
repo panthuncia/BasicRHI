@@ -116,6 +116,7 @@ namespace {
 namespace rhi {
 	namespace {
 		thread_local const char* t_pipelineStatisticsLabel = nullptr;
+		thread_local std::vector<std::byte>* t_pipelineCacheDataSink = nullptr;
 
 		// Whether a graphics capture tool is in the process: Nsight Graphics' interception or RenderDoc. They load before any device is made.
 		bool VkCaptureToolLoaded() noexcept {
@@ -14179,6 +14180,32 @@ namespace rhi {
 			return Result::Ok;
 		}
 
+		// Creates one pipeline through an empty cache of its own and hands over that cache's data (set_pipeline_cache_data_sink).
+		template<class CreateFn>
+		static VkResult VkCreatePipelineForCacheData(VkDevice device, std::vector<std::byte>& data, CreateFn&& create) noexcept {
+			data.clear();
+			const VkPipelineCacheCreateInfo cacheInfo{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+			VkPipelineCache cache = VK_NULL_HANDLE;
+			if (const VkResult made = vkCreatePipelineCache(device, &cacheInfo, nullptr, &cache); made != VK_SUCCESS) {
+				return made;
+			}
+			const VkResult result = create(cache);
+			if (result == VK_SUCCESS) {
+				try {
+					size_t bytes = 0;
+					if (vkGetPipelineCacheData(device, cache, &bytes, nullptr) == VK_SUCCESS) {
+						data.resize(bytes);
+						if (vkGetPipelineCacheData(device, cache, &bytes, data.data()) != VK_SUCCESS) bytes = 0;
+						data.resize(bytes);
+					}
+				} catch (...) {
+					data.clear();
+				}
+			}
+			vkDestroyPipelineCache(device, cache, nullptr);
+			return result;
+		}
+
 		// Creates one pipeline through the open pipeline cache, if any, and counts the hit or miss. `create` makes the
 		// vkCreate*Pipelines call with the cache it is given.
 		template<class CreateInfo, class CreateFn>
@@ -14867,7 +14894,7 @@ namespace rhi {
 				std::array<std::string, 3> entryNames{};
 				// With the pipeline binary store, lowering waits until the store has been asked: a stored pipeline needs no modules.
 				// Each stage keeps the SPIR-V it would be lowered from (with capture names, if any) and its lowering entry point.
-				const bool useBinaryStore = bufferModel && VkPipelineBinaryStoreUsable(impl);
+				const bool useBinaryStore = bufferModel && !t_pipelineCacheDataSink && VkPipelineBinaryStoreUsable(impl);
 				// With the module identifier store, too: a pipeline made from identifiers needs no modules.
 				const bool useIdentifiers = bufferModel && !useBinaryStore && VkModuleIdentifierStoreUsable(impl);
 				const bool deferLowering = useBinaryStore || useIdentifiers;
@@ -15169,6 +15196,10 @@ namespace rhi {
 				};
 				const auto createGraphicsPipeline = [&](VkPipelineCache cache) {
 					ZoneScopedN("RHI.Vulkan.CreateGraphicsPipelines");
+					if (t_pipelineCacheDataSink) {
+						return VkCreatePipelineForCacheData(impl->device, *t_pipelineCacheDataSink,
+							[&](VkPipelineCache own) { return vkCreateGraphicsPipelines(impl->device, own, 1, &pipelineInfo, nullptr, &nativePipeline); });
+					}
 					return vkCreateGraphicsPipelines(impl->device, cache, 1, &pipelineInfo, nullptr, &nativePipeline);
 				};
 				// The store key: what each stage's lowering reads, the layout, the create flags and the fixed-function state.
@@ -23514,5 +23545,6 @@ namespace rhi {
 
 namespace rhi::vulkan {
 	void set_pipeline_statistics_label(const char* label) noexcept { t_pipelineStatisticsLabel = label; }
+	void set_pipeline_cache_data_sink(std::vector<std::byte>* data) noexcept { t_pipelineCacheDataSink = data; }
 }
 
