@@ -4763,6 +4763,12 @@ namespace rhi {
 		 * written under it (README, "The driver's compiled shaders"). Implemented in rhi_vulkan.cpp.
 		 */
 		void set_pipeline_statistics_label(const char* label) noexcept;
+		/**
+		 * Diagnostics: while set, each graphics pipeline the calling thread creates is compiled in full through an empty pipeline cache
+		 * of its own, and that cache's data replaces `data` (null stops it). For drivers that report no internal representations:
+		 * Intel's cache data holds the pipeline's machine code as is. The format is the driver's own. Empty when the creation failed.
+		 */
+		void set_pipeline_cache_data_sink(std::vector<std::byte>* data) noexcept;
 	}
 
 	// Diagnostics: while set, a command list's descriptor heap bind of the heaps its last bind emitted emits nothing (Vulkan; recordings
