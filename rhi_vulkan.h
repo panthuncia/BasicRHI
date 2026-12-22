@@ -644,6 +644,8 @@ namespace rhi {
 		// value completes is reported (VkCheckListIdleLocked).
 		QueueHandle submittedQueue{};
 		uint64_t submittedProgress = 0;
+		// The timeline points that submission signals besides the progress value.
+		std::vector<TimelinePoint> submittedSignals;
 		// Counts the list's resets, so a link to one recording of it can tell that the list was recorded again since.
 		uint64_t recordingSerial = 0;
 		// Links between primaries and the secondaries they execute (ExecuteCommands), for the post-hang2 checks. A primary keeps
