@@ -21307,6 +21307,12 @@ namespace rhi {
 			RHI_FAIL(Result::NotFound);
 		}
 
+		if (ci.vulkanQueuesPerFamily > 0) {
+			for (VkQueueFamilyProperties& family : queueFamilyProperties) {
+				family.queueCount = (std::min)(family.queueCount, ci.vulkanQueuesPerFamily);
+			}
+			spdlog::info("CreateVulkanDevice: DeviceCreateInfo::vulkanQueuesPerFamily: at most {} queue(s) of each family are used.", ci.vulkanQueuesPerFamily);
+		}
 		for (uint32_t familyIndex = 0; familyIndex < queueFamilyProperties.size(); ++familyIndex) {
 			const VkQueueFamilyProperties& family = queueFamilyProperties[familyIndex];
 			spdlog::info("CreateVulkanDevice: queue family {}: {} queue(s){}{}{}, flags {:#x}", familyIndex, family.queueCount,

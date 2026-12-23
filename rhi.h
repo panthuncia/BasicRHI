@@ -4556,6 +4556,8 @@ namespace rhi {
 		const StreamlineHost* streamlineHost = nullptr;
 		// Vulkan: the binding models BasicRHI may pick from (vulkan::BindingModelBits). 0 allows every one.
 		uint32_t vulkanBindingModels = 0;
+		// Vulkan: at most this many queues of each family are used, for testing: it plays a device with fewer queues. 0 uses them all.
+		uint32_t vulkanQueuesPerFamily = 0;
 		// Vulkan: what a guest sharing the device takes from its descriptor budgets (vulkan::BindingRequirements' host counts:
 		// DXVK's 2048-sampler pool and its descriptor buffers), so that the two together fit.
 		uint32_t vulkanGuestSamplerObjects = 0;
