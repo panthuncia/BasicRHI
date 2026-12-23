@@ -7320,6 +7320,7 @@ Synchronized internally with a mutex.
         heapDesc.memory = committedAllocParams.m_HeapProperties.type;
         heapDesc.alignment = allocInfo.alignment;
         heapDesc.flags = committedAllocParams.m_HeapFlags;
+        heapDesc.systemMemoryTypes = allocInfo.systemMemoryTypes;
 
         HeapPtr heap;
         Result hr = m_Device.CreateHeap(heapDesc, heap); Failed(hr);

@@ -2379,6 +2379,8 @@ namespace rhi {
 		HeapType     memory = HeapType::DeviceLocal; // maps to HEAP_PROPERTIES.Type
 		HeapFlags  flags = HeapFlags::None;
 		const char* debugName{ nullptr };
+		// A SystemMemory heap on Vulkan: the memory types its resources can all live in (ResourceAllocationInfo::systemMemoryTypes).
+		uint32_t systemMemoryTypes = 0;
 	};
 
 	struct VertexBufferView { ResourceHandle buffer{}; uint64_t offset = 0; uint32_t sizeBytes = 0; uint32_t stride = 0; };
@@ -2577,7 +2579,14 @@ namespace rhi {
 		uint64_t ticksPerSecond = 0; // DX12: queue->GetTimestampFrequency(); Vulkan: round(1e9 / timestampPeriod)
 	};
 
-	struct ResourceAllocationInfo { uint64_t offset; uint64_t alignment; uint64_t sizeInBytes; };
+	struct ResourceAllocationInfo {
+		uint64_t offset;
+		uint64_t alignment;
+		uint64_t sizeInBytes;
+		// Vulkan: the memory types in system RAM the resource can live in, a bit each. Some cards (NVIDIA before Turing) have one
+		// type for buffers, one for colour images and one for each depth format. 0: any, or not known.
+		uint32_t systemMemoryTypes = 0;
+	};
 	struct HeapProperties { HeapType type; };
 	struct MemoryBudget { uint64_t budgetBytes; uint64_t usageBytes; };
 

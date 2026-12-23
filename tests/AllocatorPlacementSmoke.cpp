@@ -235,6 +235,30 @@ namespace {
 		return Expect(remaining == 0, "the report is empty once everything is freed");
 	}
 
+	// Memory for aliased textures (AllocateMemory) in system memory, as when the card is full: told which memory types the texture can
+	// live in, the heap takes one of them, for a colour and for a depth format.
+	bool RunAliasMemory(rhi::Device& device, rhi::ma::Allocator& allocator) {
+		allocator.SetPlacementOverride("Smoke::Alias", rhi::ma::PlacementOverride::SystemMemory);
+		bool ok = true;
+		for (const bool depth : { false, true }) {
+			const auto resourceDesc = rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, depth ? rhi::Format::D32_Float : rhi::Format::R8G8B8A8_UNorm,
+				rhi::HeapType::DeviceLocal, kTextureSize, kTextureSize, 1, 1, 1, rhi::ResourceLayout::Undefined, nullptr,
+				depth ? rhi::RF_AllowDepthStencil : rhi::RF_AllowRenderTarget, "AllocatorPlacementSmoke aliased texture");
+			rhi::ResourceAllocationInfo info{};
+			device.GetResourceAllocationInfo(&resourceDesc, 1, &info);
+			rhi::ma::AllocationDesc desc{};
+			desc.flags = rhi::ma::AllocationFlagCanAlias;
+			desc.owner = "Smoke::Alias";
+			desc.extraHeapFlags = rhi::HeapFlags::DenyBuffers | rhi::HeapFlags::DenyNonRtDsTextures;
+			AllocationPtr memory;
+			rhi::ResourcePtr texture;
+			ok = Check(allocator.AllocateMemory(desc, info, memory), "alias memory") && Expect(InSystemMemory(memory), "the alias memory is in system memory") &&
+				Check(allocator.CreateAliasingResource(memory.Get(), 0, &resourceDesc, 0, nullptr, texture), depth ? "aliased depth texture" : "aliased colour texture") && ok;
+		}
+		allocator.SetPlacementOverride("Smoke::Alias", rhi::ma::PlacementOverride::None);
+		return ok;
+	}
+
 	struct Blocks {
 		const rhi::ma::Pool* pool = nullptr;
 		uint32_t count = 0, draining = 0, empty = 0;
@@ -365,7 +389,9 @@ int main(int argc, char** argv) {
 	std::printf(" draining blocks: %s\n", drained ? "ok" : "FAILED");
 	std::fflush(stdout);
 	const bool uneven = RunUnevenSizes(*allocator);
-	const bool ok = Run(device.Get(), *allocator) && drained && uneven;
+	const bool aliased = RunAliasMemory(device.Get(), *allocator);
+	std::printf(" alias memory: %s\n", aliased ? "ok" : "FAILED");
+	const bool ok = Run(device.Get(), *allocator) && drained && uneven && aliased;
 	allocator->ReleaseThis();
 	device->CheckDebugMessages();
 	if (!ok) {
