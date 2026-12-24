@@ -486,6 +486,7 @@ namespace rhi {
 		bool dynamicVertexStride = false;    // vertex input strides are dynamic state
 		bool dynamicStencilReference = false; // the stencil reference is dynamic state (stencil test on)
 		bool dynamicBlendConstants = false;  // the blend constants are dynamic state (a blend reads them)
+		PrimitiveTopology topology = PrimitiveTopology::Unknown; // the created one, Unknown without an input assembler
 		VkShaderStageFlags shaderStages = 0; // stages the pipeline contains
 		// With crash markers on, the pipeline's label (set_pipeline_statistics_label): a bind writes a marker with it, so a device
 		// lost inside a pass names the last pipeline the GPU began. Empty otherwise.
@@ -675,6 +676,8 @@ namespace rhi {
 		// the state static, or executed secondaries, lose it, and the next pipeline that has it dynamic sets it again.
 		uint32_t stencilReference = 0;
 		bool stencilReferenceApplied = false;
+		// The topology the command buffer has now. Unknown until one is set.
+		PrimitiveTopology topology = PrimitiveTopology::Unknown;
 		// The same for the blend constants (SetBlendFactor; {1, 1, 1, 1} until then).
 		float blendConstants[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 		bool blendConstantsApplied = false;

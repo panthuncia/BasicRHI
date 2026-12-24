@@ -2010,6 +2010,12 @@ namespace rhi {
 	}
 
 	enum class PrimitiveTopology : uint32_t { Unknown, PointList, LineList, LineStrip, TriangleList, TriangleStrip, TriangleFan };
+	// Whether both are points, both lines or both triangles. A pipeline draws one kind, so binding it over a list with another kind sets
+	// the topology the pipeline was created with; SetPrimitiveTopology picks among the kind's others.
+	constexpr bool SameTopologyKind(PrimitiveTopology a, PrimitiveTopology b) noexcept {
+		const auto kind = [](PrimitiveTopology t) { return t >= PrimitiveTopology::TriangleList ? 3 : t >= PrimitiveTopology::LineList ? 2 : t == PrimitiveTopology::PointList ? 1 : 0; };
+		return kind(a) == kind(b);
+	}
 	enum class RayTracingShaderGroupType : uint32_t { General, TrianglesHitGroup, ProceduralHitGroup };
 	// RTPipeline_AllowOpacityMicromaps: without it, TraceRay ignores OMMs (geometry acts as plain non-opaque). Needs RayTracingFeatureInfo::opacityMicromap.
 	enum RayTracingPipelineFlags : uint32_t { RTPipeline_None = 0, RTPipeline_SkipTriangles = 1u << 0, RTPipeline_SkipProceduralPrimitives = 1u << 1, RTPipeline_AllowClusteredGeometry = 1u << 2, RTPipeline_AllowOpacityMicromaps = 1u << 3 };
