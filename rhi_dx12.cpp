@@ -1223,35 +1223,24 @@ namespace rhi {
 				const UINT32   count  = node->BreadcrumbCount;
 				const UINT32   last   = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
 
-				spdlog::error("  [Breadcrumb Node {}] CmdList='{}' Queue='{}' Ops={} LastCompleted={}",
+				spdlog::error("  [Breadcrumb Node {}] CmdList='{}' Queue='{}' Ops={} Completed={}",
 					nodeIdx, clName, cqName, count, last);
 
-				// Show the ops around the last completed breadcrumb
+				// The breadcrumb value counts the completed ops, so op `last` is the first one the GPU did not finish.
 				if (node->pCommandHistory && count > 0) {
 					UINT32 start = (last >= 3) ? last - 3 : 0;
 					UINT32 end   = (last + 4 < count) ? last + 4 : count;
 					for (UINT32 i = start; i < end; ++i) {
-						const char* marker = (i == last) ? " <<< LAST COMPLETED" :
-						                     (i == last + 1) ? " <<< LIKELY FAULTING OP" : "";
+						const char* marker = (i + 1 == last) ? " <<< LAST COMPLETED" : (i == last) ? " <<< NOT COMPLETED" : "";
 						spdlog::error("    [{:5}] {} ({}){}", i, BreadcrumbOpToString(node->pCommandHistory[i]), static_cast<int>(node->pCommandHistory[i]), marker);
 					}
-					// The first op after the last completed one that does work (not a label's begin or end): the one the GPU is on.
-					UINT32 working = last + 1 < count ? last + 1 : last;
+					// The first unfinished op that does work (not a label's begin or end).
+					UINT32 working = last < count ? last : count - 1;
 					while (working + 1 < count && (node->pCommandHistory[working] == D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT ||
 							node->pCommandHistory[working] == D3D12_AUTO_BREADCRUMB_OP_ENDEVENT || node->pCommandHistory[working] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER))
 						++working;
 					const std::string labels = Dx12DredOpenLabels(*node, working);
 					if (!labels.empty()) spdlog::error("      open labels at op {} ({}): {}", working, BreadcrumbOpToString(node->pCommandHistory[working]), labels);
-					// The last completed op's labels too: an indirect op completes once issued, so its work may be what the GPU is still running.
-					if (count > 0) {
-						UINT32 issued = last < count ? last : count - 1;
-						while (issued > 0 && (node->pCommandHistory[issued] == D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT ||
-								node->pCommandHistory[issued] == D3D12_AUTO_BREADCRUMB_OP_ENDEVENT || node->pCommandHistory[issued] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER))
-							--issued;
-						const std::string issuedLabels = Dx12DredOpenLabels(*node, issued);
-						if (!issuedLabels.empty())
-							spdlog::error("      open labels at the last completed op {} ({}): {}", issued, BreadcrumbOpToString(node->pCommandHistory[issued]), issuedLabels);
-					}
 				}
 				if (node->pBreadcrumbContexts && node->BreadcrumbContextsCount > 0) {
 					const UINT32 contextStart = last >= 4 ? last - 4 : 0;
@@ -1260,7 +1249,7 @@ namespace rhi {
 					const D3D12_DRED_BREADCRUMB_CONTEXT* enclosing = nullptr;
 					for (UINT32 contextIndex = 0; contextIndex < node->BreadcrumbContextsCount; ++contextIndex) {
 						const auto& context = node->pBreadcrumbContexts[contextIndex];
-						if (context.BreadcrumbIndex <= last + 1 && (!enclosing || context.BreadcrumbIndex >= enclosing->BreadcrumbIndex)) enclosing = &context;
+						if (context.BreadcrumbIndex <= last && (!enclosing || context.BreadcrumbIndex >= enclosing->BreadcrumbIndex)) enclosing = &context;
 					}
 					if (enclosing && enclosing->BreadcrumbIndex < contextStart) {
 						spdlog::error("      enclosing context breadcrumb={} '{}'", enclosing->BreadcrumbIndex,
@@ -7160,7 +7149,30 @@ namespace rhi {
 			}
 		}
 
+		// The timelines whose history was logged since the device was removed. Cleared with the DRED report's state for a new device.
+		static std::mutex g_dx12RemovalLogMutex;
+		static std::unordered_set<uint64_t> g_dx12RemovalLogged;
+
+		static void Dx12ForgetRemovalLogs() noexcept {
+			const std::lock_guard lock(g_dx12RemovalLogMutex);
+			g_dx12RemovalLogged.clear();
+		}
+
+		static bool Dx12FirstRemovalLog(const TimelineHandle a_handle) noexcept {
+			try {
+				const std::lock_guard lock(g_dx12RemovalLogMutex);
+				return g_dx12RemovalLogged.insert(uint64_t(a_handle.generation) << 32 | a_handle.index).second;
+			} catch (...) {
+				return true;
+			}
+		}
+
 		static void Dx12LogTimelineHistory(const char* context, const TimelineHandle handle, const Dx12Timeline& timeline, uint64_t completedValue) noexcept {
+			// Every read of a removed device's fences lands here, from every thread that polls one: each timeline is logged once.
+			if (completedValue == UINT64_MAX && !Dx12FirstRemovalLog(handle)) {
+				LogDredData();
+				return;
+			}
 			spdlog::critical(
 				"DX12 timeline diagnostics [{}]: timeline(index={}, gen={}, name='{}') completed={} lastSubmittedSignal={} recentSignals={} recentWaits={}",
 				context ? context : "",
@@ -14957,6 +14969,7 @@ namespace rhi {
 		g_dredImpl = impl.get();
 		g_logQueueIndirects = &Dx12LogQueueIndirectsForReport;
 		g_dredReportState.store(0, std::memory_order_release);
+		Dx12ForgetRemovalLogs();
 		g_breakCallback = &LogDredData;
 
 		// Queue creation: MUST go through proxy device, store both proxy+native
