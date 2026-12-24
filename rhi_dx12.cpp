@@ -507,6 +507,8 @@ namespace rhi {
 	// The device's state, for the submit log's indirect commands in the DRED report (Dx12LogQueueIndirects).
 	static Dx12Device* g_dredImpl = nullptr;
 	static void (*g_logQueueIndirects)(Dx12Device* impl) noexcept = nullptr;
+	// The passes the crash markers found unfinished at a removal: the submit log's report shows their indirect commands whatever they hold.
+	static std::vector<std::string> g_stoppedPasses;
 	// Device removal is observed from several queue/device polling paths. Keep
 	// the report single-writer so concurrent threads cannot interleave copies.
 	static std::atomic_uint32_t g_dredReportState{ 0 }; // 0=ready, 1=writing, 2=written
@@ -801,6 +803,8 @@ namespace rhi {
 					const auto& own = markers.slots[entry.slot];
 					const bool started = entry.begun != 0 || entry.finished != 0;
 					a_stuck.Add(own, nameOf(own, entry.begun), nameOf(own, entry.finished), started);
+					if (started)
+						g_stoppedPasses.insert(g_stoppedPasses.end(), { nameOf(own, entry.begun), nameOf(own, entry.finished) });
 					if (!started && unstarted++ >= 6)
 						continue;
 					const auto ago = [&](std::chrono::steady_clock::time_point a_at) { return std::chrono::duration<double, std::milli>(now - a_at).count(); };
@@ -7288,7 +7292,8 @@ namespace rhi {
 		/**
 		 * @brief For a stall or a lost device: each queue's logged indirect commands (BASICRHI_DX12_SUBMIT_LOG=1). With a_unfinishedOnly,
 		 * those of the first three submissions the queue has not finished, which a stuck queue runs. Otherwise every logged command
-		 * whose first words reach 2^24 (counts past any real work), since a removed device reports no progress.
+		 * whose first words reach 2^24 (counts past any real work), since a removed device reports no progress, and those of the
+		 * passes the crash markers found unfinished.
 		 */
 		static void Dx12KeptReportList(Dx12Device* a_dev, Dx12CommandList& a_list, int a_queue) noexcept;
 
@@ -7450,9 +7455,11 @@ namespace rhi {
 								Dx12ReadIndirectWords(now);
 								changed = now.wordCount == record.wordCount && now.words != record.words;
 							}
-							if (!large && !changed)
+							const bool stopped = std::ranges::find(g_stoppedPasses, record.label) != g_stoppedPasses.end();
+							if (!large && !changed && !stopped)
 								continue;
-							spdlog::critical("DX12 queue {} submission #{}: an indirect command with {} words:", q, e.seq, large ? "large" : "changed");
+							spdlog::critical("DX12 queue {} submission #{}: an indirect command {}:", q, e.seq,
+								large ? "with large words" : changed ? "with changed words" : "of a pass that stopped");
 							Dx12LogIndirectRecord(record);
 						}
 					}
