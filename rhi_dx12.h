@@ -149,6 +149,7 @@ namespace rhi {
 		bool isCompute = false;
 		bool isRayTracing = false;
 		bool isRayTracingLibrary = false;
+		PrimitiveTopology topology = PrimitiveTopology::Unknown;  // the created one, Unknown without an input assembler
 		bool readsStencilRef = false;  // stencil test on: binding it sets the list's stencil reference if not yet set
 		bool readsBlendFactor = false; // a blend reads the constant: binding it sets the list's blend factor if not yet set
 		Dx12Device* dev = nullptr;
@@ -318,6 +319,8 @@ namespace rhi {
 		// without it, and executed bundles may change it, so the next pipeline that reads it sets it again.
 		uint32_t stencilRef = 0;
 		bool stencilRefApplied = false;
+		// The topology the list has now. Unknown until one is set, and after a bundle.
+		PrimitiveTopology topology = PrimitiveTopology::Unknown;
 		// The same for the blend factor (SetBlendFactor; {1, 1, 1, 1} until then).
 		float blendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 		bool blendFactorApplied = false;

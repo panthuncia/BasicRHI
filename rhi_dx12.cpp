@@ -2082,6 +2082,7 @@ namespace rhi {
 			DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
 			DXGI_SAMPLE_DESC sample{ 1,0 };
 			D3D12_PRIMITIVE_TOPOLOGY_TYPE primitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
+			PrimitiveTopology primitiveTopology = PrimitiveTopology::TriangleList;
 			std::vector<D3D12_INPUT_ELEMENT_DESC> inputLayout;
 			D3D12_INPUT_LAYOUT_DESC inputLayoutDesc{ nullptr, 0 };
 
@@ -2221,6 +2222,7 @@ namespace rhi {
 					hasPrimitiveTopology = true;
 					auto& T = *static_cast<const SubobjPrimitiveTopology*>(items[i].data);
 					primitiveTopologyType = ToDXTopologyType(T.pt);
+					primitiveTopology = T.pt;
 				} break;
 				case PsoSubobj::Flags: {
 					break;
@@ -2312,6 +2314,7 @@ namespace rhi {
 			}
 
 			Dx12Pipeline pipeline(pso, isCompute, dimpl);
+			pipeline.topology = isCompute ? PrimitiveTopology::Unknown : primitiveTopology;
 			pipeline.readsStencilRef = !isCompute && hasDepth && depth.StencilEnable;
 			pipeline.readsBlendFactor = !isCompute && readsBlendFactor;
 			auto handle = dimpl->pipelines.alloc(std::move(pipeline));
@@ -11005,6 +11008,7 @@ namespace rhi {
 			l->activeRootCbvShadowStateCount = 0;
 			l->stencilRef = 0;
 			l->stencilRefApplied = false;
+			l->topology = PrimitiveTopology::Unknown;
 			std::fill(std::begin(l->blendFactor), std::end(l->blendFactor), 1.0f);
 			l->blendFactorApplied = false;
 			for (auto& page : l->rootCbvScratchPages) {
@@ -11362,6 +11366,11 @@ namespace rhi {
 					return;
 				}
 				l->cl->SetPipelineState(P->pso.Get());
+				// Points, lines and triangles do not mix: the pipeline's own topology replaces one of another kind.
+				if (P->topology != PrimitiveTopology::Unknown && !SameTopologyKind(P->topology, l->topology)) {
+					l->cl->IASetPrimitiveTopology(ToDX(P->topology));
+					l->topology = P->topology;
+				}
 				if (P->readsStencilRef && !l->stencilRefApplied) {
 					l->cl->OMSetStencilRef(l->stencilRef);
 					l->stencilRefApplied = true;
@@ -12834,6 +12843,7 @@ namespace rhi {
 				return;
 			}
 			l->cl->IASetPrimitiveTopology(ToDX(pt));
+			l->topology = pt;
 		}
 
 		static void cl_dispatchMesh(CommandList* cl, uint32_t x, uint32_t y, uint32_t z) noexcept {
@@ -13580,6 +13590,7 @@ namespace rhi {
 			}
 			// A bundle's state changes carry back into this list: set the list's values again before they are read.
 			l->stencilRefApplied = false;
+			l->topology = PrimitiveTopology::Unknown;
 			l->blendFactorApplied = false;
 		}
 

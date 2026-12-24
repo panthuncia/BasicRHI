@@ -8890,6 +8890,7 @@ namespace rhi {
 			commandListState->boundPipelineRecorded = false;
 			commandListState->stencilReference = 0;
 			commandListState->stencilReferenceApplied = false;
+			commandListState->topology = PrimitiveTopology::Unknown;
 			std::fill(std::begin(commandListState->blendConstants), std::end(commandListState->blendConstants), 1.0f);
 			commandListState->blendConstantsApplied = false;
 			commandListState->boundCbvSrvUavHeap = {};
@@ -10070,6 +10071,11 @@ namespace rhi {
 			else if (!commandListState.blendConstantsApplied) {
 				vkCmdSetBlendConstants(commandListState.commandBuffer, commandListState.blendConstants);
 				commandListState.blendConstantsApplied = true;
+			}
+			// Points, lines and triangles do not mix: the pipeline's own topology replaces one of another kind.
+			if (pipelineState.topology != PrimitiveTopology::Unknown && !SameTopologyKind(pipelineState.topology, commandListState.topology)) {
+				vkCmdSetPrimitiveTopology(commandListState.commandBuffer, VkPrimitiveTopologyForRHI(pipelineState.topology));
+				commandListState.topology = pipelineState.topology;
 			}
 		}
 
@@ -11771,6 +11777,7 @@ namespace rhi {
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
 			if (commandListState && commandListState->isRecording && vkCmdSetPrimitiveTopology) {
 				vkCmdSetPrimitiveTopology(commandListState->commandBuffer, VkPrimitiveTopologyForRHI(topology));
+				commandListState->topology = topology;
 			}
 		}
 
@@ -11965,6 +11972,7 @@ namespace rhi {
 			commandListState->boundPipelineRecorded = false;
 			// Dynamic state is undefined too: the next pipeline that reads it sets the list's values again.
 			commandListState->stencilReferenceApplied = false;
+			commandListState->topology = PrimitiveTopology::Unknown;
 			commandListState->blendConstantsApplied = false;
 			commandListState->emittedCbvSrvUavHeap = {};
 			commandListState->emittedSamplerHeap = {};
@@ -15303,6 +15311,7 @@ namespace rhi {
 				graphicsPipelineState.dynamicVertexStride = dynamicVertexStride;
 				graphicsPipelineState.dynamicStencilReference = dynamicStencilReference;
 				graphicsPipelineState.dynamicBlendConstants = dynamicBlendConstants;
+				graphicsPipelineState.topology = hasMeshShader ? PrimitiveTopology::Unknown : primitiveTopology;
 				for (const VkPipelineShaderStageCreateInfo& stage : shaderStages) {
 					graphicsPipelineState.shaderStages |= stage.stage;
 				}
