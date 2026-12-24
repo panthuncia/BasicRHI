@@ -16572,6 +16572,8 @@ namespace rhi {
 						out->secondaryViewportScissor = true;  // dynamic state in any command buffer
 					if (header->structVersion >= 3)
 						out->stencilExport = impl->shaderStencilExportEnabled;
+					if (header->structVersion >= 4)
+						out->depthColorCopies = impl->maintenance8Enabled;
 				} break;
 
 				default:
@@ -20028,6 +20030,7 @@ namespace rhi {
 		VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipelineExecutableProperties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
 		VkPhysicalDevicePipelineBinaryFeaturesKHR pipelineBinary{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR };
 		VkPhysicalDevicePipelineRobustnessFeaturesEXT pipelineRobustness{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT };
+		VkPhysicalDeviceMaintenance8FeaturesKHR maintenance8{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR };
 		VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT shaderModuleIdentifier{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT };
 	};
 
@@ -20089,6 +20092,7 @@ namespace rhi {
 		// The store creates pipelines with VkPipelineCreateFlags2CreateInfo, which needs maintenance5 (a dependency of the extension).
 		impl->pipelineBinaryEnabled = e.maintenance5 && e.pipelineBinary.pipelineBinaries == VK_TRUE;
 		impl->pipelineRobustnessEnabled = e.pipelineRobustness.pipelineRobustness == VK_TRUE;
+		impl->maintenance8Enabled = e.maintenance8.maintenance8 == VK_TRUE;
 		impl->shaderModuleIdentifierEnabled = e.shaderModuleIdentifier.shaderModuleIdentifier == VK_TRUE;
 		VkConfigurePipelineRobustness(impl);
 		impl->accelerationStructureFeatures = e.accelerationStructure;
@@ -22090,6 +22094,18 @@ namespace rhi {
 				enabledPipelineRobustnessFeatures.pipelineRobustness = VK_TRUE;
 			}
 		}
+		// VK_KHR_maintenance8: copies between depth and colour textures (FixedFunctionFeatureInfo::depthColorCopies).
+		VkPhysicalDeviceMaintenance8FeaturesKHR enabledMaintenance8Features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR };
+		if (VkHasDeviceExtension(physicalDevice, VK_KHR_MAINTENANCE_8_EXTENSION_NAME)) {
+			VkPhysicalDeviceMaintenance8FeaturesKHR supportedMaintenance8Features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR };
+			VkPhysicalDeviceFeatures2 maintenance8Query{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+			maintenance8Query.pNext = &supportedMaintenance8Features;
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &maintenance8Query);
+			if (supportedMaintenance8Features.maintenance8 == VK_TRUE) {
+				appendUniqueName(enabledDeviceExtensions, VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+				enabledMaintenance8Features.maintenance8 = VK_TRUE;
+			}
+		}
 		// VK_EXT_shader_module_identifier: the module identifier store (VkOpenModuleIdentifierStore).
 		VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT enabledShaderModuleIdentifierFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT };
 		if (VkHasDeviceExtension(physicalDevice, VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME)) {
@@ -22117,6 +22133,10 @@ namespace rhi {
 		if (enabledPipelineRobustnessFeatures.pipelineRobustness == VK_TRUE) {
 			enabledPipelineRobustnessFeatures.pNext = const_cast<void*>(deviceCreateInfo.pNext);
 			deviceCreateInfo.pNext = &enabledPipelineRobustnessFeatures;
+		}
+		if (enabledMaintenance8Features.maintenance8 == VK_TRUE) {
+			enabledMaintenance8Features.pNext = const_cast<void*>(deviceCreateInfo.pNext);
+			deviceCreateInfo.pNext = &enabledMaintenance8Features;
 		}
 		if (enabledShaderModuleIdentifierFeatures.shaderModuleIdentifier == VK_TRUE) {
 			enabledShaderModuleIdentifierFeatures.pNext = const_cast<void*>(deviceCreateInfo.pNext);
@@ -22301,6 +22321,7 @@ namespace rhi {
 			enabled.pipelineExecutableProperties = enabledPipelineExecutableFeatures;
 			enabled.pipelineBinary = enabledPipelineBinaryFeatures;
 			enabled.pipelineRobustness = enabledPipelineRobustnessFeatures;
+			enabled.maintenance8 = enabledMaintenance8Features;
 			enabled.shaderSubgroupPartitioned = enabledShaderSubgroupPartitionedFeatures;
 			enabled.accelerationStructure = enabledAccelerationStructureFeatures;
 			enabled.rayTracingPipeline = enabledRayTracingPipelineFeatures;
@@ -22583,6 +22604,7 @@ namespace rhi {
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR: VkCopyFeatureStruct(e.pipelineExecutableProperties, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR: VkCopyFeatureStruct(e.pipelineBinary, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT: VkCopyFeatureStruct(e.pipelineRobustness, node); break;
+					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR: VkCopyFeatureStruct(e.maintenance8, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT: VkCopyFeatureStruct(e.shaderModuleIdentifier, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_PARTITIONED_FEATURES_EXT: VkCopyFeatureStruct(e.shaderSubgroupPartitioned, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: VkCopyFeatureStruct(e.accelerationStructure, node); break;
@@ -22698,6 +22720,8 @@ namespace rhi {
 				enabled.pipelineExecutableProperties = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
 			if (!hasExtension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME))
 				enabled.pipelineBinary = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR };
+			if (!hasExtension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME))
+				enabled.maintenance8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR };
 			if (!hasExtension(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME))
 				enabled.pipelineRobustness = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT };
 			if (!hasExtension(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME))

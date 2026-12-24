@@ -307,7 +307,7 @@ struct DriverObjectsFeatureInfo {
 };
 
 struct FixedFunctionFeatureInfo {
-    FeatureInfoHeader header{ FeatureInfoStructType::FixedFunction, nullptr, sizeof(FixedFunctionFeatureInfo), 3 };
+    FeatureInfoHeader header{ FeatureInfoStructType::FixedFunction, nullptr, sizeof(FixedFunctionFeatureInfo), 4 };
 
     bool dualSourceBlend = false;  // BlendFactor::Src1* (Vulkan dualSrcBlend)
     bool logicOp = false;          // BlendState::logicOpEnable (D3D12 OutputMergerLogicOp, Vulkan logicOp)
@@ -319,4 +319,7 @@ struct FixedFunctionFeatureInfo {
     // (structVersion 3) A pixel shader may write SV_StencilRef. Vulkan: VK_EXT_shader_stencil_export. D3D12:
     // PSSpecifiedStencilRefSupported.
     bool stencilExport = false;
+    // (structVersion 4) CopyTextureRegion may copy between a depth texture and a colour texture of the same texel size: D16 and
+    // R16_UNorm, D32 and R32_Float. D3D12: always. Vulkan: VK_KHR_maintenance8.
+    bool depthColorCopies = false;
 };

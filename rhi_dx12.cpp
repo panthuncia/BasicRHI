@@ -4105,6 +4105,8 @@ namespace rhi {
 						out->secondaryViewportScissor = false;  // bundles cannot set them (RSSetViewports, RSSetScissorRects)
 					if (h->structVersion >= 3)
 						out->stencilExport = opt0.PSSpecifiedStencilRefSupported != 0;
+					if (h->structVersion >= 4)
+						out->depthColorCopies = true;  // the formats of a pair share a typeless parent
 				} break;
 				case FeatureInfoStructType::LiveMemory: {
 					if (h->structSize < sizeof(LiveMemoryFeatureInfo)) return Result::InvalidArgument;

@@ -1109,6 +1109,7 @@ namespace rhi {
 		bool shaderImageInt64AtomicsEnabled = false;
 		bool shaderSubgroupPartitionedEnabled = false;
 		bool shaderStencilExportEnabled = false;  // VK_EXT_shader_stencil_export
+		bool maintenance8Enabled = false;  // VK_KHR_maintenance8: vkCmdCopyImage between depth and colour aspects
 		bool deferredHostOperationsEnabled = false;
 		bool accelerationStructureEnabled = false;
 		bool rayTracingPipelineEnabled = false;
