@@ -18505,10 +18505,12 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 
+			// A heap has no resource yet to ask for its memory types, so one in system memory is told them.
 			uint32_t memoryTypeBits = 0;
 			for (uint32_t index = 0; index < impl->memoryProperties.memoryTypeCount; ++index) {
 				memoryTypeBits |= (1u << index);
 			}
+			if (desc.memory == HeapType::SystemMemory && desc.systemMemoryTypes != 0) memoryTypeBits &= desc.systemMemoryTypes;
 
 			uint32_t memoryTypeIndex = 0;
 			if (!VkFindMemoryTypeForHeapType(impl->memoryProperties, memoryTypeBits, desc.memory, memoryTypeIndex)) {
@@ -19192,7 +19194,13 @@ namespace rhi {
 				}
 
 				runningOffset = VkAlignUp(runningOffset, requirements.alignment);
-				outInfos[index] = { runningOffset, requirements.alignment, requirements.size };
+				uint32_t systemMemoryTypes = 0;
+				for (uint32_t type = 0; type < impl->memoryProperties.memoryTypeCount; ++type) {
+					const uint32_t heap = impl->memoryProperties.memoryTypes[type].heapIndex;
+					if ((requirements.memoryTypeBits & (1u << type)) && !(impl->memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+						systemMemoryTypes |= 1u << type;
+				}
+				outInfos[index] = { runningOffset, requirements.alignment, requirements.size, systemMemoryTypes };
 				runningOffset += requirements.size;
 			}
 			return Result::Ok;
