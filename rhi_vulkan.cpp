@@ -16280,7 +16280,7 @@ namespace rhi {
 					// Vulkan memory can back buffers and any texture alike.
 					out->unifiedResourceHeaps = true;
 					out->unboundedDescriptorTables = VkBindlessModel(impl);
-					out->waveOps = false;
+					out->waveOps = impl->waveOpsSupported;
 					out->int64ShaderOps = impl->supportedFeatures.shaderInt64 == VK_TRUE;
 					out->barycentrics = false;
 					out->derivativesInMeshAndTaskShaders =
@@ -20132,6 +20132,18 @@ namespace rhi {
 		impl->dynamicGeneratedPipelineLayoutEnabled = e.deviceGeneratedCommands.dynamicGeneratedPipelineLayout == VK_TRUE;
 		impl->dynamicRenderingEnabled = e.vulkan13.dynamicRendering == VK_TRUE;
 		impl->shaderDemoteToHelperInvocationEnabled = e.vulkan13.shaderDemoteToHelperInvocation == VK_TRUE;
+		{
+			// D3D12's WaveOps promises all of shader model 6.0's wave operations, in compute and pixel shaders. Quad operations
+			// are among them.
+			VkPhysicalDeviceSubgroupProperties waves{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+			VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &waves };
+			vkGetPhysicalDeviceProperties2(impl->physicalDevice, &properties);
+			constexpr VkSubgroupFeatureFlags operations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+				VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+				VK_SUBGROUP_FEATURE_QUAD_BIT;
+			constexpr VkShaderStageFlags stages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+			impl->waveOpsSupported = (waves.supportedOperations & operations) == operations && (waves.supportedStages & stages) == stages;
+		}
 		if (e.vulkan13.subgroupSizeControl == VK_TRUE) {
 			VkPhysicalDeviceSubgroupSizeControlProperties waveSizes{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES };
 			VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &waveSizes };
@@ -21706,6 +21718,10 @@ namespace rhi {
 		enabledVulkan13Features.subgroupSizeControl = supportedVulkan13Features.subgroupSizeControl;
 		if (supportedVulkan12Features.timelineSemaphore == VK_TRUE) {
 			enabledVulkan12Features.timelineSemaphore = VK_TRUE;
+		}
+		// ExecuteIndirect with a count buffer (vkCmdDraw*IndirectCount).
+		if (supportedVulkan12Features.drawIndirectCount == VK_TRUE) {
+			enabledVulkan12Features.drawIndirectCount = VK_TRUE;
 		}
 		if (supportedVulkan12Features.hostQueryReset == VK_TRUE) {
 			enabledVulkan12Features.hostQueryReset = VK_TRUE;

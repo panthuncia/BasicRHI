@@ -1075,6 +1075,7 @@ namespace rhi {
 		bool taskShaderEnabled = false;
 		bool meshShaderPipelineStatsEnabled = false;
 		bool deviceGeneratedCommandsEnabled = false;
+		bool waveOpsSupported = false;  // every wave operation of shader model 6.0, in compute and pixel shaders
 		bool drawIndirectCountEnabled = false;  // Vulkan 1.2 drawIndirectCount: vkCmdDraw*IndirectCount
 		bool dynamicGeneratedPipelineLayoutEnabled = false;
 		bool dynamicRenderingEnabled = false;
