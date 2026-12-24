@@ -229,6 +229,15 @@ namespace rhi {
 		}
 	};
 
+	// One VkQueue's lock. Vulkan wants the calls on a queue (submits, presents, idling it) made one at a time, but not those on
+	// different queues: a present can take the driver a long time, and the other queues keep submitting meanwhile. It also
+	// keeps the queue's progress values in submission order. Taken before the host's queue hooks and before timelinesMutex.
+	// Handles that share a VkQueue share its lock (VulkanDevice::queueLocks).
+	struct VulkanQueueLock {
+		VkQueue queue = VK_NULL_HANDLE;
+		std::mutex mutex;
+	};
+
 	struct VulkanQueueState {
 		VkQueue queue = VK_NULL_HANDLE;
 		uint32_t familyIndex = 0xFFFFFFFFu;
@@ -247,8 +256,10 @@ namespace rhi {
 		uint64_t progressCompleted = 0;  // the last completed value read (VkCheckListIdleLocked)
 		VulkanSubmitLog submitLog;
 		// Waits of wait-only submissions, carried into the queue's next submission with work or signals. A semaphore wait
-		// orders only its own batch, so a batch with nothing in it would order nothing after it. Under submitMutex.
+		// orders only its own batch, so a batch with nothing in it would order nothing after it. Under the queue's lock.
 		std::vector<TimelinePoint> carriedWaits;
+		// The VkQueue's lock, set when the state is made (VkMakeQueueState).
+		VulkanQueueLock* lock = nullptr;
 	};
 
 	struct VulkanImageViewSlot;
@@ -1244,11 +1255,14 @@ namespace rhi {
 			uint64_t value = 0;
 		};
 		std::vector<ParkedSemaphore> parkedSemaphores;
-		// Serializes BasicRHI's queue operations (submits, presents, idling a queue), which Vulkan requires to be externally
-		// synchronized per queue, and keeps each queue's progress values in submission order. Taken before timelinesMutex. The
-		// queue calls themselves run without timelinesMutex: a capture layer (RenderDoc) can block inside vkQueueSubmit until the
-		// GPU finishes, and that work may wait on a value another thread signals after it polls a timeline.
-		std::mutex submitMutex;
+		// The lock of every VkQueue BasicRHI uses, in elements that never move. A thread takes at most one of them. Only a whole-device
+		// wait, which Vulkan wants every queue still for, takes them all, and it never waits for one while it holds another
+		// (VkIdleQueues). queueLocksMutex guards the list itself, and may be taken with a queue's lock held, never before one.
+		//
+		// The queue calls run without timelinesMutex: a capture layer (RenderDoc) can block inside vkQueueSubmit until the GPU
+		// finishes, and that work may wait on a value another thread signals after it polls a timeline.
+		std::mutex queueLocksMutex;
+		std::deque<VulkanQueueLock> queueLocks;
 		VulkanRegistry<VulkanHeap> heaps;
 		VulkanRegistry<VulkanQueryPool> queryPools;
 		// Host query-pool reset is externally synchronized by Vulkan, and graph

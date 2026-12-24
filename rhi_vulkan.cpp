@@ -1537,6 +1537,19 @@ namespace rhi {
 			}
 		}
 
+		// A queue's state, with the lock of its VkQueue: made here for a VkQueue seen for the first time.
+		static VulkanQueueState VkMakeQueueState(VulkanDevice* impl, VkQueue queue, uint32_t familyIndex, uint32_t queueIndex) noexcept {
+			VulkanQueueState state{ queue, familyIndex, queueIndex };
+			const std::lock_guard list(impl->queueLocksMutex);
+			for (VulkanQueueLock& lock : impl->queueLocks)
+				if (lock.queue == queue) state.lock = &lock;
+			if (!state.lock) {
+				state.lock = &impl->queueLocks.emplace_back();
+				state.lock->queue = queue;
+			}
+			return state;
+		}
+
 		static VulkanQueueState* VkQueueStateForHandle(VulkanDevice* impl, QueueHandle handle) noexcept {
 			return impl ? impl->queues.get(handle) : nullptr;
 		}
@@ -6478,7 +6491,7 @@ namespace rhi {
 		// buffer recorded once that resets it and writes it at the bottom of the pipe. A traced submission of n lists takes n + 1
 		// of them, one before each list and one after the last: each mark is when everything before it on the queue finished.
 		// Entries are used again only once the submission that took them completed (the queue's progress timeline) and they
-		// were read. Only q_submit touches these, under submitMutex.
+		// were read. Only q_submit touches these, under timelinesMutex.
 		struct VkSubmitTimer {
 			static constexpr uint32_t kQueries = 32768;
 			struct Taken {
@@ -6785,9 +6798,9 @@ namespace rhi {
 			acquireSubmit.pCommandBuffers = initialLayout != VK_NULL_HANDLE ? &initialLayout : nullptr;
 			VkResult submitResult = VK_SUCCESS;
 			{
-				// submitMutex serializes BasicRHI's queue operations (q_submit takes it too).
-				const std::lock_guard submitLock(impl->submitMutex);
-				const std::lock_guard timelineLock(impl->timelinesMutex);
+				// As q_submit: the queue's lock orders the queue, and timelinesMutex is released around the queue call.
+				const std::lock_guard submitLock(queueState->lock->mutex);
+				std::unique_lock timelineLock(impl->timelinesMutex);
 				// The timeline arrays cover the binary acquire semaphore too (its value is ignored).
 				VulkanTimeline* acquireTimeline = VkSwapchainAcquireTimeline(impl, swapchain);
 				const uint64_t acquireWaitValue = 0;
@@ -6797,11 +6810,15 @@ namespace rhi {
 				timelineInfo.pWaitSemaphoreValues = &acquireWaitValue;
 				timelineInfo.signalSemaphoreValueCount = 1;
 				timelineInfo.pSignalSemaphoreValues = &acquireSignalValue;
-				if (acquireTimeline) {
+				// Copied out: the semaphore is read by the queue call, after timelinesMutex is released.
+				const bool signalsAcquire = acquireTimeline != nullptr;
+				const VkSemaphore acquireSignal = acquireTimeline ? acquireTimeline->semaphore : VK_NULL_HANDLE;
+				if (signalsAcquire) {
 					acquireSubmit.pNext = &timelineInfo;
 					acquireSubmit.signalSemaphoreCount = 1;
-					acquireSubmit.pSignalSemaphores = &acquireTimeline->semaphore;
+					acquireSubmit.pSignalSemaphores = &acquireSignal;
 				}
+				timelineLock.unlock();
 				{
 					const VkQueueAccessGuard queueAccess(impl, queueState->queue);
 					const int64_t tracedBegin = submittrace::Enabled() ? VkTraceNow() : 0;
@@ -6815,13 +6832,14 @@ namespace rhi {
 						record.queueFamily = queueState->familyIndex;
 						record.thread = static_cast<uint32_t>(GetCurrentThreadId());
 						record.kind = submittrace::Kind::Acquire;
-						if (acquireTimeline) record.signals.push_back({ swapchain.acquireTimeline.index, acquireSignalValue });
+						if (signalsAcquire) record.signals.push_back({ swapchain.acquireTimeline.index, acquireSignalValue });
 						submittrace::Add(std::move(record));
 					}
 				}
-				if (submitResult == VK_SUCCESS && acquireTimeline) {
+				timelineLock.lock();
+				if (submitResult == VK_SUCCESS && signalsAcquire) {
 					swapchain.acquireValue = acquireSignalValue;
-					acquireTimeline->lastSubmittedSignalValue = acquireSignalValue;
+					if (VulkanTimeline* signalled = VkTimelineState(impl, swapchain.acquireTimeline)) signalled->lastSubmittedSignalValue = acquireSignalValue;
 				}
 			}
 			if (submitResult != VK_SUCCESS) {
@@ -7974,6 +7992,66 @@ namespace rhi {
 			return ToRHI(VkCheckDeviceLost(impl, vkWaitSemaphores(impl->device, &waitInfo, UINT64_MAX), "Device::WaitIdle"));
 		}
 
+		// Calls idle with the lock of one queue (only), or of every queue (null), held.
+		//
+		// What a queue runs may wait for a signal nobody submitted yet, and the thread that will submit it needs its queue's lock for
+		// that. So the locks are kept only once the queues completed everything submitted to them: what idle then waits for is the
+		// presentation engine's. Until then the wait is made without them. For the same reason no lock is waited for while another
+		// is held: when one is taken, the others are let go first.
+		template <class Idle>
+		static Result VkIdleQueues(VulkanDevice* impl, VulkanQueueLock* only, Idle&& idle) noexcept {
+			std::vector<std::unique_lock<std::mutex>> held;
+			std::vector<VkSemaphore> semaphores;
+			std::vector<uint64_t> values;
+			VulkanQueueLock* first = only;  // the one to wait for: at first the caller's, later one that was taken
+			for (;;) {
+				held.clear();
+				if (first) held.emplace_back(first->mutex);
+				// Held over idle too: a queue handed out meanwhile would have a lock this wait does not hold.
+				std::unique_lock<std::mutex> list;
+				if (!only) {
+					list = std::unique_lock(impl->queueLocksMutex);
+					VulkanQueueLock* taken = nullptr;
+					for (VulkanQueueLock& lock : impl->queueLocks) {
+						if (&lock == first) continue;
+						std::unique_lock attempt(lock.mutex, std::try_to_lock);
+						if (!attempt.owns_lock()) {
+							taken = &lock;
+							break;
+						}
+						held.push_back(std::move(attempt));
+					}
+					if (taken) {
+						first = taken;
+						continue;
+					}
+				}
+				semaphores.clear();
+				values.clear();
+				{
+					const std::lock_guard timelineLock(impl->timelinesMutex);
+					for (auto& slot : impl->queues.slots) {
+						if (!slot.alive || !slot.obj.hasProgress || (only && slot.obj.lock != only)) continue;
+						const VulkanTimeline* progress = VkTimelineState(impl, slot.obj.progress);
+						uint64_t completed = 0;
+						if (!progress || vkGetSemaphoreCounterValue(impl->device, progress->semaphore, &completed) != VK_SUCCESS || completed >= slot.obj.progressSubmitted)
+							continue;
+						semaphores.push_back(progress->semaphore);
+						values.push_back(slot.obj.progressSubmitted);
+					}
+				}
+				if (semaphores.empty()) return idle();
+				held.clear();
+				if (list.owns_lock()) list.unlock();
+				VkSemaphoreWaitInfo waitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+				waitInfo.semaphoreCount = static_cast<uint32_t>(semaphores.size());
+				waitInfo.pSemaphores = semaphores.data();
+				waitInfo.pValues = values.data();
+				if (const VkResult waited = VkCheckDeviceLost(impl, vkWaitSemaphores(impl->device, &waitInfo, UINT64_MAX), "idling the queues"); waited != VK_SUCCESS)
+					return ToRHI(waited);
+			}
+		}
+
 		// A whole-device wait: vkDeviceWaitIdle on a device only BasicRHI submits to, its own timelines on one a host owns or a
 		// guest shares (ShareVulkanDevice), whose other submitters vkDeviceWaitIdle would race.
 		static Result VkWaitDeviceIdle(VulkanDevice* impl) noexcept {
@@ -7984,10 +8062,12 @@ namespace rhi {
 				// wait covers: a swapchain is destroyed only after its presents.
 				const VulkanDevice::SubmissionHooks* hooks = impl->submissionHooks.load(std::memory_order_acquire);
 				if (!hooks || !hooks->lock || hooks->submit) return VkWaitForSubmittedTimelines(impl);
-				const VkQueueAccessGuard queueAccess(impl, VK_NULL_HANDLE);
-				return ToRHI(VkDeviceWaitIdleHooked(impl->device));
+				return VkIdleQueues(impl, nullptr, [&] {
+					const VkQueueAccessGuard queueAccess(impl, VK_NULL_HANDLE);
+					return ToRHI(VkDeviceWaitIdleHooked(impl->device));
+				});
 			}
-			return ToRHI(VkDeviceWaitIdleHooked(impl->device));
+			return VkIdleQueues(impl, nullptr, [&] { return ToRHI(VkCheckDeviceLost(impl, VkDeviceWaitIdleHooked(impl->device), "a whole-device wait")); });
 		}
 
 		// The queue's progress timeline, made on first use. timelinesMutex is held: allocating can move the timeline pool, so
@@ -8057,18 +8137,17 @@ namespace rhi {
 				if (submits.fetch_add(1, std::memory_order_relaxed) % 6000 == 5999)
 					VkLogLiveMemory(impl);
 			}
-			// submitMutex keeps the queue and its progress values ordered; timelinesMutex is released around the queue call
-			// (VulkanDevice::submitMutex). The semaphores below are the caller's, alive until the submission completes.
-			const std::lock_guard submitLock(impl->submitMutex);
+			VulkanQueueState* queueState = VkQueueStateForHandle(impl, queue->GetQueueHandle());
+			if (!queueState || queueState->queue == VK_NULL_HANDLE) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			// The queue's lock keeps the queue and its progress values ordered; timelinesMutex is released around the queue call
+			// (VulkanDevice::queueLocks). The semaphores below are the caller's, alive until the submission completes.
+			const std::lock_guard submitLock(queueState->lock->mutex);
 			std::unique_lock timelineLock(impl->timelinesMutex);
 
 			if ((submit.waits.size != 0 || submit.signals.size != 0) && !impl->timelineSemaphoreEnabled) {
 				RHI_FAIL(Result::Unsupported);
-			}
-
-			VulkanQueueState* queueState = VkQueueStateForHandle(impl, queue->GetQueueHandle());
-			if (!queueState || queueState->queue == VK_NULL_HANDLE) {
-				RHI_FAIL(Result::InvalidArgument);
 			}
 
 			if (lists.size == 0 && submit.waits.size == 0 && submit.signals.size == 0) {
@@ -12101,8 +12180,16 @@ namespace rhi {
 				VkHasPresentMode(swapchainState->switchablePresentModes, presentMode);
 			VkResult presentResult = VK_SUCCESS;
 			{
-				// As q_submit: submitMutex orders the queue, and timelinesMutex is released around the queue calls.
-				const std::lock_guard submitLock(impl->submitMutex);
+				const bool waitOnGraph = sync && sync->queue && sync->wait.value != 0;
+				VulkanQueueState* signalQueueState = waitOnGraph
+					? VkQueueStateForHandle(impl, sync->queue.GetQueueHandle())
+					: VkPrimaryQueueStateForKind(impl, QueueKind::Graphics);
+				if (!signalQueueState || signalQueueState->queue == VK_NULL_HANDLE) {
+					RHI_FAIL(Result::InvalidArgument);
+				}
+				// As q_submit: the queue's lock orders the queue, and timelinesMutex is released around the queue calls. The present
+				// can take the driver long, and holds this queue's lock only.
+				const std::lock_guard submitLock(signalQueueState->lock->mutex);
 				std::unique_lock timelineLock(impl->timelinesMutex);
 				if (swapchainState->currentImageIndex >= swapchainState->presentWaitSemaphores.size()) {
 					RHI_FAIL(Result::InvalidArgument);
@@ -12113,13 +12200,6 @@ namespace rhi {
 					RHI_FAIL(Result::InvalidArgument);
 				}
 
-				const bool waitOnGraph = sync && sync->queue && sync->wait.value != 0;
-				VulkanQueueState* signalQueueState = waitOnGraph
-					? VkQueueStateForHandle(impl, sync->queue.GetQueueHandle())
-					: VkPrimaryQueueStateForKind(impl, QueueKind::Graphics);
-				if (!signalQueueState || signalQueueState->queue == VK_NULL_HANDLE) {
-					RHI_FAIL(Result::InvalidArgument);
-				}
 				// First: making the progress timeline can move the timeline pool.
 				VulkanTimeline* progressTimeline = impl->timelineSemaphoreEnabled ? VkQueueProgressTimeline(impl, *signalQueueState) : nullptr;
 				VulkanTimeline* waitTimeline = nullptr;
@@ -12328,10 +12408,12 @@ namespace rhi {
 				queueState = VkPrimaryQueueStateForKind(impl, QueueKind::Graphics);
 			}
 			if (queueState && queueState->queue != VK_NULL_HANDLE) {
-				const VkQueueAccessGuard queueAccess(impl, queueState->queue);
 				ZoneScopedN("RHI.Vulkan.WaitPresentQueue");
-				const VkResult result = VkCheckDeviceLost(impl, vkQueueWaitIdle(queueState->queue), "Swapchain::ResizeBuffersAfterFrames");
-				if (result != VK_SUCCESS) return ToRHI(result);
+				const Result result = VkIdleQueues(impl, queueState->lock, [&] {
+					const VkQueueAccessGuard queueAccess(impl, queueState->queue);
+					return ToRHI(VkCheckDeviceLost(impl, vkQueueWaitIdle(queueState->queue), "Swapchain::ResizeBuffersAfterFrames"));
+				});
+				if (result != Result::Ok) return result;
 			}
 			swapchainState->pendingFrames.clear();
 
@@ -15701,7 +15783,7 @@ namespace rhi {
 				RHI_FAIL(Result::Failed);
 			}
 
-			const QueueHandle handle = impl->queues.alloc(VulkanQueueState{ vkQueue, familyIndex, queueIndex });
+			const QueueHandle handle = impl->queues.alloc(VkMakeQueueState(impl, vkQueue, familyIndex, queueIndex));
 			if (queueIndex == impl->queueFamilyNextQueueIndex[familyIndex]) {
 				++impl->queueFamilyNextQueueIndex[familyIndex];
 			}
@@ -15741,13 +15823,15 @@ namespace rhi {
 			}
 			if (auto* mutableQueueState = impl->queues.get(handle)) {
 				if (mutableQueueState->queue != VK_NULL_HANDLE) {
-					const std::lock_guard submitLock(impl->submitMutex);
-					vkQueueWaitIdle(mutableQueueState->queue);
+					(void)VkIdleQueues(impl, mutableQueueState->lock, [&] {
+						const VkQueueAccessGuard queueAccess(impl, mutableQueueState->queue);
+						return ToRHI(vkQueueWaitIdle(mutableQueueState->queue));
+					});
 				}
 				VkDestroyQueueProgress(impl, *mutableQueueState);
 				VkDestroyTracyGpuContext(*mutableQueueState);
 				if (ownedSpare) {
-					VulkanQueueState state{ mutableQueueState->queue, mutableQueueState->familyIndex, mutableQueueState->queueIndex };
+					VulkanQueueState state = VkMakeQueueState(impl, mutableQueueState->queue, mutableQueueState->familyIndex, mutableQueueState->queueIndex);
 					state.spare = true;
 					std::lock_guard lock(impl->spareQueuesMutex);
 					impl->spareQueues.push_back(state);
@@ -15765,7 +15849,7 @@ namespace rhi {
 				return VkWaitForSubmittedTimelines(impl);
 			}
 
-			return ToRHI(VkCheckDeviceLost(impl, VkDeviceWaitIdleHooked(impl->device), "Device::WaitIdle"));
+			return VkWaitDeviceIdle(impl);
 		}
 
 		static void d_flushDeletionQueue(Device* device) noexcept {
@@ -22395,7 +22479,7 @@ namespace rhi {
 			if (spareCopyQueue && static_cast<QueueKind>(queueSlot) == QueueKind::Copy) {
 				VkQueue spareQueue = VK_NULL_HANDLE;
 				vkGetDeviceQueue(device, familyIndex, 0, &spareQueue);
-				VulkanQueueState spare{ spareQueue, familyIndex, 0 };
+				VulkanQueueState spare = vulkan::VkMakeQueueState(impl.get(), spareQueue, familyIndex, 0);
 				spare.spare = true;
 				impl->spareQueues.push_back(spare);
 				impl->spareQueueFamilies.push_back(familyIndex);
@@ -22419,7 +22503,7 @@ namespace rhi {
 				if (state && state->queue == vkQueue) queueHandle = earlier;
 			}
 			if (!queueHandle.valid())
-				queueHandle = impl->queues.alloc(VulkanQueueState{ vkQueue, familyIndex, queueIndex });
+				queueHandle = impl->queues.alloc(vulkan::VkMakeQueueState(impl.get(), vkQueue, familyIndex, queueIndex));
 			switch (static_cast<QueueKind>(queueSlot)) {
 			case QueueKind::Graphics:
 				impl->gfxHandle = queueHandle;
@@ -22456,7 +22540,7 @@ namespace rhi {
 			if (queueIndex < requestedQueueCounts[selectedComputeFamily]) {
 				VkQueue spareQueue = VK_NULL_HANDLE;
 				vkGetDeviceQueue(device, selectedComputeFamily, queueIndex, &spareQueue);
-				VulkanQueueState spare{ spareQueue, selectedComputeFamily, queueIndex };
+				VulkanQueueState spare = vulkan::VkMakeQueueState(impl.get(), spareQueue, selectedComputeFamily, queueIndex);
 				spare.spare = true;
 				impl->spareQueues.push_back(spare);
 				impl->spareQueueFamilies.push_back(selectedComputeFamily);
@@ -22466,7 +22550,7 @@ namespace rhi {
 					queueIndex, selectedComputeFamily);
 			} else if (impl->queueFamilyNextQueueIndex[selectedGraphicsFamily] >= requestedQueueCounts[selectedGraphicsFamily]) {
 				const VulkanQueueState* compute = impl->queues.get(impl->compHandle);
-				VulkanQueueState spare{ compute->queue, compute->familyIndex, compute->queueIndex };
+				VulkanQueueState spare = vulkan::VkMakeQueueState(impl.get(), compute->queue, compute->familyIndex, compute->queueIndex);
 				spare.spare = true;
 				impl->queues.free(impl->compHandle);
 				impl->compHandle = impl->gfxHandle;
@@ -22833,7 +22917,7 @@ namespace rhi {
 			for (uint32_t i = 0; i < info.spareQueueCount && info.spareQueues; ++i) {
 				const AdoptedQueue& spare = info.spareQueues[i];
 				if (spare.queue == VK_NULL_HANDLE || spare.familyIndex >= familyCount) RHI_FAIL(Result::InvalidArgument);
-				VulkanQueueState state{ spare.queue, spare.familyIndex, spare.queueIndex };
+				VulkanQueueState state = VkMakeQueueState(impl.get(), spare.queue, spare.familyIndex, spare.queueIndex);
 				state.external = true;
 				state.spare = true;
 				impl->spareQueues.push_back(state);
@@ -22851,7 +22935,7 @@ namespace rhi {
 					if (earlier.queue == adopted.queue) handles[kind] = handles[previous];
 				}
 				if (!handles[kind].valid()) {
-					VulkanQueueState state{ adopted.queue, adopted.familyIndex, adopted.queueIndex };
+					VulkanQueueState state = VkMakeQueueState(impl.get(), adopted.queue, adopted.familyIndex, adopted.queueIndex);
 					state.external = true;
 					handles[kind] = impl->queues.alloc(state);
 				}
@@ -23780,15 +23864,11 @@ namespace rhi {
 		static Result SubmitSemaphoreOnly(Queue queue, VkSemaphore semaphore, bool wait) noexcept {
 			auto* impl = static_cast<VulkanDevice*>(queue.impl);
 			if (!impl || impl->device == VK_NULL_HANDLE || semaphore == VK_NULL_HANDLE) return Result::InvalidArgument;
-			// As q_submit: submitMutex orders the queue, and timelinesMutex guards its state only while it's looked up.
-			const std::lock_guard submitLock(impl->submitMutex);
-			VkQueue vkQueue = VK_NULL_HANDLE;
-			{
-				const std::lock_guard timelineLock(impl->timelinesMutex);
-				const VulkanQueueState* queueState = VkQueueStateForHandle(impl, queue.GetQueueHandle());
-				if (!queueState || queueState->queue == VK_NULL_HANDLE) return Result::InvalidArgument;
-				vkQueue = queueState->queue;
-			}
+			const VulkanQueueState* queueState = VkQueueStateForHandle(impl, queue.GetQueueHandle());
+			if (!queueState || queueState->queue == VK_NULL_HANDLE) return Result::InvalidArgument;
+			const VkQueue vkQueue = queueState->queue;
+			// As q_submit: the queue's lock orders the queue.
+			const std::lock_guard submitLock(queueState->lock->mutex);
 			const VulkanDevice::SubmissionHooks* hooks = impl->submissionHooks.load(std::memory_order_acquire);
 			if (hooks && hooks->submit) return Result::Unsupported;  // The host orders its own stream.
 			const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;

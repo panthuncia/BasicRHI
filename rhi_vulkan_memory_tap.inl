@@ -387,21 +387,24 @@
 				};
 				if (!impl->timelineSemaphoreEnabled) return failAll("no timeline semaphores");
 				const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(a_waitMs);
-				// A submission holds submitMutex while it talks to the driver; one stuck there leaves no queue to copy on.
-				std::unique_lock submitLock(impl->submitMutex, std::defer_lock);
-				while (!submitLock.try_lock()) {
-					if (std::chrono::steady_clock::now() >= until) return failAll("the submission lock stayed taken");
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
-				}
 				// VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR
 				constexpr VkQueueFlags kVideoQueueBits = 0x20u | 0x40u;
 				VkQueue queue = VK_NULL_HANDLE;
 				uint32_t family = 0;
-				{
-					const std::lock_guard timelineLock(impl->timelinesMutex);
+				// A submission holds its queue's lock while it talks to the driver, so a queue with a stuck one is passed over.
+				std::unique_lock<std::mutex> submitLock;
+				for (;;) {
+					bool taken = false;
 					for (const QueueKind kind : { QueueKind::Copy, QueueKind::Compute, QueueKind::Graphics }) {
 						const VulkanQueueState* state = VkPrimaryQueueStateForKind(impl, kind);
-						if (!state || state->queue == VK_NULL_HANDLE || state->progressUnderWay || state->familyIndex >= impl->queueFamilyProperties.size()) continue;
+						if (!state || state->queue == VK_NULL_HANDLE) continue;
+						std::unique_lock candidate(state->lock->mutex, std::try_to_lock);
+						if (!candidate.owns_lock()) {
+							taken = true;
+							continue;
+						}
+						const std::lock_guard timelineLock(impl->timelinesMutex);
+						if (state->progressUnderWay || state->familyIndex >= impl->queueFamilyProperties.size()) continue;
 						const VkQueueFlags flags = impl->queueFamilyProperties[state->familyIndex].queueFlags;
 						if ((flags & (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0 || (flags & kVideoQueueBits) != 0) continue;
 						if (state->hasProgress) {
@@ -413,10 +416,14 @@
 						}
 						queue = state->queue;
 						family = state->familyIndex;
+						submitLock = std::move(candidate);
 						break;
 					}
+					if (queue != VK_NULL_HANDLE) break;
+					if (!taken) return failAll("no idle queue to copy on");
+					if (std::chrono::steady_clock::now() >= until) return failAll("no idle queue to copy on, and a queue's lock stayed taken");
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 				}
-				if (queue == VK_NULL_HANDLE) return failAll("no idle queue to copy on");
 
 				VkCommandPool pool = VK_NULL_HANDLE;
 				VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -554,7 +561,7 @@
 				report.why = a_why;
 				report.deviceLost = a_lost;
 				report.stuck = { stuck.data(), static_cast<uint32_t>(stuck.size()) };
-				// A lost device runs no copy, and its report may come from inside a submission that holds submitMutex.
+				// A lost device runs no copy, and its report may come from inside a submission that holds its queue's lock.
 				report.readBack = a_lost ? nullptr : &VkTapReadBack;
 				report.readBackContext = a_lost ? nullptr : impl;
 				tap->Report(report);
