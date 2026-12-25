@@ -392,6 +392,8 @@ namespace rhi {
 		std::shared_ptr<VulkanAcquireWorker> acquireWorker;
 		// A host acquire is running on acquireWorker; VkFinishAcquire completes it.
 		bool acquireInFlight = false;
+		// The last present left the next image's acquire to its first use (VkAcquiresAtUse); VkFinishAcquire makes it.
+		bool acquireAtUse = false;
 		// The last acquire failed: the next present returns this without presenting.
 		Result acquireError = Result::Ok;
 		// The last acquire was suboptimal: the next present shows its image, then returns ModeChanged.
