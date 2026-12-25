@@ -937,7 +937,7 @@ namespace rhi {
 		VkDevice device = VK_NULL_HANDLE;
 		// The formats this device stores in another (FormatSupport), the rules DXVK's format table uses: VK_FORMAT_D24_UNORM_S8_UINT
 		// as D32_SFLOAT_S8_UINT where it is no depth attachment (AMD), VK_FORMAT_A8_UNORM_KHR as R8 with its red read as alpha where
-		// A8 cannot be sampled, stored and rendered to. Set once at creation (VkApplyEnabledDeviceState); every conversion reads it.
+		// A8 cannot be sampled, stored and rendered to, VK_FORMAT_A4R4G4B4_UNORM_PACK16 as B4G4R4A4 with a swizzle. Set once at creation (VkApplyEnabledDeviceState); every conversion reads it.
 		struct FormatRemap {
 			VkFormat from = VK_FORMAT_UNDEFINED;
 			VkFormat to = VK_FORMAT_UNDEFINED;

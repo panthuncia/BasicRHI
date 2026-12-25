@@ -546,6 +546,7 @@ namespace rhi::ma {
         case Format::R10G10B10A2_UNorm:
         case Format::R10G10B10A2_UInt:
         case Format::R11G11B10_Float:
+        case Format::R9G9B9E5_SharedExp:
             return 32;
         case Format::R8G8B8A8_Typeless:
         case Format::R8G8B8A8_UNorm:
@@ -589,6 +590,9 @@ namespace rhi::ma {
         case Format::R16_UInt:
         case Format::R16_SNorm:
         case Format::R16_SInt:
+        case Format::B5G6R5_UNorm:
+        case Format::B5G5R5A1_UNorm:
+        case Format::B4G4R4A4_UNorm:
             return 16;
         case Format::R8_Typeless:
         case Format::R8_UNorm:

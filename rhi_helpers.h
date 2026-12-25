@@ -229,6 +229,10 @@ namespace rhi {
             case DXGI_FORMAT_R8_TYPELESS: return Format::R8_Typeless;
             case DXGI_FORMAT_R8_UNORM: return Format::R8_UNorm;
             case DXGI_FORMAT_A8_UNORM: return Format::A8_UNorm;
+            case DXGI_FORMAT_B5G6R5_UNORM: return Format::B5G6R5_UNorm;
+            case DXGI_FORMAT_B5G5R5A1_UNORM: return Format::B5G5R5A1_UNorm;
+            case DXGI_FORMAT_B4G4R4A4_UNORM: return Format::B4G4R4A4_UNorm;
+            case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return Format::R9G9B9E5_SharedExp;
             case DXGI_FORMAT_R8_UINT: return Format::R8_UInt;
             case DXGI_FORMAT_R8_SNORM: return Format::R8_SNorm;
             case DXGI_FORMAT_R8_SINT: return Format::R8_SInt;
@@ -383,7 +387,12 @@ namespace rhi {
             case Format::BC6H_Typeless:
             case Format::BC6H_UF16:
             case Format::BC6H_SF16:
+            case Format::B5G6R5_UNorm:
+            case Format::R9G9B9E5_SharedExp:
                 return 3;
+            case Format::B5G5R5A1_UNorm:
+            case Format::B4G4R4A4_UNorm:
+                return 4;
             }
 
             return 0;
@@ -577,13 +586,14 @@ namespace rhi {
             case Format::R8G8_Typeless: return 2;
                 case Format::R16_UNorm: case Format::R16_UInt: case Format::R16_SNorm: case Format::R16_SInt:
                 case Format::R16_Float: case Format::R16_Typeless:
+                case Format::B5G6R5_UNorm: case Format::B5G5R5A1_UNorm: case Format::B4G4R4A4_UNorm:
                     return 2; // 16bpp
             case Format::R8G8B8A8_UNorm: case Format::R8G8B8A8_UNorm_sRGB: case Format::R8G8B8A8_UInt:
             case Format::R8G8B8A8_SNorm: case Format::R8G8B8A8_SInt: case Format::R8G8B8A8_Typeless:
             case Format::B8G8R8A8_Typeless: case Format::B8G8R8A8_UNorm: case Format::B8G8R8A8_UNorm_sRGB:
             case Format::B8G8R8X8_Typeless: case Format::B8G8R8X8_UNorm: case Format::B8G8R8X8_UNorm_sRGB:
                 case Format::R10G10B10A2_UNorm: case Format::R10G10B10A2_UInt: case Format::R10G10B10A2_Typeless:
-                case Format::R11G11B10_Float:
+                case Format::R11G11B10_Float: case Format::R9G9B9E5_SharedExp:
                 case Format::R16G16_UNorm: case Format::R16G16_UInt: case Format::R16G16_SNorm: case Format::R16G16_SInt:
                 case Format::R16G16_Float: case Format::R16G16_Typeless:
                 case Format::R32_Float: case Format::R32_UInt: case Format::R32_SInt: case Format::R32_Typeless:
