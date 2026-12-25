@@ -194,13 +194,13 @@
 		if (!l || !l->tapRecording || !l->tapRecording->stream) return;
 		l->tapRecording->keepsPushes = true;
 		for (const MemoryDescriptor& read : a_reads)
-			l->tapRecording->Use(MemoryUse::DescriptorRead(l->tapSlots ? l->tapSlots->Get(read.slot).object : 0, Dx12TapLabel(l), read));
+			l->tapRecording->NoteSlot(MemoryUse::DescriptorRead(0, Dx12TapLabel(l), read));
 	}
 
 	/** @brief Root constants as pushed, whatever they mean. */
 	static void Dx12TapPush(Dx12CommandList* l, uint32_t a_first, const uint32_t* a_words, uint32_t a_count) noexcept {
 		if (!l->tapRecording || !l->tapRecording->keepsPushes) return;
-		l->tapRecording->Push(Dx12TapLabel(l), a_first, a_words, a_count, [&](uint32_t a_slot) { return l->tapSlots ? l->tapSlots->Get(a_slot).object : 0; });
+		l->tapRecording->Push(Dx12TapLabel(l), a_first, a_words, a_count);
 	}
 
 	/** @brief Root constants declared as heap indices. */
@@ -280,16 +280,27 @@
 		if (!tap || !impl) return;
 		try {
 			thread_local std::vector<MemoryRecordingRef> lists;
+			thread_local std::vector<MemorySlotChange> changes;
+			changes.clear();
 			MemorySubmission submission;
 			for (auto& L : a_lists) {
 				auto* list = dx12_detail::CL(&L);
 				if (!list || !list->tapRecording) continue;
 				auto& recording = *list->tapRecording;
+				const auto slotObject = [&](uint32_t a_slot) { return list->tapSlots ? list->tapSlots->Get(a_slot).object : 0; };
 				if (!recording.sealed) {
+					if (recording.keepsPushes) recording.ResolveSlots(slotObject);
 					recording.name = list->debugName;
 					recording.labelText = list->labels.text;
 					recording.labelStarts = list->labels.starts;
 					recording.sealed = true;
+				} else if (recording.keepsPushes) {
+					// The ledger's thread may read the recording now, so what changed since goes beside it.
+					for (const auto& use : recording.uses) {
+						if (use.kind != MemoryUseKind::Descriptor) continue;
+						if (const uint64_t object = slotObject(use.DescriptorSlot()); object && object != use.object)
+							changes.push_back({ recording.number, use.DescriptorSlot(), object });
+					}
 				}
 				lists.push_back(list->tapRecording);
 				if (list->crashMarkerSlot != UINT32_MAX) submission.seq = g_dx12Markers.slots[list->crashMarkerSlot].submitSeq;
@@ -298,6 +309,7 @@
 			submission.point = a_queue.hasProgress && Dx12TapPrimary(impl, a_kind, a_queue.pNativeQueue.Get()) ? a_queue.progressSubmitted + 1 : 0;
 			if (!submission.seq) submission.seq = (uint64_t(1) << 62) | impl->tap.submissions.fetch_add(1, std::memory_order_relaxed);
 			submission.lists = { lists.data(), static_cast<uint32_t>(lists.size()) };
+			submission.slotChanges = { changes.data(), static_cast<uint32_t>(changes.size()) };
 			submission.backend = "d3d12";
 			tap->Submitted(submission);
 			lists.clear();

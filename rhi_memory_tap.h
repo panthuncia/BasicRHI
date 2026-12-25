@@ -121,8 +121,8 @@ namespace rhi {
 		MemoryUseKind kind = MemoryUseKind::Barrier;
 		uint8_t flags = 0;
 
-		// Descriptor only: the object is the one the slot's view named when the list was recorded (the expected one when the
-		// backend does not know). The slot, the host's binding number and the object the host expects there take the place of the
+		// Descriptor only: the object is the one the slot's view named when the list was first submitted (D3D12) or recorded
+		// (Vulkan), or the expected one when the backend does not know. The slot, the host's binding number and the object the host expects there take the place of the
 		// layouts and syncs, which a descriptor does not have.
 		static MemoryUse DescriptorRead(uint64_t a_object, uint32_t a_label, const MemoryDescriptor& a_read) noexcept {
 			MemoryUse use;
@@ -174,7 +174,7 @@ namespace rhi {
 		// The root constants set after a pass noted its descriptors, for reports: whether a shader read what its list pushed.
 		std::vector<MemoryPush> pushes;
 		std::vector<uint32_t> pushWords;
-		std::vector<uint64_t> pushObjects;  // for each word, the object that the descriptor slot of that number named then, or 0
+		std::vector<uint64_t> pushObjects;  // for each word, the object that the descriptor slot of that number names, or 0 (see uses)
 		bool keepsPushes = false;
 		std::string name;               // the list's, set at its first submission
 		// The list's debug labels: label i is the null-terminated text at labelText[labelStarts[i]].
@@ -223,6 +223,25 @@ namespace rhi {
 			} catch (...) {
 			}
 		}
+		// A descriptor read whose object ResolveSlots finds later.
+		void NoteSlot(const MemoryUse& a_use) noexcept {
+			if (!stream) return;
+			try {
+				uses.push_back(a_use);
+			} catch (...) {
+			}
+		}
+		// Finds what the noted and pushed slots name, before the first submission. A list may be recorded before the slots it
+		// reads are written, so what they named at its recording says nothing. slotObject: returns the object a slot names, or 0.
+		template<class SlotObject>
+		void ResolveSlots(SlotObject&& a_slotObject) noexcept {
+			for (auto& use : uses) {
+				if (use.kind != MemoryUseKind::Descriptor) continue;
+				if (const uint64_t object = a_slotObject(use.DescriptorSlot())) use.object = object;
+				Touch(use.object);
+			}
+			for (size_t w = 0; w < pushObjects.size(); ++w) pushObjects[w] = a_slotObject(pushWords[w]);
+		}
 		void Read(const MemoryRead& a_read) noexcept {
 			MemoryUse use;
 			use.object = a_read.object;
@@ -237,15 +256,12 @@ namespace rhi {
 			} catch (...) {
 			}
 		}
-		// slotObject: returns the object a descriptor slot names, or 0.
-		template<class SlotObject>
-		void Push(uint32_t a_label, uint32_t a_first, const uint32_t* a_words, uint32_t a_count, SlotObject&& a_slotObject) noexcept {
+		void Push(uint32_t a_label, uint32_t a_first, const uint32_t* a_words, uint32_t a_count) noexcept {
 			if (!keepsPushes || pushes.size() >= kReads) return;
 			try {
 				const auto start = static_cast<uint32_t>(pushWords.size());
 				pushWords.insert(pushWords.end(), a_words, a_words + a_count);
 				pushObjects.resize(pushWords.size());
-				for (uint32_t w = 0; w < a_count; ++w) pushObjects[start + w] = a_slotObject(a_words[w]);
 				pushes.push_back({ a_label, a_first, start, a_count });
 			} catch (...) {
 			}
@@ -381,8 +397,8 @@ namespace rhi {
 
 	/**
 	 * @brief What each slot of a descriptor heap names, for a backend with no record of its own: a constant buffer's range, or
-	 * the resource of another view (size 0). A slot
-	 * is written before the lists that read it are recorded, so no lock is taken.
+	 * the resource of another view (size 0). A slot may be written again while other threads record or submit lists that don't
+	 * read it, so each value is read and written whole, without a lock.
 	 */
 	class MemorySlotTable {
 	public:
@@ -391,13 +407,29 @@ namespace rhi {
 		};
 		explicit MemorySlotTable(uint32_t a_slots) : m_slots(a_slots) {}
 		void Set(uint32_t a_slot, const Range& a_range) noexcept {
-			if (a_slot < m_slots.size()) m_slots[a_slot] = a_range;
+			if (a_slot >= m_slots.size()) return;
+			auto& slot = m_slots[a_slot];
+			std::atomic_ref(slot.object).store(a_range.object, std::memory_order_relaxed);
+			std::atomic_ref(slot.offset).store(a_range.offset, std::memory_order_relaxed);
+			std::atomic_ref(slot.size).store(a_range.size, std::memory_order_relaxed);
 		}
-		Range Get(uint32_t a_slot) const noexcept { return a_slot < m_slots.size() ? m_slots[a_slot] : Range{}; }
+		Range Get(uint32_t a_slot) const noexcept {
+			if (a_slot >= m_slots.size()) return {};
+			auto& slot = m_slots[a_slot];
+			return { std::atomic_ref(slot.object).load(std::memory_order_relaxed), std::atomic_ref(slot.offset).load(std::memory_order_relaxed),
+				std::atomic_ref(slot.size).load(std::memory_order_relaxed) };
+		}
 		uint32_t Size() const noexcept { return static_cast<uint32_t>(m_slots.size()); }
 
 	private:
-		std::vector<Range> m_slots;
+		mutable std::vector<Range> m_slots;  // mutable: atomic_ref takes no const object
+	};
+
+	// A slot that names another object than when a list was first submitted, seen when the list is submitted again.
+	struct MemorySlotChange {
+		uint64_t recording = 0;  // MemoryRecording::number
+		uint32_t slot = 0;
+		uint64_t object = 0;     // what it names now
 	};
 
 	struct MemorySubmission {
@@ -406,6 +438,7 @@ namespace rhi {
 		uint64_t seq = 0;     // the backend's submission number (the crash markers' number)
 		const char* backend = "";  // "d3d12" or "vulkan"
 		Span<const MemoryRecordingRef> lists;  // each command list's recording. Copy a reference to keep it
+		Span<const MemorySlotChange> slotChanges;  // of the lists submitted before, with descriptor slots noted (D3D12)
 	};
 
 	// A list the GPU has not finished when a report runs.
