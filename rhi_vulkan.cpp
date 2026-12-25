@@ -22479,7 +22479,7 @@ namespace rhi {
 			if (spareCopyQueue && static_cast<QueueKind>(queueSlot) == QueueKind::Copy) {
 				VkQueue spareQueue = VK_NULL_HANDLE;
 				vkGetDeviceQueue(device, familyIndex, 0, &spareQueue);
-				VulkanQueueState spare = vulkan::VkMakeQueueState(impl.get(), spareQueue, familyIndex, 0);
+				VulkanQueueState spare = VkMakeQueueState(impl.get(), spareQueue, familyIndex, 0);
 				spare.spare = true;
 				impl->spareQueues.push_back(spare);
 				impl->spareQueueFamilies.push_back(familyIndex);
@@ -22503,7 +22503,7 @@ namespace rhi {
 				if (state && state->queue == vkQueue) queueHandle = earlier;
 			}
 			if (!queueHandle.valid())
-				queueHandle = impl->queues.alloc(vulkan::VkMakeQueueState(impl.get(), vkQueue, familyIndex, queueIndex));
+				queueHandle = impl->queues.alloc(VkMakeQueueState(impl.get(), vkQueue, familyIndex, queueIndex));
 			switch (static_cast<QueueKind>(queueSlot)) {
 			case QueueKind::Graphics:
 				impl->gfxHandle = queueHandle;
@@ -22540,7 +22540,7 @@ namespace rhi {
 			if (queueIndex < requestedQueueCounts[selectedComputeFamily]) {
 				VkQueue spareQueue = VK_NULL_HANDLE;
 				vkGetDeviceQueue(device, selectedComputeFamily, queueIndex, &spareQueue);
-				VulkanQueueState spare = vulkan::VkMakeQueueState(impl.get(), spareQueue, selectedComputeFamily, queueIndex);
+				VulkanQueueState spare = VkMakeQueueState(impl.get(), spareQueue, selectedComputeFamily, queueIndex);
 				spare.spare = true;
 				impl->spareQueues.push_back(spare);
 				impl->spareQueueFamilies.push_back(selectedComputeFamily);
@@ -22550,7 +22550,7 @@ namespace rhi {
 					queueIndex, selectedComputeFamily);
 			} else if (impl->queueFamilyNextQueueIndex[selectedGraphicsFamily] >= requestedQueueCounts[selectedGraphicsFamily]) {
 				const VulkanQueueState* compute = impl->queues.get(impl->compHandle);
-				VulkanQueueState spare = vulkan::VkMakeQueueState(impl.get(), compute->queue, compute->familyIndex, compute->queueIndex);
+				VulkanQueueState spare = VkMakeQueueState(impl.get(), compute->queue, compute->familyIndex, compute->queueIndex);
 				spare.spare = true;
 				impl->queues.free(impl->compHandle);
 				impl->compHandle = impl->gfxHandle;
