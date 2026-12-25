@@ -196,7 +196,7 @@ namespace rhi::dx12 {
 	 * Capture tables, a debug aid for tools that dump a frame. Off until EnableCaptureTables. Once on, every view and sampler
 	 * BasicRHI writes is recorded by its descriptor, and every graphics pipeline keeps its shader bytecode and state.
 	 */
-	enum class DescriptorSlotKind : uint32_t { None, Srv, Uav, Cbv, Sampler };
+	enum class DescriptorSlotKind : uint32_t { None, Srv, Uav, Cbv, Sampler, Rtv, Dsv };
 	/** @brief What a descriptor slot holds. desc is the D3D12 view or sampler desc as written (D3D12_*_VIEW_DESC, D3D12_SAMPLER_DESC). */
 	struct DescriptorSlotInfo {
 		DescriptorSlotKind kind = DescriptorSlotKind::None;
@@ -205,7 +205,9 @@ namespace rhi::dx12 {
 	};
 	/** @brief A graphics pipeline as BasicRHI handed it to CreatePipelineState. The state blobs are the D3D12 structs. */
 	struct PipelineCaptureInfo {
-		std::vector<uint8_t> vs, ps;  // empty when the stage is absent
+		std::vector<uint8_t> vs, ps, cs;  // empty when the stage is absent
+		bool otherStages = false;         // it also has stages that are not kept here (amplification, mesh)
+		void* rootSignature = nullptr;    // ID3D12RootSignature*, not a reference: only its identity
 		alignas(8) uint8_t rasterizer[64]{};    // D3D12_RASTERIZER_DESC
 		alignas(8) uint8_t depthStencil[64]{};  // D3D12_DEPTH_STENCIL_DESC
 		alignas(8) uint8_t blend[336]{};        // D3D12_BLEND_DESC
@@ -215,6 +217,11 @@ namespace rhi::dx12 {
 		uint32_t sampleCount = 1, sampleQuality = 0;
 		uint32_t sampleMask = 0xFFFFFFFFu;
 		uint32_t topologyType = 0;  // D3D12_PRIMITIVE_TOPOLOGY_TYPE
+		struct Input {              // D3D12_INPUT_ELEMENT_DESC
+			std::string semantic;
+			uint32_t index = 0, format = 0, slot = 0, offset = 0, perInstance = 0, stepRate = 0;
+		};
+		std::vector<Input> inputs;
 	};
 	/** @brief Turns the capture tables on for a D3D12 device. Views and pipelines made before the call are not recorded. */
 	void EnableCaptureTables(Device device) noexcept;
@@ -238,8 +245,32 @@ namespace rhi::dx12 {
 	 * @brief The view or sampler at a_slot of a_heap, buffer view ref pairs included. False when nothing was recorded there.
 	 */
 	bool DescribeDescriptorSlot(Device device, DescriptorHeapHandle heap, uint32_t slot, DescriptorSlotInfo& out) noexcept;
-	/** @brief A graphics pipeline's bytecode and state. False when it was not recorded. */
+	/** @brief A pipeline's bytecode and state. False when it was not recorded. */
 	bool DescribePipeline(Device device, PipelineHandle pipeline, PipelineCaptureInfo& out) noexcept;
+	/**
+	 * Pass captures, a debug aid for replaying one pass outside the host. A pass recorded between BeginPassCapture and EndPassCapture
+	 * gets a native list of its own, so a submission can stop the queue before and after it. Once armed, the pass's next submission
+	 * waits for the GPU, reads back everything the pass can reach (pipelines, root arguments, descriptors and the resources' contents),
+	 * runs the pass alone, and reads back what it wrote. The folder's manifest.json describes it. It needs the capture tables, and a
+	 * build with BASICRHI_ENABLE_PASS_CAPTURE.
+	 */
+	struct PassCaptureRequest {
+		std::string folder;                       // one subfolder per pass, named after it
+		std::string passes = "*";                 // names separated by ';', each may end in '*'
+		uint64_t scanBytes = 1ull << 20;          // a buffer view up to this size is searched for descriptor indices
+		uint64_t mostBytes = 12ull << 30;         // of contents per pass; past it a resource is listed as an error
+		// Called for each shader of a captured pass, on the submitting thread. It may write files beside the shader's.
+		void (*shader)(const void* dxil, size_t bytes, const char* path) = nullptr;
+	};
+	/** @brief Records what a pass is given, from here to EndPassCapture. Null when the list or the build cannot. */
+	notes::Sink* BeginPassCapture(const CommandList& list, const char* pass) noexcept;
+	void EndPassCapture(notes::Sink* sink) noexcept;
+	/** @brief Dumps each requested pass at its next submission that has work, once. */
+	bool ArmPassCaptures(Device device, const PassCaptureRequest& request) noexcept;
+	/** @brief The passes dumped since the last Arm and those still waited for by their full name, as one line of text. */
+	std::string DescribePassCaptures(Device device);
+	/** @brief Whether a dump is still being written, or a pass named in full has not come yet. */
+	bool PassCapturesPending(Device device) noexcept;
 	/** @brief A live buffer resource and its GPU address range. */
 	struct BufferResourceInfo {
 		void* resource = nullptr;  // ID3D12Resource*, with a reference added for the caller
