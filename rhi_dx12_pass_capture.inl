@@ -116,6 +116,7 @@
 		std::vector<TextureUse> textures;
 		std::vector<IndirectCall> indirects;
 		std::map<ID3D12PipelineState*, PipelineHandle> pipelines;
+		bool draws = false;  // it has a render pass
 		std::map<ID3D12RootSignature*, Dx12PipelineLayout> layouts;
 		std::map<ID3D12CommandSignature*, uint32_t> signatures;
 		const Dx12PipelineLayout* bound = nullptr;
@@ -158,6 +159,7 @@
 		}
 
 		void Pass(const PassBeginInfo& a_pass) noexcept override {
+			draws = true;
 			std::string colors;
 			for (const auto& color : a_pass.colors)
 				colors += std::format("{}{{\"view\": {}, \"load\": {}, \"mip\": {}, \"clear\": [{}, {}, {}, {}]}}", colors.empty() ? "" : ", ", View(color.rtv),
@@ -892,6 +894,7 @@
 
 		// Follows the descriptor indices. Every word of the root arguments and of a buffer view up to scanBytes that names a slot with a
 		// recorded view counts as one: a word that only looks like an index adds a resource the pass does not read, never a wrong value.
+		// Draws reach their textures through tables too large to search, so a pass with draws gets every view of the heap.
 		void Reach() {
 			for (const auto& use : pass.buffers) AddRange(use.resource.Get(), use.offset, use.bytes, use.written);
 			for (const auto& use : pass.textures) AddTexture(use.resource.Get(), use.written, true, true);
@@ -910,6 +913,14 @@
 			std::unordered_set<uint32_t> seen;
 			for (const uint32_t slot : pass.slots)
 				if (!Recorded(start, increment, slot)) errors.push_back(std::format("descriptor {} is named by a command, but no view was recorded there", slot));
+			// A slot keeps its view after the descriptor is freed. Its resource may have lost its memory then, so only live ones are read.
+			std::unordered_set<ID3D12Resource*> live;
+			{
+				std::shared_lock lock(dev.resources.mutex);
+				for (auto& slot : dev.resources.slots)
+					if (slot.alive && slot.obj.res) live.insert(slot.obj.res.Get());
+			}
+			bool everything = pass.draws;
 			for (uint32_t depth = 0; !next.empty(); ++depth) {
 				std::vector<uint32_t> found;
 				for (const uint32_t slot : next) {
@@ -921,6 +932,10 @@
 						if (entry == dev.capture.slots.end()) continue;
 						view = entry->second;
 					}
+					if (view.resource && !live.contains(view.resource.Get())) {
+						if (std::ranges::find(pass.slots, slot) != pass.slots.end()) errors.push_back(std::format("descriptor {} is of a resource that is no longer live", slot));
+						continue;
+					}
 					AddView(slot, view, depth, asked.contains(slot), found);
 					// A buffer's raw writable view is in the slot after its readable one, and shaders reach it by adding one.
 					if (view.kind == rhi::dx12::DescriptorSlotKind::Srv && slot + 1 < capacity) {
@@ -930,6 +945,11 @@
 					}
 				}
 				next = std::move(found);
+				if (next.empty() && everything) {
+					everything = false;
+					for (uint32_t slot = 0; slot < capacity; ++slot)
+						if (!seen.contains(slot) && Recorded(start, increment, slot)) next.push_back(slot);
+				}
 			}
 			ReadSamplers();
 		}

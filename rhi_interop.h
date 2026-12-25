@@ -258,7 +258,7 @@ namespace rhi::dx12 {
 		std::string folder;                       // one subfolder per pass, named after it
 		std::string passes = "*";                 // names separated by ';', each may end in '*'
 		uint64_t scanBytes = 1ull << 20;          // a buffer view up to this size is searched for descriptor indices
-		uint64_t mostBytes = 6ull << 30;          // of contents per pass; past it a resource is listed as an error
+		uint64_t mostBytes = 12ull << 30;         // of contents per pass; past it a resource is listed as an error
 		// Called for each shader of a captured pass, on the submitting thread. It may write files beside the shader's.
 		void (*shader)(const void* dxil, size_t bytes, const char* path) = nullptr;
 	};
