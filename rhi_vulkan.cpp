@@ -1025,6 +1025,15 @@ namespace rhi {
 				return VK_FORMAT_R8_UNORM;
 			case Format::A8_UNorm:
 				return VK_FORMAT_A8_UNORM_KHR;
+			// Vulkan's packed names start at the highest bits, DXGI's at the lowest.
+			case Format::B5G6R5_UNorm:
+				return VK_FORMAT_R5G6B5_UNORM_PACK16;
+			case Format::B5G5R5A1_UNorm:
+				return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+			case Format::B4G4R4A4_UNorm:
+				return VK_FORMAT_A4R4G4B4_UNORM_PACK16;  // stored in another (VkFormatRemapsFor)
+			case Format::R9G9B9E5_SharedExp:
+				return VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
 			case Format::R8_UInt:
 				return VK_FORMAT_R8_UINT;
 			case Format::R8_SNorm:
@@ -1091,7 +1100,7 @@ namespace rhi {
 
 		// The formats the device stores in another (VulkanDevice::formatRemaps), by the rules of DXVK's format table, so that an image
 		// both make agrees: D24S8 as D32S8 where it is no depth attachment (AMD); A8 as R8, its red read as alpha, where A8 cannot be
-		// sampled, stored and rendered to, or VK_KHR_maintenance5 (which adds the format) is off.
+		// sampled, stored and rendered to, or VK_KHR_maintenance5 (which adds the format) is off. A4R4G4B4 is always B4G4R4A4, swizzled.
 		static std::vector<VulkanDevice::FormatRemap> VkFormatRemapsFor(VkPhysicalDevice physicalDevice, bool a_maintenance5) {
 			std::vector<VulkanDevice::FormatRemap> remaps;
 			constexpr VkComponentMapping identity{};
@@ -1103,6 +1112,10 @@ namespace rhi {
 				remaps.push_back({ VK_FORMAT_A8_UNORM_KHR, VK_FORMAT_R8_UNORM,
 					{ VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R } });
 			}
+			// A4R4G4B4 needs the feature of VK_EXT_4444_formats; every device samples B4G4R4A4. Its bits, from the highest, are B, G, R, A
+			// where the texels hold A, R, G, B.
+			remaps.push_back({ VK_FORMAT_A4R4G4B4_UNORM_PACK16, VK_FORMAT_B4G4R4A4_UNORM_PACK16,
+				{ VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_B } });
 			for (const auto& remap : remaps) {
 				spdlog::info("Vulkan: format {} is stored as {}", static_cast<int>(remap.from), static_cast<int>(remap.to));
 			}
@@ -1211,6 +1224,15 @@ namespace rhi {
 				return Format::R8_UNorm;
 			case VK_FORMAT_A8_UNORM_KHR:
 				return Format::A8_UNorm;
+			case VK_FORMAT_R5G6B5_UNORM_PACK16:
+				return Format::B5G6R5_UNorm;
+			case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+				return Format::B5G5R5A1_UNorm;
+			case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
+			case VK_FORMAT_B4G4R4A4_UNORM_PACK16:  // how it is stored (VkFormatRemapsFor); copies size their texels from it
+				return Format::B4G4R4A4_UNorm;
+			case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+				return Format::R9G9B9E5_SharedExp;
 			case VK_FORMAT_R8_UINT:
 				return Format::R8_UInt;
 			case VK_FORMAT_R8_SNORM:

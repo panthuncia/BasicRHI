@@ -519,7 +519,13 @@ namespace rhi {
 		B8G8R8X8_Typeless, B8G8R8X8_UNorm, B8G8R8X8_UNorm_sRGB,
 		// One byte of alpha (appended): DXGI's A8_UNORM, Vulkan's VK_FORMAT_A8_UNORM_KHR (VK_KHR_maintenance5).
 		A8_UNorm,
+		// Packed colour (appended), the first channel named in the lowest bits, as in DXGI. Sampled in every backend. Vulkan stores
+		// B4G4R4A4 in the packing all its devices sample, with a swizzle.
+		B5G6R5_UNorm, B5G5R5A1_UNorm, B4G4R4A4_UNorm,
+		R9G9B9E5_SharedExp,
 	};
+	// The last value: a loop or a table over the formats ends here.
+	inline constexpr Format kLastFormat = Format::R9G9B9E5_SharedExp;
 
 	constexpr uint32_t FormatByteSize(Format f) noexcept {
 		switch (f) {
@@ -543,7 +549,7 @@ namespace rhi {
 		case Format::R10G10B10A2_Typeless: case Format::R10G10B10A2_UNorm:
 		case Format::R10G10B10A2_UInt:                                          return 4;
 
-		case Format::R11G11B10_Float:                                           return 4;
+		case Format::R11G11B10_Float: case Format::R9G9B9E5_SharedExp:          return 4;
 
 		case Format::R8G8B8A8_Typeless: case Format::R8G8B8A8_UNorm:
 		case Format::R8G8B8A8_UNorm_sRGB: case Format::R8G8B8A8_UInt:
@@ -576,6 +582,8 @@ namespace rhi {
 		case Format::R16_Typeless: case Format::R16_Float:
 		case Format::R16_UNorm:    case Format::R16_UInt:
 		case Format::R16_SNorm:    case Format::R16_SInt:                           return 2;
+		case Format::B5G6R5_UNorm: case Format::B5G5R5A1_UNorm:
+		case Format::B4G4R4A4_UNorm:                                                return 2;
 
 			// 1 byte
 		case Format::R8_Typeless:  case Format::R8_UNorm:
@@ -3218,14 +3226,14 @@ namespace rhi {
 	 *
 	 * A backend may store a format in another one the device supports, as DXVK does: Vulkan stores DXGI's A8 as R8 where
 	 * VK_FORMAT_A8_UNORM_KHR cannot be sampled, stored and rendered to, and the D24 family as D32S8 where D24S8 is no depth
-	 * attachment. The backend applies the substitute everywhere the format is named (resources, views, attachments, pipelines),
+	 * attachment, and B4G4R4A4 as VK_FORMAT_B4G4R4A4_UNORM_PACK16, whose channels sit elsewhere. The backend applies the substitute everywhere the format is named (resources, views, attachments, pipelines),
 	 * and its shader resource views add srvSwizzle (also B8G8R8X8's alpha of one), so a shader reads what the format would give.
 	 * Views that cannot swizzle (unordered access, render target) of a format stored with its channels moved are refused.
 	 */
 	struct FormatSupport {
 		// FormatUsage bits: what a texture of the format can be, the substitute and its swizzle included.
 		uint32_t usage = FU_None;
-		// The format it is stored in, or Unknown when it is stored as itself.
+		// The format it is stored in, or Unknown when it is stored as itself. The format itself when only the channels' places differ.
 		Format storedAs = Format::Unknown;
 		// The swizzle its shader resource views add, in SrvDesc::componentMapping's encoding (0: none). A view's own mapping
 		// selects from the format's channels; this one then makes those channels from the stored ones.

@@ -179,6 +179,10 @@ namespace rhi {
 		case Format::R8_Typeless: return DXGI_FORMAT_R8_TYPELESS;
 		case Format::R8_UNorm: return DXGI_FORMAT_R8_UNORM;
 		case Format::A8_UNorm: return DXGI_FORMAT_A8_UNORM;
+		case Format::B5G6R5_UNorm: return DXGI_FORMAT_B5G6R5_UNORM;
+		case Format::B5G5R5A1_UNorm: return DXGI_FORMAT_B5G5R5A1_UNORM;
+		case Format::B4G4R4A4_UNorm: return DXGI_FORMAT_B4G4R4A4_UNORM;
+		case Format::R9G9B9E5_SharedExp: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
 		case Format::R8_UInt: return DXGI_FORMAT_R8_UINT;
 		case Format::R8_SNorm: return DXGI_FORMAT_R8_SNORM;
 		case Format::R8_SInt: return DXGI_FORMAT_R8_SINT;

@@ -2577,7 +2577,7 @@ namespace rhi {
 			impl->resources.free(h);
 		}
 		static Format DxFormatOf(DXGI_FORMAT a_format) noexcept {
-			for (uint32_t i = 1; i <= static_cast<uint32_t>(Format::A8_UNorm); ++i)
+			for (uint32_t i = 1; i <= static_cast<uint32_t>(kLastFormat); ++i)
 				if (ToDxgi(static_cast<Format>(i)) == a_format) return static_cast<Format>(i);
 			return Format::Unknown;
 		}
