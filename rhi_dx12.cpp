@@ -12801,6 +12801,7 @@ namespace rhi {
 
 			// Write to requested stages. On DX12, graphics/compute have distinct root constant slots, and raytracing shaders read the compute ones.
 			const auto* p32 = static_cast<const uint32_t*>(data);
+			Dx12TapPush(impl, dstOffset32, p32, num32);
 			// The words of a range declared as heap indices (ResourceDescriptorHeap[i]) are noted as slots. Other ranges mix indices with
 			// byte offsets and counts, which would be taken for slots.
 			if (rc->descriptorIndices)

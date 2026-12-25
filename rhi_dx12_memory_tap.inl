@@ -192,8 +192,15 @@
 	static void cl_noteDescriptors(CommandList* a_list, Span<const MemoryDescriptor> a_reads) noexcept {
 		auto* l = dx12_detail::CL(a_list);
 		if (!l || !l->tapRecording || !l->tapRecording->stream) return;
+		l->tapRecording->keepsPushes = true;
 		for (const MemoryDescriptor& read : a_reads)
 			l->tapRecording->Use(MemoryUse::DescriptorRead(l->tapSlots ? l->tapSlots->Get(read.slot).object : 0, Dx12TapLabel(l), read));
+	}
+
+	/** @brief Root constants as pushed, whatever they mean. */
+	static void Dx12TapPush(Dx12CommandList* l, uint32_t a_first, const uint32_t* a_words, uint32_t a_count) noexcept {
+		if (!l->tapRecording || !l->tapRecording->keepsPushes) return;
+		l->tapRecording->Push(Dx12TapLabel(l), a_first, a_words, a_count, [&](uint32_t a_slot) { return l->tapSlots ? l->tapSlots->Get(a_slot).object : 0; });
 	}
 
 	/** @brief Root constants declared as heap indices. */
@@ -444,6 +451,7 @@
 	static void Dx12TapTouch(const auto&...) noexcept {}
 	static void Dx12TapTarget(const auto&...) noexcept {}
 	static void Dx12TapSlot(const auto&...) noexcept {}
+	static void Dx12TapPush(const auto&...) noexcept {}
 	static void Dx12TapRootSlots(const auto&...) noexcept {}
 	static void Dx12TapIndirect(const auto&...) noexcept {}
 	static void Dx12TapBarrierCall(const auto&...) noexcept {}

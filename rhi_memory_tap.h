@@ -151,6 +151,13 @@ namespace rhi {
 		MemoryUseKind kind = MemoryUseKind::IndirectArguments;
 	};
 
+	// Root constants a list set: words [start, start + count) of MemoryRecording::pushWords.
+	struct MemoryPush {
+		uint32_t label = UINT32_MAX;
+		uint32_t first = 0;  // the constant the first word went to
+		uint32_t start = 0, count = 0;
+	};
+
 	/**
 	 * @brief What a command list touched since its reset. The list records into it on its recording thread. From the first
 	 * submission on it does not change, and whoever holds a reference may read it on any thread: a list reset while someone
@@ -164,6 +171,11 @@ namespace rhi {
 		std::vector<uint64_t> objects;  // every object the list touches. Repeats are possible until SortObjects
 		std::vector<MemoryUse> uses;    // Stream only: every use, in record order
 		std::vector<MemoryRead> reads;
+		// The root constants set after a pass noted its descriptors, for reports: whether a shader read what its list pushed.
+		std::vector<MemoryPush> pushes;
+		std::vector<uint32_t> pushWords;
+		std::vector<uint64_t> pushObjects;  // for each word, the object that the descriptor slot of that number named then, or 0
+		bool keepsPushes = false;
 		std::string name;               // the list's, set at its first submission
 		// The list's debug labels: label i is the null-terminated text at labelText[labelStarts[i]].
 		std::string labelText;
@@ -180,6 +192,10 @@ namespace rhi {
 			objects.clear();
 			uses.clear();
 			reads.clear();
+			pushes.clear();
+			pushWords.clear();
+			pushObjects.clear();
+			keepsPushes = false;
 			name.clear();
 			labelText.clear();
 			labelStarts.clear();
@@ -218,6 +234,19 @@ namespace rhi {
 				reads.back().kind == a_read.kind && reads.back().label == a_read.label)) return;
 			try {
 				reads.push_back(a_read);
+			} catch (...) {
+			}
+		}
+		// slotObject: returns the object a descriptor slot names, or 0.
+		template<class SlotObject>
+		void Push(uint32_t a_label, uint32_t a_first, const uint32_t* a_words, uint32_t a_count, SlotObject&& a_slotObject) noexcept {
+			if (!keepsPushes || pushes.size() >= kReads) return;
+			try {
+				const auto start = static_cast<uint32_t>(pushWords.size());
+				pushWords.insert(pushWords.end(), a_words, a_words + a_count);
+				pushObjects.resize(pushWords.size());
+				for (uint32_t w = 0; w < a_count; ++w) pushObjects[start + w] = a_slotObject(a_words[w]);
+				pushes.push_back({ a_label, a_first, start, a_count });
 			} catch (...) {
 			}
 		}
