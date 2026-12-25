@@ -176,6 +176,17 @@
 			list.tapRecording->Read(read);
 		}
 
+		static void cl_noteDescriptors(CommandList* a_list, Span<const MemoryDescriptor> a_reads) noexcept {
+			VulkanCommandList* list = VkCommandListState(a_list);
+			if (!list || !list->tapRecording || !list->tapRecording->stream) return;
+			const VulkanDescriptorHeap* heap = VkDescriptorHeapState(static_cast<VulkanDevice*>(a_list->impl), list->boundCbvSrvUavHeap);
+			for (const MemoryDescriptor& read : a_reads) {
+				const ResourceHandle named = heap && read.slot < heap->imageViewSlots.size() ? heap->imageViewSlots[read.slot].resource : ResourceHandle{};
+				list->tapRecording->Use(
+					MemoryUse::DescriptorRead(named.valid() ? MemoryObjectId(named.index, named.generation) : 0, list->tapRecording->OpenLabel(), read));
+			}
+		}
+
 		/**
 		 * @brief The heap slots a PushConstants call writes into words [a_first32, a_first32 + a_count32) of push constant range
 		 * a_range: each PushIndex range's pushed slot and the slots its table covers, and at Stream every non-zero word of a range

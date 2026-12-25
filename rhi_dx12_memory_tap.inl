@@ -140,10 +140,11 @@
 			heap->tapSlots->Set(a_slot.index, { MemoryObjectId(a_buffer.index, a_buffer.generation), a_offset, a_size });
 	}
 
-	/** @brief The slot gets a view that is no constant buffer. */
-	static void Dx12TapSlotCleared(Dx12Device* impl, DescriptorSlot a_slot) noexcept {
+	/** @brief The slot gets a shader-resource or unordered-access view. The view names no resource when a_resource is not valid. */
+	static void Dx12TapSlotView(Dx12Device* impl, DescriptorSlot a_slot, ResourceHandle a_resource) noexcept {
 		if (!MemoryTapOn()) return;
-		if (auto* heap = impl->descHeaps.get(a_slot.heap); heap && heap->tapSlots) heap->tapSlots->Set(a_slot.index, {});
+		if (auto* heap = impl->descHeaps.get(a_slot.heap); heap && heap->tapSlots)
+			heap->tapSlots->Set(a_slot.index, { a_resource.valid() ? MemoryObjectId(a_resource.index, a_resource.generation) : 0, 0, 0 });
 	}
 
 	// ---- Recording. A list has a recording only while the tap is on (Dx12TapReset), so each call is one test without it. ----
@@ -177,7 +178,7 @@
 	static void Dx12TapSlot(Dx12CommandList* l, uint32_t a_slot) noexcept {
 		if (!l->tapRecording || !l->tapSlots) return;
 		const auto range = l->tapSlots->Get(a_slot);
-		if (!range.object) return;
+		if (!range.object || !range.size) return;
 		MemoryRead read;
 		read.object = range.object;
 		read.offset = range.offset;
@@ -186,6 +187,20 @@
 		read.label = Dx12TapLabel(l);
 		read.kind = MemoryUseKind::ConstantBuffer;
 		l->tapRecording->Read(read);
+	}
+
+	static void cl_noteDescriptors(CommandList* a_list, Span<const MemoryDescriptor> a_reads) noexcept {
+		auto* l = dx12_detail::CL(a_list);
+		if (!l || !l->tapRecording || !l->tapRecording->stream) return;
+		l->tapRecording->keepsPushes = true;
+		for (const MemoryDescriptor& read : a_reads)
+			l->tapRecording->Use(MemoryUse::DescriptorRead(l->tapSlots ? l->tapSlots->Get(read.slot).object : 0, Dx12TapLabel(l), read));
+	}
+
+	/** @brief Root constants as pushed, whatever they mean. */
+	static void Dx12TapPush(Dx12CommandList* l, uint32_t a_first, const uint32_t* a_words, uint32_t a_count) noexcept {
+		if (!l->tapRecording || !l->tapRecording->keepsPushes) return;
+		l->tapRecording->Push(Dx12TapLabel(l), a_first, a_words, a_count, [&](uint32_t a_slot) { return l->tapSlots ? l->tapSlots->Get(a_slot).object : 0; });
 	}
 
 	/** @brief Root constants declared as heap indices. */
@@ -430,12 +445,13 @@
 	static void Dx12TapDeviceGone(const auto&...) noexcept {}
 	static void Dx12TapHeapSlots(const auto&...) noexcept {}
 	static void Dx12TapSlotSet(const auto&...) noexcept {}
-	static void Dx12TapSlotCleared(const auto&...) noexcept {}
+	static void Dx12TapSlotView(const auto&...) noexcept {}
 	static void Dx12TapReset(const auto&...) noexcept {}
 	static void Dx12TapSetHeap(const auto&...) noexcept {}
 	static void Dx12TapTouch(const auto&...) noexcept {}
 	static void Dx12TapTarget(const auto&...) noexcept {}
 	static void Dx12TapSlot(const auto&...) noexcept {}
+	static void Dx12TapPush(const auto&...) noexcept {}
 	static void Dx12TapRootSlots(const auto&...) noexcept {}
 	static void Dx12TapIndirect(const auto&...) noexcept {}
 	static void Dx12TapBarrierCall(const auto&...) noexcept {}

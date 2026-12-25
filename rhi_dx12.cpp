@@ -530,6 +530,11 @@ namespace rhi {
 			std::vector<std::pair<uint32_t, const char*>> markers;
 			uint32_t endId = 0;       // its "command list end" marker; 0 while it records
 			uint64_t submitSeq = 0;   // the last submission that carried it; 0 if none did
+			uint32_t submits = 0;     // how many submissions carried it
+			uint32_t call = 0;        // the ExecuteCommandLists call of that submission it was in, and its place in the call
+			uint32_t place = 0;
+			uint32_t lastCall = 0;    // the same for the submission before
+			uint32_t lastPlace = 0;
 			std::chrono::steady_clock::time_point submitted{};  // when it was last submitted
 			std::chrono::steady_clock::time_point recorded{};   // when it began recording
 			int queueKind = -1;
@@ -629,6 +634,7 @@ namespace rhi {
 		own.markers.clear();
 		own.endId = 0;
 		own.submitSeq = 0;
+		own.submits = own.call = own.place = own.lastCall = own.lastPlace = 0;
 		own.queueKind = -1;
 		own.queue = nullptr;
 		own.live = true;
@@ -694,16 +700,26 @@ namespace rhi {
 		}
 	}
 
-	/** @brief A submission to a queue of the given kind carries these recordings: their slots get its sequence number. */
-	static void Dx12StampCrashMarkerSubmit(Span<CommandList> a_lists, int a_queueKind, ID3D12CommandQueue* a_queue) noexcept {
+	/**
+	 * @brief A submission to a queue of the given kind carries these recordings: their slots get its sequence number and their place.
+	 * a_callStarts: the lists that begin an ExecuteCommandLists call, without the submission's first list.
+	 */
+	static void Dx12StampCrashMarkerSubmit(Span<CommandList> a_lists, const std::vector<uint32_t>& a_callStarts, int a_queueKind,
+		ID3D12CommandQueue* a_queue) noexcept {
 		auto& markers = g_dx12Markers;
 		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped)
 			return;
 		try {
 			const std::lock_guard lock(markers.mutex);
 			const uint64_t seq = markers.nextSubmit++;
-			for (auto& list : a_lists) {
-				auto* state = dx12_detail::CL(&list);
+			uint32_t call = 0;
+			uint32_t callStart = 0;
+			for (uint32_t i = 0; i < a_lists.size; ++i) {
+				if (call < a_callStarts.size() && a_callStarts[call] == i) {
+					callStart = i;
+					++call;
+				}
+				auto* state = dx12_detail::CL(&a_lists.data[i]);
 				if (!state || state->crashMarkerSlot == UINT32_MAX)
 					continue;
 				auto& own = markers.slots[state->crashMarkerSlot];
@@ -713,6 +729,9 @@ namespace rhi {
 					markers.mapped[state->crashMarkerSlot * 2 + 1] = 0;
 				}
 				own.submitSeq = seq;
+				++own.submits;
+				own.lastCall = std::exchange(own.call, call);
+				own.lastPlace = std::exchange(own.place, i - callStart);
 				own.submitted = std::chrono::steady_clock::now();
 				own.queueKind = a_queueKind;
 				own.queue = a_queue;
@@ -794,7 +813,11 @@ namespace rhi {
 			};
 			for (auto& [queuePtr, queue] : queues) {
 				std::sort(queue.unfinished.begin(), queue.unfinished.end(),
-					[&](const Entry& a, const Entry& b) { return markers.slots[a.slot].submitSeq < markers.slots[b.slot].submitSeq; });
+					[&](const Entry& a, const Entry& b) {
+						const auto& x = markers.slots[a.slot];
+						const auto& y = markers.slots[b.slot];
+						return std::tie(x.submitSeq, x.call, x.place) < std::tie(y.submitSeq, y.call, y.place);
+					});
 				spdlog::error("D3D12 crash markers: queue '{}': newest finished submission #{} (submitted {:.1f} ms before this report), {} submitted "
 							  "recordings unfinished",
 					Dx12QueueName(queuePtr), queue.lastDone, std::chrono::duration<double, std::milli>(now - queue.lastDoneAt).count(), queue.unfinished.size());
@@ -809,9 +832,10 @@ namespace rhi {
 						continue;
 					const auto ago = [&](std::chrono::steady_clock::time_point a_at) { return std::chrono::duration<double, std::milli>(now - a_at).count(); };
 					spdlog::error("D3D12 crash markers:  submission #{} list '{}': {}; began #{} '{}', finished #{} '{}' ({} markers; submitted {:.1f} ms "
-								  "and recorded {:.1f} ms before this report)",
+								  "and recorded {:.1f} ms before this report; submission {} of the recording, call {} place {}, the time before call {} place {})",
 						own.submitSeq, own.name ? own.name : "", started ? "STARTED, NOT FINISHED" : "not started", entry.begun, nameOf(own, entry.begun),
-						entry.finished, nameOf(own, entry.finished), own.markers.size(), ago(own.submitted), ago(own.recorded));
+						entry.finished, nameOf(own, entry.finished), own.markers.size(), ago(own.submitted), ago(own.recorded),
+						own.submits, own.call, own.place, own.lastCall, own.lastPlace);
 					const auto at = [&](uint32_t id) {
 						return static_cast<size_t>(std::lower_bound(own.markers.begin(), own.markers.end(), id, [](const auto& a, uint32_t b) { return a.first < b; }) - own.markers.begin());
 					};
@@ -4828,7 +4852,7 @@ namespace rhi {
 				BreakIfDebugging();
 				return Result::InvalidArgument;
 			}
-			Dx12TapSlotCleared(impl, s);
+			Dx12TapSlotView(impl, s, resource);
 
 			D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
 			desc.Shader4ComponentMapping = (dv.componentMapping == 0)
@@ -5048,7 +5072,7 @@ namespace rhi {
 				BreakIfDebugging();
 				return Result::InvalidArgument;
 			}
-			Dx12TapSlotCleared(impl, s);
+			Dx12TapSlotView(impl, s, resource);
 
 			D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
 			ID3D12Resource* pResource = nullptr;
@@ -7803,19 +7827,23 @@ namespace rhi {
 						static_cast<int>(q->GetKind()),
 						commandList ? commandList->debugName : "<null>");
 				}
-				Dx12StampCrashMarkerSubmit(lists, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
-				Dx12TapSubmit(dev, lists, q->GetKind(), *qs);
-				uint32_t first = 0;
+				// Which lists begin a call of their own, decided before the first call so the crash markers know every list's place.
+				thread_local std::vector<uint32_t> callStarts;
+				callStarts.clear();
 				if (dev->splitMovedLists && q->GetKind() != QueueKind::Copy) {
 					uint64_t behind = 0;
 					for (uint32_t i = 0; i < lists.size; ++i) {
 						auto& list = *dx12_detail::CL(&lists.data[i]);
-						if (Dx12StartsNewCall(list, behind) && i > first) {
-							qs->pNativeQueue->ExecuteCommandLists(i - first, native.data() + first);
-							first = i;
-						}
+						if (Dx12StartsNewCall(list, behind) && i > 0) callStarts.push_back(i);
 						behind = list.recording;
 					}
+				}
+				Dx12StampCrashMarkerSubmit(lists, callStarts, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
+				Dx12TapSubmit(dev, lists, q->GetKind(), *qs);
+				uint32_t first = 0;
+				for (const uint32_t start : callStarts) {
+					qs->pNativeQueue->ExecuteCommandLists(start - first, native.data() + first);
+					first = start;
 				}
 				qs->pNativeQueue->ExecuteCommandLists(static_cast<uint32_t>(native.size()) - first, native.data() + first);
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
@@ -12773,6 +12801,7 @@ namespace rhi {
 
 			// Write to requested stages. On DX12, graphics/compute have distinct root constant slots, and raytracing shaders read the compute ones.
 			const auto* p32 = static_cast<const uint32_t*>(data);
+			Dx12TapPush(impl, dstOffset32, p32, num32);
 			// The words of a range declared as heap indices (ResourceDescriptorHeap[i]) are noted as slots. Other ranges mix indices with
 			// byte offsets and counts, which would be taken for slots.
 			if (rc->descriptorIndices)
@@ -14574,7 +14603,10 @@ namespace rhi {
 		&cl_setStencilRef,
 		&cl_setBlendFactor,
 		&cl_setViewports,
-		&cl_setScissors
+		&cl_setScissors,
+#if BASICRHI_ENABLE_MEMORY_TAP
+		&cl_noteDescriptors,
+#endif
 	};
 	const SwapchainVTable g_scvt = {
 		&sc_count,

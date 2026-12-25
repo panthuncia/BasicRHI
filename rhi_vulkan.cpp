@@ -19893,7 +19893,10 @@ namespace rhi {
 		&cl_setStencilRef,
 		&cl_setBlendFactor,
 		&cl_setViewports,
-		&cl_setScissors
+		&cl_setScissors,
+#if BASICRHI_ENABLE_MEMORY_TAP
+		&cl_noteDescriptors,
+#endif
 	};
 
 	const SwapchainVTable g_vkscvt = {

@@ -92,6 +92,7 @@ namespace rhi {
 		IndirectArguments,  // read as indirect arguments
 		IndirectCount,      // read as an indirect count
 		ConstantBuffer,     // read as a constant buffer, through a descriptor slot the list pushes
+		Descriptor,         // a descriptor slot the host says the list reads (NoteDescriptors)
 	};
 
 	enum MemoryUseFlags : uint8_t {
@@ -103,6 +104,14 @@ namespace rhi {
 		MemoryUseNoAccessBefore = 32,  // a buffer barrier from no access: what was there is not read
 	};
 
+	// A descriptor slot of the bound resource heap that a list's shaders read (NoteDescriptors).
+	struct MemoryDescriptor {
+		uint32_t slot = 0;
+		uint32_t binding = 0;   // the host's number for it, for reports
+		uint64_t expected = 0;  // the resource the host means the slot to name; 0 when it does not know
+		bool writes = false;    // an unordered-access view
+	};
+
 	// One use of memory, in record order. The object's placement says which bytes.
 	struct MemoryUse {
 		uint64_t object = 0;
@@ -111,6 +120,25 @@ namespace rhi {
 		uint32_t before = 0, after = 0, syncBefore = 0, syncAfter = 0;  // native layout or access, and sync, before and after
 		MemoryUseKind kind = MemoryUseKind::Barrier;
 		uint8_t flags = 0;
+
+		// Descriptor only: the object is the one the slot's view named when the list was recorded (the expected one when the
+		// backend does not know). The slot, the host's binding number and the object the host expects there take the place of the
+		// layouts and syncs, which a descriptor does not have.
+		static MemoryUse DescriptorRead(uint64_t a_object, uint32_t a_label, const MemoryDescriptor& a_read) noexcept {
+			MemoryUse use;
+			use.object = a_object ? a_object : a_read.expected;
+			use.label = a_label;
+			use.before = a_read.slot;
+			use.after = a_read.binding;
+			use.syncBefore = static_cast<uint32_t>(a_read.expected);
+			use.syncAfter = static_cast<uint32_t>(a_read.expected >> 32);
+			use.kind = MemoryUseKind::Descriptor;
+			use.flags = static_cast<uint8_t>(a_read.writes ? MemoryUseWrites : 0);
+			return use;
+		}
+		uint32_t DescriptorSlot() const noexcept { return before; }
+		uint32_t DescriptorBinding() const noexcept { return after; }
+		uint64_t DescriptorExpected() const noexcept { return (uint64_t(syncAfter) << 32) | syncBefore; }
 	};
 
 	// A range a list reads to decide how much work to do, or as constants: what a report reads back.
@@ -121,6 +149,13 @@ namespace rhi {
 		uint32_t slot = UINT32_MAX;     // ConstantBuffer: the descriptor slot it was read through
 		uint32_t maxCount = 0;          // IndirectArguments: the most commands
 		MemoryUseKind kind = MemoryUseKind::IndirectArguments;
+	};
+
+	// Root constants a list set: words [start, start + count) of MemoryRecording::pushWords.
+	struct MemoryPush {
+		uint32_t label = UINT32_MAX;
+		uint32_t first = 0;  // the constant the first word went to
+		uint32_t start = 0, count = 0;
 	};
 
 	/**
@@ -136,6 +171,11 @@ namespace rhi {
 		std::vector<uint64_t> objects;  // every object the list touches. Repeats are possible until SortObjects
 		std::vector<MemoryUse> uses;    // Stream only: every use, in record order
 		std::vector<MemoryRead> reads;
+		// The root constants set after a pass noted its descriptors, for reports: whether a shader read what its list pushed.
+		std::vector<MemoryPush> pushes;
+		std::vector<uint32_t> pushWords;
+		std::vector<uint64_t> pushObjects;  // for each word, the object that the descriptor slot of that number named then, or 0
+		bool keepsPushes = false;
 		std::string name;               // the list's, set at its first submission
 		// The list's debug labels: label i is the null-terminated text at labelText[labelStarts[i]].
 		std::string labelText;
@@ -152,6 +192,10 @@ namespace rhi {
 			objects.clear();
 			uses.clear();
 			reads.clear();
+			pushes.clear();
+			pushWords.clear();
+			pushObjects.clear();
+			keepsPushes = false;
 			name.clear();
 			labelText.clear();
 			labelStarts.clear();
@@ -190,6 +234,19 @@ namespace rhi {
 				reads.back().kind == a_read.kind && reads.back().label == a_read.label)) return;
 			try {
 				reads.push_back(a_read);
+			} catch (...) {
+			}
+		}
+		// slotObject: returns the object a descriptor slot names, or 0.
+		template<class SlotObject>
+		void Push(uint32_t a_label, uint32_t a_first, const uint32_t* a_words, uint32_t a_count, SlotObject&& a_slotObject) noexcept {
+			if (!keepsPushes || pushes.size() >= kReads) return;
+			try {
+				const auto start = static_cast<uint32_t>(pushWords.size());
+				pushWords.insert(pushWords.end(), a_words, a_words + a_count);
+				pushObjects.resize(pushWords.size());
+				for (uint32_t w = 0; w < a_count; ++w) pushObjects[start + w] = a_slotObject(a_words[w]);
+				pushes.push_back({ a_label, a_first, start, a_count });
 			} catch (...) {
 			}
 		}
@@ -323,7 +380,8 @@ namespace rhi {
 	};
 
 	/**
-	 * @brief The constant buffer range each slot of a descriptor heap holds, for a backend with no record of its own. A slot
+	 * @brief What each slot of a descriptor heap names, for a backend with no record of its own: a constant buffer's range, or
+	 * the resource of another view (size 0). A slot
 	 * is written before the lists that read it are recorded, so no lock is taken.
 	 */
 	class MemorySlotTable {
@@ -454,6 +512,14 @@ namespace rhi {
 		auto& slot = memory_tap_detail::Progress();
 		std::lock_guard lock(slot.mutex);
 		return slot.source ? slot.source(slot.context) : MemoryProgress{};
+	}
+
+	/**
+	 * @brief The commands recorded next read these descriptor slots. A backend cannot know this: the indices reach it as plain
+	 * numbers in constants. Call it on the recording thread, with the resource heap bound. Only a list recorded at Stream keeps it.
+	 */
+	inline void NoteDescriptors(CommandList& a_list, Span<const MemoryDescriptor> a_reads) noexcept {
+		if (a_list.vt && a_list.vt->noteDescriptors) a_list.vt->noteDescriptors(&a_list, a_reads);
 	}
 
 	inline bool MemoryTapOn() noexcept { return GetMemoryTapLevel() != MemoryTapLevel::Off; }
