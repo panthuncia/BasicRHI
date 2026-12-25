@@ -4828,7 +4828,7 @@ namespace rhi {
 				BreakIfDebugging();
 				return Result::InvalidArgument;
 			}
-			Dx12TapSlotCleared(impl, s);
+			Dx12TapSlotView(impl, s, resource);
 
 			D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
 			desc.Shader4ComponentMapping = (dv.componentMapping == 0)
@@ -5048,7 +5048,7 @@ namespace rhi {
 				BreakIfDebugging();
 				return Result::InvalidArgument;
 			}
-			Dx12TapSlotCleared(impl, s);
+			Dx12TapSlotView(impl, s, resource);
 
 			D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
 			ID3D12Resource* pResource = nullptr;
@@ -14574,7 +14574,10 @@ namespace rhi {
 		&cl_setStencilRef,
 		&cl_setBlendFactor,
 		&cl_setViewports,
-		&cl_setScissors
+		&cl_setScissors,
+#if BASICRHI_ENABLE_MEMORY_TAP
+		&cl_noteDescriptors,
+#endif
 	};
 	const SwapchainVTable g_scvt = {
 		&sc_count,

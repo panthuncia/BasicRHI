@@ -3234,6 +3234,9 @@ namespace rhi {
 		uint32_t backendFormat = 0;
 	};
 
+#if BASICRHI_ENABLE_MEMORY_TAP
+	struct MemoryDescriptor;
+#endif
 	struct CommandListVTable {
 		void (*end)(CommandList*) noexcept;
 		void (*recycle)(CommandList*, const CommandAllocator& alloc) noexcept;
@@ -3309,6 +3312,9 @@ namespace rhi {
 		void (*setBlendFactor)(CommandList*, const float rgba[4]) noexcept = nullptr;
 		void (*setViewports)(CommandList*, Span<const Viewport>) noexcept = nullptr;
 		void (*setScissors)(CommandList*, Span<const ScissorRect>) noexcept = nullptr;
+#if BASICRHI_ENABLE_MEMORY_TAP
+		void (*noteDescriptors)(CommandList*, Span<const MemoryDescriptor>) noexcept = nullptr;  // rhi::NoteDescriptors
+#endif
 	};
 
 	class CommandList {
