@@ -158,7 +158,7 @@ namespace {
 		list.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
 		list.BindPipeline(pipeline->GetHandle());
 		for (uint32_t i = 0; i < kCaseCount; ++i) {
-			const rhi::ScissorRect column{ static_cast<int32_t>(i * kTexels), 0, static_cast<int32_t>((i + 1) * kTexels), static_cast<int32_t>(kTexels) };
+			const rhi::ScissorRect column{ .x = static_cast<int32_t>(i * kTexels), .y = 0, .width = kTexels, .height = kTexels };
 			list.SetScissors({ &column, 1 });
 			list.PushConstants(rhi::ShaderStage::All, 0, 0, 0, 1, &i);
 			list.Draw(3, 1, 0, 0);
