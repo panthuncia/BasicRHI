@@ -6993,16 +6993,36 @@ namespace rhi {
 			return Result::Ok;
 		}
 
-		// Completes the acquire VkStartAcquire started, if any: waits for the host acquire, then submits its GPU batch on this thread,
-		// so the batch reaches the queue after the work submitted meanwhile and before the work that reads the image index. A
+		// Whether the next image is acquired when it is first needed, not right after a present. An acquire picks its image at the
+		// call. Right after a present the display can still hold every image, so an unsynced present's copy could then wait for the
+		// next refresh, and the queue behind it too. With vsync the acquire itself may block, so the acquire thread takes it. A
+		// presentation layer keeps the early acquire. Only with BASICRHI_VK_LATE_ACQUIRE=1: no measurement shows yet that it helps.
+		static bool VkAcquiresAtUse(const VulkanSwapchain& swapchain) noexcept {
+			static const bool requested = [] {
+				char value[8]{};
+				return GetEnvironmentVariableA("BASICRHI_VK_LATE_ACQUIRE", value, sizeof(value)) > 0 && value[0] == '1';
+			}();
+			return requested && !swapchain.presentationLayer &&
+				(swapchain.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR || swapchain.presentMode == VK_PRESENT_MODE_MAILBOX_KHR);
+		}
+
+		// Makes the acquire VkAcquiresAtUse put off, or waits for the one VkStartAcquire started, if any. Then submits its GPU batch
+		// on this thread, so the batch reaches the queue after the work submitted meanwhile and before the work that reads the image index. A
 		// failure stays in acquireError for the next present to return instead of presenting; currentImageIndex then keeps its
 		// last value. A suboptimal acquire has its image: the next present shows it, then reports the mode change.
 		static void VkFinishAcquire(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
-			if (!swapchain.acquireInFlight) return;
-			swapchain.acquireInFlight = false;
 			uint32_t imageIndex = 0;
 			VkResult acquired;
-			{
+			if (std::exchange(swapchain.acquireAtUse, false)) {
+				const uint32_t slot = swapchain.nextAcquireSlot;
+				if (const Result slotResult = VkWaitAcquireSlot(impl, swapchain, slot); slotResult != Result::Ok) {
+					swapchain.acquireError = slotResult;
+					return;
+				}
+				acquired = VkAcquireImageOnHost(impl, swapchain.swapchain, swapchain.acquireSemaphores[slot], imageIndex);
+			} else {
+				if (!swapchain.acquireInFlight) return;
+				swapchain.acquireInFlight = false;
 				ZoneScopedN("RHI.Vulkan.AcquireWait");
 				acquired = swapchain.acquireWorker->Wait(imageIndex);
 			}
@@ -7210,7 +7230,8 @@ namespace rhi {
 				RHI_FAIL(Result::Unsupported);
 			}
 			// An acquire the acquire thread still holds completes against the old swapchain first. Its result no longer matters:
-			// the new swapchain acquires its own first image below.
+			// the new swapchain acquires its own first image below. One put off is not made.
+			swapchain.acquireAtUse = false;
 			VkFinishAcquire(impl, swapchain);
 			swapchain.acquireError = Result::Ok;
 			swapchain.acquireSuboptimal = false;
@@ -7389,9 +7410,10 @@ namespace rhi {
 			}
 
 			VkApplyHdrMetadata(impl, swapchain);
-			spdlog::info("Vulkan swapchain: {}x{} images={} format={} colorSpace={} presentMode={} switchableModes={} presentationLayer={}",
+			spdlog::info("Vulkan swapchain: {}x{} images={} format={} colorSpace={} presentMode={} switchableModes={} presentationLayer={} lateAcquire={}",
 				extent.width, extent.height, swapchain.imageCount, static_cast<int>(surfaceFormat.format), static_cast<int>(surfaceFormat.colorSpace),
-				static_cast<int>(presentMode), swapchain.switchablePresentModes.size(), swapchain.presentationLayer);
+				static_cast<int>(presentMode), swapchain.switchablePresentModes.size(), swapchain.presentationLayer,
+				VkAcquiresAtUse(swapchain));
 			return VkAcquireNextSwapchainImage(impl, swapchain);
 		}
 
@@ -12377,10 +12399,13 @@ namespace rhi {
 				return recreateResult == Result::Ok ? Result::ModeChanged : recreateResult;
 			}
 
-			// The next image's acquire runs on the acquire thread, so this thread goes on to submit the next frame's work while the
-			// WSI holds the acquire. Its GPU batch reaches the queue at the first read of the image (VkFinishAcquire).
-			const Result acquireResult = VkStartAcquire(impl, *swapchainState);
-			if (acquireResult != Result::Ok) return acquireResult;
+			// The next image's acquire waits for its first use, or runs on the acquire thread, so this thread goes on to submit the
+			// next frame's work while the WSI holds it. Its GPU batch reaches the queue at the first read of the image (VkFinishAcquire).
+			if (VkAcquiresAtUse(*swapchainState)) {
+				swapchainState->acquireAtUse = true;
+			} else if (const Result acquireResult = VkStartAcquire(impl, *swapchainState); acquireResult != Result::Ok) {
+				return acquireResult;
+			}
 			if (presentResult == VK_SUBOPTIMAL_KHR || acquiredSuboptimal) {
 				RHI_FAIL(Result::ModeChanged);
 			}
@@ -15964,7 +15989,8 @@ namespace rhi {
 			}
 
 			if (impl->device != VK_NULL_HANDLE) {
-				// The acquire thread's last acquire is done before the swapchain and its semaphores go.
+				// The acquire thread's last acquire is done before the swapchain and its semaphores go. One put off is not made.
+				swapchainState->acquireAtUse = false;
 				VkFinishAcquire(impl, *swapchainState);
 				swapchainState->acquireWorker.reset();
 				(void)VkWaitDeviceIdle(impl);

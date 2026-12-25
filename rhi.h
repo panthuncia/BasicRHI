@@ -2962,10 +2962,11 @@ namespace rhi {
 	};
 
 	// What a present waits for: the queue that produced the frame and the timeline point its last submission signals. The
-	// wait runs on the GPU. The present goes out on that queue. Vulkan acquires the next image on a thread of its own, so the
-	// present returns without waiting for the presentation engine; the first read of CurrentImageIndex() or AcquirePoint()
-	// (else the next Present) waits for that acquire and orders it before the work that queue receives after the read. Work
-	// on any other queue that touches the next back buffer waits on Swapchain::AcquirePoint() first.
+	// wait runs on the GPU. The present goes out on that queue. Vulkan's present returns without waiting for the
+	// presentation engine: the next image is acquired on a thread of its own, or, with BASICRHI_VK_LATE_ACQUIRE=1 and no
+	// vsync, at its first use. The first read of CurrentImageIndex() or AcquirePoint() (else the next Present) makes or
+	// waits for that acquire and orders it before the work that queue receives after the read, so read them only when the
+	// frame's image is needed. Work on any other queue that touches the next back buffer waits on Swapchain::AcquirePoint() first.
 	struct PresentSyncDesc {
 		Queue queue;
 		TimelinePoint wait{};
