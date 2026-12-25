@@ -6996,9 +6996,13 @@ namespace rhi {
 		// Whether the next image is acquired when it is first needed, not right after a present. An acquire picks its image at the
 		// call. Right after a present the display can still hold every image, so an unsynced present's copy could then wait for the
 		// next refresh, and the queue behind it too. With vsync the acquire itself may block, so the acquire thread takes it. A
-		// presentation layer keeps the early acquire.
+		// presentation layer keeps the early acquire. Only with BASICRHI_VK_LATE_ACQUIRE=1: no measurement shows yet that it helps.
 		static bool VkAcquiresAtUse(const VulkanSwapchain& swapchain) noexcept {
-			return !swapchain.presentationLayer &&
+			static const bool requested = [] {
+				char value[8]{};
+				return GetEnvironmentVariableA("BASICRHI_VK_LATE_ACQUIRE", value, sizeof(value)) > 0 && value[0] == '1';
+			}();
+			return requested && !swapchain.presentationLayer &&
 				(swapchain.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR || swapchain.presentMode == VK_PRESENT_MODE_MAILBOX_KHR);
 		}
 
@@ -7406,9 +7410,10 @@ namespace rhi {
 			}
 
 			VkApplyHdrMetadata(impl, swapchain);
-			spdlog::info("Vulkan swapchain: {}x{} images={} format={} colorSpace={} presentMode={} switchableModes={} presentationLayer={}",
+			spdlog::info("Vulkan swapchain: {}x{} images={} format={} colorSpace={} presentMode={} switchableModes={} presentationLayer={} lateAcquire={}",
 				extent.width, extent.height, swapchain.imageCount, static_cast<int>(surfaceFormat.format), static_cast<int>(surfaceFormat.colorSpace),
-				static_cast<int>(presentMode), swapchain.switchablePresentModes.size(), swapchain.presentationLayer);
+				static_cast<int>(presentMode), swapchain.switchablePresentModes.size(), swapchain.presentationLayer,
+				VkAcquiresAtUse(swapchain));
 			return VkAcquireNextSwapchainImage(impl, swapchain);
 		}
 
