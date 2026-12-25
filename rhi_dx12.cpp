@@ -3307,19 +3307,30 @@ namespace rhi {
 
 		static Result d_createPipelineLayout(Device* d, const PipelineLayoutDesc& ld, PipelineLayoutPtr& out) noexcept {
 			auto* impl = static_cast<Dx12Device*>(d->impl);
-			uint32_t pushIndexCount = 0;
+			uint32_t pushIndexCount = 0, pushAddressCount = 0;
 			for (uint32_t i = 0; i < ld.ranges.size; ++i) {
 				const LayoutBindingRange& range = ld.ranges.data[i];
 				if (range.source == LayoutRangeSource::HeapSlot) {
 					continue;
 				}
-				if (range.source != LayoutRangeSource::PushIndex) {
+				const bool pushAddress = range.source == LayoutRangeSource::PushAddress;
+				if (range.source != LayoutRangeSource::PushIndex && !pushAddress) {
 					RHI_FAIL(Result::Unsupported);  // VK_EXT_descriptor_heap mappings have no D3D12 equivalent
 				}
-				// The slot must be a dword of a RootConstants32 range. A sampler table would need the other heap.
+				// The slot must be a dword of a RootConstants32 range, and an address two. A sampler table would need the other heap.
+				const uint64_t lastDword = uint64_t(range.addressOffset32) + (pushAddress ? 2ull * range.count - 1ull : 0ull);
 				const bool validSlot = range.addressRootIndex < ld.pushConstants.size &&
 				                       !Dx12UsesEmulatedRootConstants(ld.pushConstants.data[range.addressRootIndex]) &&
-				                       range.addressOffset32 < ld.pushConstants.data[range.addressRootIndex].num32BitValues;
+				                       range.count != 0 && lastDword < ld.pushConstants.data[range.addressRootIndex].num32BitValues;
+				if (pushAddress && (!validSlot || range.samplers || range.shaderResources)) {
+					spdlog::error("DX12 CreatePipelineLayout: push address range at space {} register {} needs its addresses inside a RootConstants32 "
+						"range and constant buffers only", range.set, range.binding);
+					RHI_FAIL(Result::InvalidArgument);
+				}
+				if (pushAddress) {
+					pushAddressCount += range.count;
+					continue;
+				}
 				if (!validSlot || range.samplers || range.count == 0) {
 					spdlog::error("DX12 CreatePipelineLayout: push index range at space {} register {} needs a slot inside a RootConstants32 range "
 						"and no samplers", range.set, range.binding);
@@ -3329,11 +3340,12 @@ namespace rhi {
 			}
 
 			// Root parameters: the push constants in declaration order (root index = range index), then one descriptor table per
-			// PushIndex range. Tables go after the constants: other parameters before the root constants slow Pascal down.
+			// PushIndex range, then one constant buffer view per buffer of the PushAddress ranges. Tables and views go after the
+			// constants: other parameters before the root constants slow Pascal down.
 			std::vector<D3D12_ROOT_PARAMETER1> params;
-			params.reserve(ld.pushConstants.size + pushIndexCount);
+			params.reserve(ld.pushConstants.size + pushIndexCount + pushAddressCount);
 			std::vector<D3D12_ROOT_PARAMETER> paramsV10;
-			paramsV10.reserve(ld.pushConstants.size + pushIndexCount);
+			paramsV10.reserve(ld.pushConstants.size + pushIndexCount + pushAddressCount);
 			// The tables' ranges, reserved up front so the parameters' pointers stay valid.
 			std::vector<D3D12_DESCRIPTOR_RANGE1> tableRanges;
 			tableRanges.reserve(pushIndexCount);
@@ -3422,9 +3434,34 @@ namespace rhi {
 				paramsV10.push_back(pV10);
 				rootDwords += 1;
 			}
+			std::vector<Dx12PipelineLayout::PushAddressBuffer> pushAddressBuffers;
+			pushAddressBuffers.reserve(pushAddressCount);
+			for (uint32_t i = 0; i < ld.ranges.size; ++i) {
+				const LayoutBindingRange& range = ld.ranges.data[i];
+				if (range.source != LayoutRangeSource::PushAddress) {
+					continue;
+				}
+				for (uint32_t b = 0; b < range.count; ++b) {
+					pushAddressBuffers.push_back({ range.set, range.binding + b, static_cast<uint32_t>(params.size()), range.addressRootIndex, range.addressOffset32 + 2 * b });
+					D3D12_ROOT_PARAMETER1 p{};
+					p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+					p.Descriptor.ShaderRegister = range.binding + b;
+					p.Descriptor.RegisterSpace = range.set;
+					p.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+					p.ShaderVisibility = ToDx12Vis(range.visibility);
+					params.push_back(p);
+					D3D12_ROOT_PARAMETER pV10{};
+					pV10.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+					pV10.Descriptor.ShaderRegister = range.binding + b;
+					pV10.Descriptor.RegisterSpace = range.set;
+					pV10.ShaderVisibility = ToDx12Vis(range.visibility);
+					paramsV10.push_back(pV10);
+					rootDwords += 2;
+				}
+			}
 			if (rootDwords > 48) {
-				spdlog::info("DX12 CreatePipelineLayout: root signature uses {} of 64 DWORDs ({} root constant ranges, {} push index tables)",
-					rootDwords, static_cast<uint32_t>(ld.pushConstants.size), pushIndexCount);
+				spdlog::info("DX12 CreatePipelineLayout: root signature uses {} of 64 DWORDs ({} root constant ranges, {} push index tables, {} push address buffers)",
+					rootDwords, static_cast<uint32_t>(ld.pushConstants.size), pushIndexCount, pushAddressCount);
 			}
 
 			// Static samplers
@@ -3678,6 +3715,7 @@ namespace rhi {
 				L.staticSamplers.assign(ld.staticSamplers.data, ld.staticSamplers.data + ld.staticSamplers.size);
 			}
 			L.pushIndexTables = std::move(pushIndexTables);
+			L.pushAddressBuffers = std::move(pushAddressBuffers);
 			L.root = root;
 			{
 				// The pipeline cache keys pipelines by this hash (Dx12PipelineStreamKey).
@@ -4134,6 +4172,12 @@ namespace rhi {
 					out->maxSequenceCount = UINT32_MAX;  // ExecuteIndirect's MaxCommandCount has no device limit
 					if (h->structVersion >= 3)
 						out->countedDraws = true;  // ExecuteIndirect's count buffer is core D3D12
+					if (h->structVersion >= 4) {
+						out->constantBufferArguments = true;
+						DXGI_ADAPTER_DESC3 adapterDesc{};
+						constexpr UINT kNvidia = 0x10DE;
+						out->fastConstantBufferArguments = impl->adapter && SUCCEEDED(impl->adapter->GetDesc3(&adapterDesc)) && adapterDesc.VendorId == kNvidia;
+					}
 				} break;
 				case FeatureInfoStructType::FixedFunction: {
 					if (h->structSize < sizeof(FixedFunctionFeatureInfo)) return Result::InvalidArgument;
@@ -4245,6 +4289,10 @@ namespace rhi {
 				out.Constant.DestOffsetIn32BitValues = a.u.rootConstants.destOffset32;
 				out.Constant.Num32BitValuesToSet = a.u.rootConstants.num32;
 				return true;
+			case IndirectArgKind::ConstantBuffer:
+				// d_createCommandSignature finds the root parameter in the layout.
+				out.Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+				return true;
 			case IndirectArgKind::DispatchMesh:
 				out.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
 				return true;
@@ -4311,7 +4359,7 @@ namespace rhi {
 				if (!FillDx12Arg(cd.args.data[i], dxArgs[i])) {
 					RHI_FAIL(Result::InvalidArgument);
 				}
-				hasRoot |= (cd.args.data[i].kind == IndirectArgKind::Constant);
+				hasRoot |= (cd.args.data[i].kind == IndirectArgKind::Constant) || (cd.args.data[i].kind == IndirectArgKind::ConstantBuffer);
 				hasDispatchMesh |= (cd.args.data[i].kind == IndirectArgKind::DispatchMesh);
 			}
 
@@ -4336,6 +4384,18 @@ namespace rhi {
 					RHI_FAIL(Result::InvalidArgument);
 				}
 				for (uint32_t i = 0; i < cd.args.size; ++i) {
+					if (cd.args.data[i].kind == IndirectArgKind::ConstantBuffer) {
+						const auto& buffer = cd.args.data[i].u.constantBuffer;
+						const auto found = std::find_if(L->pushAddressBuffers.begin(), L->pushAddressBuffers.end(),
+							[&](const auto& entry) { return entry.set == buffer.set && entry.binding == buffer.binding; });
+						if (found == L->pushAddressBuffers.end()) {
+							spdlog::error("DX12 CreateCommandSignature: constant buffer arg {} names space {} register {}, which no PushAddress range of the layout holds",
+								i, buffer.set, buffer.binding);
+							RHI_FAIL(Result::InvalidArgument);
+						}
+						dxArgs[i].ConstantBufferView.RootParameterIndex = found->rootIndex;
+						continue;
+					}
 					if (cd.args.data[i].kind != IndirectArgKind::Constant) {
 						continue;
 					}
@@ -4396,9 +4456,10 @@ namespace rhi {
 				RHI_FAIL(ToRHI(hr));
 			}
 			Dx12CommandSignature s(cs, cd.byteStride, impl);
-			for (uint32_t i = 0; i < cd.args.size; ++i)
-				if (cd.args.data[i].kind == IndirectArgKind::Constant)
-					s.setsRootConstants = true;
+			for (uint32_t i = 0; i < cd.args.size; ++i) {
+				s.setsRootConstants |= cd.args.data[i].kind == IndirectArgKind::Constant;
+				s.setsConstantBuffers |= cd.args.data[i].kind == IndirectArgKind::ConstantBuffer;
+			}
 			for (const auto& arg : dxArgs)
 				s.commandBytes += Dx12IndirectArgBytes(arg);
 			Dx12CaptureCommandSignature(impl, cs.Get(), dxArgs);
@@ -11420,6 +11481,36 @@ namespace rhi {
 			}
 		}
 
+		// Sets the bound layout's PushAddress buffers from the pushed addresses: every one, or only those with a dword in
+		// [a_first, a_first + a_count) of root parameter a_pushRootIndex. One is set once both its dwords were pushed and are not zero.
+		static void Dx12SetPushAddressBuffers(Dx12CommandList* l, uint32_t a_pushRootIndex = UINT32_MAX, uint32_t a_first = 0, uint32_t a_count = UINT32_MAX) noexcept {
+			const Dx12PipelineLayout* L = l->boundLayoutPtr;
+			if (!L) {
+				return;
+			}
+			for (const auto& buffer : L->pushAddressBuffers) {
+				if (a_pushRootIndex != UINT32_MAX && (buffer.pushRootIndex != a_pushRootIndex || buffer.dword + 1 < a_first ||
+														 (buffer.dword >= a_first && buffer.dword - a_first >= a_count))) {
+					continue;
+				}
+				const auto entry = std::find_if(l->rootConstantValues.begin(), l->rootConstantValues.end(),
+					[&](const auto& values) { return values.rootIndex == buffer.pushRootIndex; });
+				if (entry == l->rootConstantValues.end() || buffer.dword + 1 >= entry->values.size() || ((entry->written >> buffer.dword) & 3ull) != 3ull) {
+					continue;
+				}
+				const D3D12_GPU_VIRTUAL_ADDRESS address = uint64_t(entry->values[buffer.dword]) | (uint64_t(entry->values[buffer.dword + 1]) << 32);
+				if (!address) {
+					continue;
+				}
+				if (entry->graphics) {
+					l->cl->SetGraphicsRootConstantBufferView(buffer.rootIndex, address);
+				}
+				if (entry->compute) {
+					l->cl->SetComputeRootConstantBufferView(buffer.rootIndex, address);
+				}
+			}
+		}
+
 		static void cl_bindLayout(CommandList* cl, PipelineLayoutHandle layoutH) noexcept {
 			auto* impl = dx12_detail::CL(cl);
 			auto* dev = impl->dev;
@@ -11450,8 +11541,9 @@ namespace rhi {
 			}
 			impl->boundLayout = layoutH;
 			impl->boundLayoutPtr = L;
-			// Rebinding the same layout keeps the pushed values: set its tables again.
+			// Rebinding the same layout keeps the pushed values: set its tables and constant buffers again.
 			Dx12SetPushIndexTables(impl);
+			Dx12SetPushAddressBuffers(impl);
 		}
 		static void cl_bindPipeline(CommandList* cl, PipelineHandle psoH) noexcept {
 			ZoneScopedN("RHI.DX12.BindPipeline");
@@ -11985,6 +12077,9 @@ namespace rhi {
 					}
 				}
 				Dx12SetPushIndexTables(l);
+			}
+			if (S->setsRootConstants || S->setsConstantBuffers) {
+				Dx12SetPushAddressBuffers(l);
 			}
 		}
 		static void cl_setDescriptorHeaps(CommandList* cl, DescriptorHeapHandle csu, std::optional<DescriptorHeapHandle> samp) noexcept {
@@ -12917,6 +13012,7 @@ namespace rhi {
 				found->graphics = found->graphics || graphics;
 				found->compute = found->compute || compute;
 				Dx12SetPushIndexTables(impl, rc->rootIndex, dstOffset32, num32);
+				Dx12SetPushAddressBuffers(impl, rc->rootIndex, dstOffset32, num32);
 				return;
 			}
 

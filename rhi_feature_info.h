@@ -231,7 +231,7 @@ struct WorkGraphFeatureInfo {
 };
 
 struct IndirectCommandsFeatureInfo {
-    FeatureInfoHeader header{ FeatureInfoStructType::IndirectCommands, nullptr, sizeof(IndirectCommandsFeatureInfo), 3 };
+    FeatureInfoHeader header{ FeatureInfoStructType::IndirectCommands, nullptr, sizeof(IndirectCommandsFeatureInfo), 4 };
 
     bool constantArguments = false;    // Constant arguments in a command signature
     bool indexBufferArguments = false; // IndexBuffer arguments (D3D12 index buffer view layout)
@@ -248,6 +248,12 @@ struct IndirectCommandsFeatureInfo {
     // (structVersion 3) ExecuteIndirect with a count buffer draws the count it reads (Vulkan's drawIndirectCount). Without it, a
     // single-draw signature draws its max count.
     bool countedDraws = false;
+    // (structVersion 4) ConstantBuffer arguments: each command names constant buffers of the layout's PushAddress ranges by address.
+    bool constantBufferArguments = false;
+    // (structVersion 4) Such an argument costs less than the reads it saves a pixel stage, so a renderer should give every draw its
+    // own constant buffers. Set only for hardware where that was measured: NVIDIA on D3D12. AMD runs root arguments of an
+    // ExecuteIndirect through a slow path.
+    bool fastConstantBufferArguments = false;
 };
 
 // Optional fixed-function pipeline and command list state (D3D11-style state that Vulkan gates behind features).

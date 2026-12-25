@@ -209,6 +209,15 @@ namespace rhi {
 			bool shaderResources = false;  // shader resource views, else constant buffers
 		};
 		std::vector<PushIndexTable> pushIndexTables;
+		// A buffer of a LayoutRangeSource::PushAddress range: a root constant buffer view after the tables, set from a pushed address.
+		struct PushAddressBuffer {
+			uint32_t set = 0;            // its register space
+			uint32_t binding = 0;        // its register
+			uint32_t rootIndex = 0;      // its root parameter
+			uint32_t pushRootIndex = 0;  // the root constant parameter that holds the address
+			uint32_t dword = 0;          // the address's first dword in that parameter
+		};
+		std::vector<PushAddressBuffer> pushAddressBuffers;
 		Dx12Device* dev = nullptr;
 	};
 
@@ -220,6 +229,8 @@ namespace rhi {
 		Dx12Device* dev = nullptr;
 		// Its arguments set root constants: after an ExecuteIndirect with it, D3D12 leaves the root arguments undefined.
 		bool setsRootConstants = false;
+		// Its arguments set root constant buffer views, which are null after the call.
+		bool setsConstantBuffers = false;
 		// The bytes one command's arguments take, at most the stride.
 		uint32_t commandBytes = 0;
 	};

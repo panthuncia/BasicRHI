@@ -715,6 +715,7 @@ namespace rhi {
 		union {
 			struct { uint32_t slot; } vertexBuffer; // for VertexBuffer
 			struct { uint32_t rootIndex; uint32_t destOffset32; uint32_t num32; } rootConstants; // RootConstants
+			struct { uint32_t set; uint32_t binding; } constantBuffer; // for ConstantBuffer: a buffer of a PushAddress range of the layout
 			// others need no extra fields
 		} u{};
 	};
@@ -765,6 +766,10 @@ namespace rhi {
 	// read when a submission starts: they may be written again (Device::CopyShaderResourceViews) between two
 	// submissions of one recorded list, and must not change while a submission that uses them may still run.
 	// The data they view may change at any time a barrier orders (both flags are VOLATILE).
+	// PushAddress on D3D12: each buffer of the range is a root constant buffer view (two root DWORDs), placed after the tables.
+	// The command list sets it whenever PushConstants writes either dword of a non-zero address, and again after BindLayout and
+	// after an ExecuteIndirect whose signature sets it (IndirectArgKind::ConstantBuffer). An address must be a multiple of 256,
+	// and the data must stay unchanged from the time it is set until the draws that read it are done.
 	enum class LayoutRangeSource : uint32_t {
 		HeapSlot,         // binding b reads descriptor heap slot b
 		IndirectIndex,    // binding (binding + i) reads the heap slot whose index (uint32) is at record + recordOffset + 4 * i;
