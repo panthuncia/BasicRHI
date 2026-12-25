@@ -206,6 +206,7 @@ namespace rhi {
 			uint32_t dword = 0;          // the slot's dword in that parameter
 			uint32_t slotOffset = 0;     // added to the pushed slot (LayoutBindingRange::recordOffset)
 			uint32_t count = 0;          // descriptors in the table
+			bool shaderResources = false;  // shader resource views, else constant buffers
 		};
 		std::vector<PushIndexTable> pushIndexTables;
 		Dx12Device* dev = nullptr;
@@ -501,6 +502,55 @@ namespace rhi {
 		return d;
 	}
 
+	/**
+	 * @brief CPU-only copies of a shader-visible heap's shader resource views, at the same slots, as sources for descriptor copies
+	 * (Device::CopyShaderResourceViews). D3D12 cannot copy from a shader-visible heap. Memory is made a chunk of slots at a time.
+	 * Thread-safe. A slot is copied from only after its view was made, as for every other use of it.
+	 */
+	class Dx12SrvCopies {
+	public:
+		Dx12SrvCopies(uint32_t capacity, UINT increment)
+			: m_increment(increment), m_starts((capacity + kChunkSlots - 1) / kChunkSlots), m_heaps(m_starts.size()),
+			  m_made((capacity + 63) / 64) {}
+
+		// The slot's place, or null when no view was ever made in it.
+		D3D12_CPU_DESCRIPTOR_HANDLE Find(uint32_t slot) const noexcept {
+			if (slot / 64 >= m_made.size() || !((m_made[slot / 64].load(std::memory_order_acquire) >> (slot % 64)) & 1))
+				return {};
+			return Place(slot);
+		}
+		// The slot's place for a new view, making its chunk. Null when the driver has no memory for it.
+		D3D12_CPU_DESCRIPTOR_HANDLE Make(ID3D12Device* device, uint32_t slot) noexcept {
+			const size_t chunk = slot / kChunkSlots;
+			if (chunk < m_starts.size() && m_starts[chunk].load(std::memory_order_acquire) == 0) {
+				std::lock_guard lock(m_mutex);
+				if (m_starts[chunk].load(std::memory_order_relaxed) == 0) {
+					const D3D12_DESCRIPTOR_HEAP_DESC desc{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kChunkSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+					if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&m_heaps[chunk]))))
+						return {};
+					m_starts[chunk].store(m_heaps[chunk]->GetCPUDescriptorHandleForHeapStart().ptr, std::memory_order_release);
+				}
+			}
+			if (slot / 64 < m_made.size())
+				m_made[slot / 64].fetch_or(1ull << (slot % 64), std::memory_order_acq_rel);
+			return Place(slot);
+		}
+
+	private:
+		static constexpr uint32_t kChunkSlots = 4096;
+		D3D12_CPU_DESCRIPTOR_HANDLE Place(uint32_t slot) const noexcept {
+			const size_t chunk = slot / kChunkSlots;
+			const SIZE_T start = chunk < m_starts.size() ? m_starts[chunk].load(std::memory_order_acquire) : 0;
+			return { start ? start + SIZE_T(slot % kChunkSlots) * m_increment : 0 };
+		}
+
+		UINT m_increment = 0;
+		std::vector<std::atomic<SIZE_T>> m_starts;  // by chunk: its first slot's address, 0 until it is made
+		std::vector<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>> m_heaps;
+		std::vector<std::atomic<uint64_t>> m_made;  // a bit per slot that held a view
+		std::mutex m_mutex;
+	};
+
 	struct Dx12DescriptorHeap {
 		Dx12DescriptorHeap() {}
 		explicit Dx12DescriptorHeap(Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> h, D3D12_DESCRIPTOR_HEAP_TYPE t, UINT incrementSize, bool sv, Dx12Device* d)
@@ -517,6 +567,7 @@ namespace rhi {
 		D3D12_CPU_DESCRIPTOR_HANDLE cpuStart{};
 		D3D12_GPU_DESCRIPTOR_HANDLE gpuStart{};
 		Dx12Device* dev = nullptr;
+		std::shared_ptr<Dx12SrvCopies> srvCopies;  // a shader-visible CBV/SRV/UAV heap's
 		std::shared_ptr<void> live;  // the live ledger's token
 #if BASICRHI_ENABLE_MEMORY_TAP
 		std::shared_ptr<MemorySlotTable> tapSlots;  // with the memory tap on: a shader-visible heap's constant buffers

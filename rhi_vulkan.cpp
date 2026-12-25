@@ -16269,6 +16269,11 @@ namespace rhi {
 				if (range.source == LayoutRangeSource::HeapSlot) {
 					continue;
 				}
+				if (range.shaderResources) {
+					spdlog::error("Vulkan CreatePipelineLayout: the range at set {} binding {} holds shader resource views, which only D3D12 binds as a table", range.set, range.binding);
+					out.Reset();
+					RHI_FAIL(Result::Unsupported);
+				}
 				// A push address range holds one address per binding in push data, a push index range one heap slot, the others one
 				// record address.
 				const uint32_t addressWords = range.source == LayoutRangeSource::PushAddress ? 2u * range.count

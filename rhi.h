@@ -760,6 +760,11 @@ namespace rhi {
 	// (rhi::vulkan::BoundUniformBuffers tells which). The descriptor-buffer model (and the fallback)
 	// lowers it like a heap-indexed constant buffer whose index is read from push data (or from the
 	// spill image when that dword is spilled).
+	// A PushIndex range of shader resource views (LayoutBindingRange::shaderResources) is D3D12 only. Vulkan
+	// fails CreatePipelineLayout with Unsupported. Its table is set like the others, but its descriptors are
+	// read when a submission starts: they may be written again (Device::CopyShaderResourceViews) between two
+	// submissions of one recorded list, and must not change while a submission that uses them may still run.
+	// The data they view may change at any time a barrier orders (both flags are VOLATILE).
 	enum class LayoutRangeSource : uint32_t {
 		HeapSlot,         // binding b reads descriptor heap slot b
 		IndirectIndex,    // binding (binding + i) reads the heap slot whose index (uint32) is at record + recordOffset + 4 * i;
@@ -784,6 +789,7 @@ namespace rhi {
 		uint32_t addressOffset32 = 0;
 		uint32_t recordOffset = 0;  // bytes; PushIndex: a slot count added to the pushed slot
 		bool samplers = false;      // IndirectIndex: the range holds samplers
+		bool shaderResources = false;  // PushIndex: the range holds shader resource views (registers t). D3D12 only
 	};
 
 	enum class PushConstantRangeType : uint32_t {
@@ -3811,6 +3817,8 @@ namespace rhi {
 		DeferredFreeResult (*freeOneDeferred)(Device*, DeferredFreeChooser, void*) noexcept = nullptr;
 		uint32_t (*freeAllDeferred)(Device*) noexcept = nullptr;
 		DeferredFreeStats (*deferredFrees)(const Device*) noexcept = nullptr;
+		// abi_version 23: shader resource views copied into a table's slots.
+		Result(*copyShaderResourceViews)(Device*, DescriptorSlot, Span<uint32_t>) noexcept = nullptr;
 	};
 
 
@@ -3944,6 +3952,13 @@ namespace rhi {
 		Result CreateShaderResourceView(DescriptorSlot s, const ResourceHandle& resource, const SrvDesc& d) noexcept { 
 			notes::NoteView(s, resource, d);
 			return vt->createShaderResourceView(this, s, resource, d);
+		}
+		// Copies the shader resource views last created (CreateShaderResourceView) in these slots of first's heap into first and
+		// the slots after it, one for each source. For a table a layout binds (LayoutBindingRange::shaderResources). No submission
+		// that may still run may use the destination slots. D3D12 only, on a shader-visible heap: elsewhere Unsupported.
+		// InvalidArgument, with nothing copied, when a source slot never held such a view.
+		Result CopyShaderResourceViews(DescriptorSlot first, Span<uint32_t> sources) noexcept {
+			return vt->abi_version >= 23 && vt->copyShaderResourceViews ? vt->copyShaderResourceViews(this, first, sources) : Result::Unsupported;
 		}
 		Result CreateUnorderedAccessView(DescriptorSlot s, const ResourceHandle& resource, const UavDesc& d) noexcept { 
 			notes::NoteView(s, resource, d);

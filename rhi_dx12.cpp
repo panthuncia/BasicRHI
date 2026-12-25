@@ -3316,13 +3316,13 @@ namespace rhi {
 				if (range.source != LayoutRangeSource::PushIndex) {
 					RHI_FAIL(Result::Unsupported);  // VK_EXT_descriptor_heap mappings have no D3D12 equivalent
 				}
-				// The slot must be a dword of a RootConstants32 range, and the range must hold constant buffers.
+				// The slot must be a dword of a RootConstants32 range. A sampler table would need the other heap.
 				const bool validSlot = range.addressRootIndex < ld.pushConstants.size &&
 				                       !Dx12UsesEmulatedRootConstants(ld.pushConstants.data[range.addressRootIndex]) &&
 				                       range.addressOffset32 < ld.pushConstants.data[range.addressRootIndex].num32BitValues;
 				if (!validSlot || range.samplers || range.count == 0) {
-					spdlog::error("DX12 CreatePipelineLayout: push index range at space {} register b{} needs a slot inside a RootConstants32 range "
-						"and constant buffers only", range.set, range.binding);
+					spdlog::error("DX12 CreatePipelineLayout: push index range at space {} register {} needs a slot inside a RootConstants32 range "
+						"and no samplers", range.set, range.binding);
 					RHI_FAIL(Result::InvalidArgument);
 				}
 				++pushIndexCount;
@@ -3382,15 +3382,18 @@ namespace rhi {
 					continue;
 				}
 				D3D12_DESCRIPTOR_RANGE1& r = tableRanges.emplace_back();
-				r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+				const D3D12_DESCRIPTOR_RANGE_TYPE rangeType = range.shaderResources ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+				r.RangeType = rangeType;
 				r.NumDescriptors = range.count;
 				r.BaseShaderRegister = range.binding;
 				r.RegisterSpace = range.set;
-				// The pass's blocks do not change while the list executes, so the driver may read them early.
-				r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+				// The pass's blocks do not change while the list executes, so the driver may read them early. A table of shader resource
+				// views is written again between two submissions of a kept list, and barriers in the list may change what it views.
+				r.Flags = range.shaderResources ? D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE :
+				                                  D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
 				r.OffsetInDescriptorsFromTableStart = 0;
 				D3D12_DESCRIPTOR_RANGE& rV10 = tableRangesV10.emplace_back();
-				rV10.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+				rV10.RangeType = rangeType;
 				rV10.NumDescriptors = range.count;
 				rV10.BaseShaderRegister = range.binding;
 				rV10.RegisterSpace = range.set;
@@ -3402,6 +3405,7 @@ namespace rhi {
 				table.dword = range.addressOffset32;
 				table.slotOffset = range.recordOffset;
 				table.count = range.count;
+				table.shaderResources = range.shaderResources;
 				pushIndexTables.push_back(table);
 
 				D3D12_ROOT_PARAMETER1 p{};
@@ -4510,6 +4514,18 @@ namespace rhi {
 			std::lock_guard lock(tables.mutex);
 			tables.slots[a_dst.ptr] = std::move(slot);
 		}
+		/** @brief Records descriptors copied to consecutive slots, when the capture tables are on. */
+		static void Dx12CaptureCopiedSlots(Dx12Device* impl, const Dx12DescriptorHeap& a_heap, uint32_t a_first, Span<uint32_t> a_sources) noexcept {
+			auto& tables = impl->capture;
+			if (!tables.enabled.load(std::memory_order_relaxed))
+				return;
+			std::lock_guard lock(tables.mutex);
+			for (uint32_t i = 0; i < a_sources.size; ++i)
+				if (const auto from = tables.slots.find(a_heap.cpuStart.ptr + SIZE_T(a_sources.data[i]) * a_heap.inc); from != tables.slots.end()) {
+					auto slot = from->second;
+					tables.slots[a_heap.cpuStart.ptr + SIZE_T(a_first + i) * a_heap.inc] = std::move(slot);
+				}
+		}
 		static void Dx12NoteSlot(Dx12Device* impl, D3D12_CPU_DESCRIPTOR_HANDLE a_dst, rhi::dx12::DescriptorSlotKind a_kind, ID3D12Resource* a_resource,
 			const void* a_desc, size_t a_bytes) noexcept {
 			Dx12KeptNoteSlot(a_dst.ptr, a_resource, "view");
@@ -4517,8 +4533,12 @@ namespace rhi {
 		}
 		static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) <= 64 && sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) <= 64 &&
 			sizeof(D3D12_CONSTANT_BUFFER_VIEW_DESC) <= 64 && sizeof(D3D12_SAMPLER_DESC) <= 64);
-		static void Dx12CreateSrv(Dx12Device* impl, ID3D12Resource* a_resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* a_desc, D3D12_CPU_DESCRIPTOR_HANDLE a_dst) noexcept {
+		/** @brief a_copy: the slot's place in the heap's SRV copies (Dx12SrvCopies), or none. */
+		static void Dx12CreateSrv(Dx12Device* impl, ID3D12Resource* a_resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* a_desc, D3D12_CPU_DESCRIPTOR_HANDLE a_dst,
+			D3D12_CPU_DESCRIPTOR_HANDLE a_copy = {}) noexcept {
 			impl->pNativeDevice->CreateShaderResourceView(a_resource, a_desc, a_dst);
+			if (a_copy.ptr)
+				impl->pNativeDevice->CreateShaderResourceView(a_resource, a_desc, a_copy);
 			Dx12NoteSlot(impl, a_dst, rhi::dx12::DescriptorSlotKind::Srv, a_resource, a_desc, sizeof(*a_desc));
 		}
 		static void Dx12CreateUav(Dx12Device* impl, ID3D12Resource* a_resource, ID3D12Resource* a_counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* a_desc,
@@ -4786,6 +4806,9 @@ namespace rhi {
 			H.live = Dx12TrackLive(static_cast<uint32_t>(LiveMemorySite::DescriptorHeaps),
 				static_cast<uint32_t>(H.shaderVisible ? LiveMemoryKind::DeviceLocal : LiveMemoryKind::System), uint64_t(desc.NumDescriptors) * descriptorSize);
 
+			if (hd.shaderVisible && hd.type == DescriptorHeapType::CbvSrvUav)
+				H.srvCopies = std::make_shared<Dx12SrvCopies>(hd.capacity, descriptorSize);
+
 			Dx12TapHeapSlots(H, hd.capacity);
 			const auto handle = impl->descHeaps.alloc(H);
 			DescriptorHeap ret(handle);
@@ -4868,6 +4891,14 @@ namespace rhi {
 				return Result::InvalidArgument;
 			}
 			Dx12TapSlotView(impl, s, resource);
+			D3D12_CPU_DESCRIPTOR_HANDLE copy{};
+			if (const auto* heap = impl->descHeaps.get(s.heap); heap->srvCopies) {
+				copy = heap->srvCopies->Make(impl->pNativeDevice.Get(), s.index);
+				if (!copy.ptr) {
+					spdlog::error("DX12 CreateShaderResourceView: no memory for the CPU copy of slot {}", s.index);
+					return Result::OutOfMemory;
+				}
+			}
 
 			D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
 			desc.Shader4ComponentMapping = (dv.componentMapping == 0)
@@ -4901,7 +4932,7 @@ namespace rhi {
 					desc.Format = ToDxgi(dv.formatOverride);
 					if (desc.Format == DXGI_FORMAT_UNKNOWN) return Result::InvalidArgument;
 				}
-				Dx12CreateSrv(impl, nullptr, &desc, dst);
+				Dx12CreateSrv(impl, nullptr, &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -4941,7 +4972,7 @@ namespace rhi {
 					break;
 				}
 				desc.Buffer.FirstElement += first;
-				Dx12CreateSrv(impl, B->res.Get(), &desc, dst);
+				Dx12CreateSrv(impl, B->res.Get(), &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -4952,7 +4983,7 @@ namespace rhi {
 				desc.Texture1D.MostDetailedMip = dv.tex1D.mostDetailedMip;
 				desc.Texture1D.MipLevels = dv.tex1D.mipLevels;
 				desc.Texture1D.ResourceMinLODClamp = dv.tex1D.minLodClamp;
-				Dx12CreateSrv(impl, T->res.Get(), &desc, dst);
+				Dx12CreateSrv(impl, T->res.Get(), &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -4966,7 +4997,7 @@ namespace rhi {
 				desc.Texture1DArray.ArraySize = dv.tex1DArray.arraySize;
 				desc.Texture1DArray.ResourceMinLODClamp = dv.tex1DArray.minLodClamp;
 				auto* R = T->res.Get();
-				Dx12CreateSrv(impl, R, &desc, dst);
+				Dx12CreateSrv(impl, R, &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -4980,7 +5011,7 @@ namespace rhi {
 				desc.Texture2D.MipLevels = dv.tex2D.mipLevels;
 				desc.Texture2D.PlaneSlice = dv.tex2D.planeSlice;
 				desc.Texture2D.ResourceMinLODClamp = dv.tex2D.minLodClamp;
-				Dx12CreateSrv(impl, T->res.Get(), &desc, dst);
+				Dx12CreateSrv(impl, T->res.Get(), &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -4994,7 +5025,7 @@ namespace rhi {
 				desc.Texture2DArray.ArraySize = dv.tex2DArray.arraySize;
 				desc.Texture2DArray.PlaneSlice = dv.tex2DArray.planeSlice;
 				desc.Texture2DArray.ResourceMinLODClamp = dv.tex2DArray.minLodClamp;
-				Dx12CreateSrv(impl, T->res.Get(), &desc, dst);
+				Dx12CreateSrv(impl, T->res.Get(), &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -5002,7 +5033,7 @@ namespace rhi {
 				auto* T = impl->resources.get(resource); if (!T || !T->res) return Result::InvalidArgument;
 				desc.Format = DxSrvFormat((dv.formatOverride == Format::Unknown) ? T->fmt : ToDxgi(dv.formatOverride));
 				desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
-				Dx12CreateSrv(impl, T->res.Get(), &desc, dst);
+				Dx12CreateSrv(impl, T->res.Get(), &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -5012,7 +5043,7 @@ namespace rhi {
 				desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
 				desc.Texture2DMSArray.FirstArraySlice = dv.tex2DMSArray.firstArraySlice;
 				desc.Texture2DMSArray.ArraySize = dv.tex2DMSArray.arraySize;
-				Dx12CreateSrv(impl, T->res.Get(), &desc, dst);
+				Dx12CreateSrv(impl, T->res.Get(), &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -5023,7 +5054,7 @@ namespace rhi {
 				desc.Texture3D.MostDetailedMip = dv.tex3D.mostDetailedMip;
 				desc.Texture3D.MipLevels = dv.tex3D.mipLevels;
 				desc.Texture3D.ResourceMinLODClamp = dv.tex3D.minLodClamp;
-				Dx12CreateSrv(impl, T->res.Get(), &desc, dst);
+				Dx12CreateSrv(impl, T->res.Get(), &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -5034,7 +5065,7 @@ namespace rhi {
 				desc.TextureCube.MostDetailedMip = dv.cube.mostDetailedMip;
 				desc.TextureCube.MipLevels = dv.cube.mipLevels;
 				desc.TextureCube.ResourceMinLODClamp = dv.cube.minLodClamp;
-				Dx12CreateSrv(impl, T->res.Get(), &desc, dst);
+				Dx12CreateSrv(impl, T->res.Get(), &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -5047,7 +5078,7 @@ namespace rhi {
 				desc.TextureCubeArray.First2DArrayFace = dv.cubeArray.first2DArrayFace;
 				desc.TextureCubeArray.NumCubes = dv.cubeArray.numCubes;
 				desc.TextureCubeArray.ResourceMinLODClamp = dv.cubeArray.minLodClamp;
-				Dx12CreateSrv(impl, T->res.Get(), &desc, dst);
+				Dx12CreateSrv(impl, T->res.Get(), &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -5064,7 +5095,7 @@ namespace rhi {
 				desc.Format = DXGI_FORMAT_UNKNOWN;
 				desc.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
 				desc.RaytracingAccelerationStructure.Location = address;
-				Dx12CreateSrv(impl, nullptr, &desc, dst);
+				Dx12CreateSrv(impl, nullptr, &desc, dst, copy);
 				return Result::Ok;
 			}
 
@@ -5072,6 +5103,34 @@ namespace rhi {
 			}
 			BreakIfDebugging();
 			return Result::InvalidArgument;
+		}
+
+		/**
+		 * @brief Copies views from the heap's CPU copies, since D3D12 cannot read a shader-visible heap. The destination slots have no
+		 * copy of their own.
+		 */
+		static Result d_copyShaderResourceViews(Device* d, DescriptorSlot first, Span<uint32_t> sources) noexcept {
+			auto* impl = static_cast<Dx12Device*>(d->impl);
+			auto* heap = impl ? impl->descHeaps.get(first.heap) : nullptr;
+			if (!heap || !heap->srvCopies) return Result::Unsupported;
+			if (sources.size == 0) return Result::Ok;
+			constexpr uint32_t kBatch = 128;
+			for (uint32_t i = 0; i < sources.size; ++i)
+				if (!heap->srvCopies->Find(sources.data[i]).ptr) {
+					spdlog::error("DX12 CopyShaderResourceViews: slot {} holds no shader resource view (source {} of {})", sources.data[i], i, sources.size);
+					return Result::InvalidArgument;
+				}
+			for (uint32_t at = 0; at < sources.size; at += kBatch) {
+				const uint32_t count = (std::min)(kBatch, sources.size - at);
+				D3D12_CPU_DESCRIPTOR_HANDLE from[kBatch];
+				for (uint32_t i = 0; i < count; ++i)
+					from[i] = heap->srvCopies->Find(sources.data[at + i]);
+				const D3D12_CPU_DESCRIPTOR_HANDLE to{ heap->cpuStart.ptr + SIZE_T(first.index + at) * heap->inc };
+				// Null source sizes mean one descriptor each.
+				impl->pNativeDevice->CopyDescriptors(1, &to, &count, count, from, nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			}
+			Dx12CaptureCopiedSlots(impl, *heap, first.index, sources);
+			return Result::Ok;
 		}
 
 		static Result d_createUnorderedAccessView(Device* d, DescriptorSlot s, const ResourceHandle& resource, const UavDesc& dv) noexcept
@@ -11349,7 +11408,7 @@ namespace rhi {
 				}
 				const uint64_t slot = static_cast<uint64_t>(entry->values[table.dword]) + table.slotOffset;
 				const D3D12_GPU_DESCRIPTOR_HANDLE handle{ l->csuHeapGpuStart.ptr + slot * l->csuHeapIncrement };
-				if (l->csuHeapCpuStart.ptr)
+				if (l->csuHeapCpuStart.ptr && !table.shaderResources)
 					Dx12KeptBakeSlot(l, l->csuHeapCpuStart.ptr + SIZE_T(slot) * l->csuHeapIncrement, static_cast<uint32_t>(slot), "push-index table");
 				Dx12TapSlot(l, static_cast<uint32_t>(slot));
 				if (entry->graphics) {
@@ -14533,7 +14592,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		22u,
+		23u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -14551,7 +14610,8 @@ namespace rhi {
 		&d_setDeferredEpoch,
 		&d_freeOneDeferred,
 		&d_freeAllDeferred,
-		&d_deferredFrees
+		&d_deferredFrees,
+		&d_copyShaderResourceViews
 	};
 
 	const QueueVTable g_qvt = {
