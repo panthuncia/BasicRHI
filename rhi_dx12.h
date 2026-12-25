@@ -205,6 +205,7 @@ namespace rhi {
 			uint32_t pushRootIndex = 0;  // the root constant parameter that holds the slot
 			uint32_t dword = 0;          // the slot's dword in that parameter
 			uint32_t slotOffset = 0;     // added to the pushed slot (LayoutBindingRange::recordOffset)
+			uint32_t count = 0;          // descriptors in the table
 		};
 		std::vector<PushIndexTable> pushIndexTables;
 		Dx12Device* dev = nullptr;
@@ -244,6 +245,27 @@ namespace rhi {
 		// allocator then. A list reset onto another allocator leaves this one's lists.
 		std::vector<CommandListHandle> lists;
 	};
+#if BASICRHI_ENABLE_PASS_CAPTURE
+	struct Dx12PassRecorder;
+	/** @brief A list's captured passes: the native lists it was split into, and the layouts its barriers leave. */
+	struct Dx12ListPieces {
+		struct Piece {
+			Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList10> cl;
+			std::shared_ptr<Dx12PassRecorder> pass;  // null between captured passes
+		};
+		struct Layout {
+			ID3D12Resource* resource = nullptr;
+			D3D12_BARRIER_SUBRESOURCE_RANGE range{};
+			D3D12_BARRIER_LAYOUT layout{};
+			uint32_t piece = 0;  // the piece whose barrier it was; pieces.size() is the one being recorded
+		};
+		std::vector<Piece> pieces;                // closed, in order; the list's own native list comes after them
+		std::shared_ptr<Dx12PassRecorder> open;  // the pass being recorded
+		std::vector<Layout> layouts;
+		std::vector<Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList10>> spare;  // closed lists of earlier recordings, reset when needed
+	};
+#endif
+
 	struct Dx12CommandList {
 		struct TracyGpuZoneEvent {
 			void* context = nullptr;
@@ -314,6 +336,12 @@ namespace rhi {
 		D3D12_GPU_DESCRIPTOR_HANDLE csuHeapGpuStart{};
 		UINT csuHeapIncrement = 0;
 		Dx12Device* dev = nullptr;
+#if BASICRHI_ENABLE_PASS_CAPTURE
+		// With the capture tables on. Shared by the copies made while the list is created.
+		std::shared_ptr<Dx12ListPieces> pieces;
+		ID3D12DescriptorHeap* boundHeaps[2]{};
+		DescriptorHeapHandle boundResourceHeap{}, boundSamplerHeap{};
+#endif
 		Dx12Pipeline* boundPipeline = nullptr; // For debug validation
 		// The stencil reference set with SetStencilRef (0 until then). Applied: the list holds it. A list starts
 		// without it, and executed bundles may change it, so the next pipeline that reads it sets it again.
@@ -920,6 +948,22 @@ namespace rhi {
 		std::mutex mutex;
 		std::unordered_map<SIZE_T, Slot> slots;
 		std::unordered_map<uint64_t, std::shared_ptr<const rhi::dx12::PipelineCaptureInfo>> pipelines;  // by handle index and generation
+#if BASICRHI_ENABLE_PASS_CAPTURE
+		// Each texture's layout per subresource, as of the last submission, and its castable formats. A texture made at the address
+		// of a freed one replaces its entry.
+		struct Texture {
+			std::vector<D3D12_BARRIER_LAYOUT> layouts;
+			std::vector<DXGI_FORMAT> castable;
+		};
+		std::unordered_map<ID3D12Resource*, Texture> textures;
+		std::unordered_map<ID3D12RootSignature*, std::vector<uint8_t>> rootSignatures;  // serialized
+		std::unordered_map<ID3D12CommandSignature*, std::vector<D3D12_INDIRECT_ARGUMENT_DESC>> commandSignatures;
+		// The armed request. Changed under mutex; armed is read alone at each submission.
+		std::atomic<bool> armed{ false };
+		rhi::dx12::PassCaptureRequest request;
+		std::vector<std::string> done;
+		std::atomic<uint32_t> writing{ 0 };
+#endif
 	};
 
 	/**

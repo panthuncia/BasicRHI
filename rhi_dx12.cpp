@@ -7,6 +7,7 @@
 #include <debugapi.h>   // OutputDebugStringA
 #include <chrono>
 #include <format>
+#include <set>
 #include <thread>
 
 #if BASICRHI_ENABLE_STREAMLINE
@@ -725,6 +726,7 @@ namespace rhi {
 	static std::mutex g_dx12TimelineRefMutex;
 
 #include "rhi_dx12_memory_tap.inl"
+#include "rhi_dx12_pass_capture.inl"
 
 	/** @brief A queue's debug name, for the report. */
 	static std::string Dx12QueueName(ID3D12CommandQueue* a_queue) {
@@ -2318,7 +2320,7 @@ namespace rhi {
 			pipeline.readsStencilRef = !isCompute && hasDepth && depth.StencilEnable;
 			pipeline.readsBlendFactor = !isCompute && readsBlendFactor;
 			auto handle = dimpl->pipelines.alloc(std::move(pipeline));
-			if (!isCompute && dimpl->capture.enabled.load(std::memory_order_relaxed)) {
+			if (dimpl->capture.enabled.load(std::memory_order_relaxed)) {
 				auto info = std::make_shared<rhi::dx12::PipelineCaptureInfo>();
 				const auto bytes = [](const D3D12_SHADER_BYTECODE& a_code) {
 					const auto* data = static_cast<const uint8_t*>(a_code.pShaderBytecode);
@@ -2326,6 +2328,9 @@ namespace rhi {
 				};
 				info->vs = bytes(vs);
 				info->ps = bytes(ps);
+				info->cs = bytes(cs);
+				info->otherStages = as.pShaderBytecode || ms.pShaderBytecode;
+				info->rootSignature = root;
 				static_assert(sizeof(D3D12_RASTERIZER_DESC) <= sizeof(info->rasterizer) && sizeof(D3D12_DEPTH_STENCIL_DESC) <= sizeof(info->depthStencil) &&
 					sizeof(D3D12_BLEND_DESC) <= sizeof(info->blend));
 				std::memcpy(info->rasterizer, &rast, sizeof(rast));
@@ -2339,6 +2344,9 @@ namespace rhi {
 				info->sampleQuality = sample.Quality;
 				info->sampleMask = sampleMask;
 				info->topologyType = static_cast<uint32_t>(primitiveTopologyType);
+				for (const auto& element : inputLayout)
+					info->inputs.push_back({ element.SemanticName ? element.SemanticName : "", element.SemanticIndex, static_cast<uint32_t>(element.Format), element.InputSlot,
+						element.AlignedByteOffset, static_cast<uint32_t>(element.InputSlotClass), element.InstanceDataStepRate });
 				std::lock_guard lock(dimpl->capture.mutex);
 				dimpl->capture.pipelines[(uint64_t(handle.generation) << 32) | handle.index] = std::move(info);
 			}
@@ -3369,6 +3377,7 @@ namespace rhi {
 				table.pushRootIndex = range.addressRootIndex;
 				table.dword = range.addressOffset32;
 				table.slotOffset = range.recordOffset;
+				table.count = range.count;
 				pushIndexTables.push_back(table);
 
 				D3D12_ROOT_PARAMETER1 p{};
@@ -3649,6 +3658,7 @@ namespace rhi {
 				const uint64_t rootHashValue = rootHash.Value();
 				root->SetPrivateData(kDx12RootSignatureHashGuid, sizeof(rootHashValue), &rootHashValue);
 			}
+			Dx12CaptureRootSignature(impl, root.Get(), blob.Get());
 			auto handle = impl->pipelineLayouts.alloc(L);
 			PipelineLayout ret(handle);
 			ret.vt = &g_plvt;
@@ -4363,6 +4373,7 @@ namespace rhi {
 					s.setsRootConstants = true;
 			for (const auto& arg : dxArgs)
 				s.commandBytes += Dx12IndirectArgBytes(arg);
+			Dx12CaptureCommandSignature(impl, cs.Get(), dxArgs);
 			const auto handle = impl->commandSignatures.alloc(s);
 			CommandSignature ret(handle);
 			ret.vt = &g_csvt;
@@ -4463,9 +4474,8 @@ namespace rhi {
 		// ---- Capture tables (rhi_interop.h, EnableCaptureTables) ----
 
 		/** @brief Records what a descriptor write put at a_dst, when the capture tables are on. */
-		static void Dx12NoteSlot(Dx12Device* impl, D3D12_CPU_DESCRIPTOR_HANDLE a_dst, rhi::dx12::DescriptorSlotKind a_kind, ID3D12Resource* a_resource,
+		static void Dx12CaptureSlot(Dx12Device* impl, D3D12_CPU_DESCRIPTOR_HANDLE a_dst, rhi::dx12::DescriptorSlotKind a_kind, ID3D12Resource* a_resource,
 			const void* a_desc, size_t a_bytes) noexcept {
-			Dx12KeptNoteSlot(a_dst.ptr, a_resource, "view");
 			auto& tables = impl->capture;
 			if (!tables.enabled.load(std::memory_order_relaxed))
 				return;
@@ -4475,6 +4485,11 @@ namespace rhi {
 			std::memcpy(slot.desc, a_desc, (std::min)(a_bytes, sizeof(slot.desc)));
 			std::lock_guard lock(tables.mutex);
 			tables.slots[a_dst.ptr] = std::move(slot);
+		}
+		static void Dx12NoteSlot(Dx12Device* impl, D3D12_CPU_DESCRIPTOR_HANDLE a_dst, rhi::dx12::DescriptorSlotKind a_kind, ID3D12Resource* a_resource,
+			const void* a_desc, size_t a_bytes) noexcept {
+			Dx12KeptNoteSlot(a_dst.ptr, a_resource, "view");
+			Dx12CaptureSlot(impl, a_dst, a_kind, a_resource, a_desc, a_bytes);
 		}
 		static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) <= 64 && sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) <= 64 &&
 			sizeof(D3D12_CONSTANT_BUFFER_VIEW_DESC) <= 64 && sizeof(D3D12_SAMPLER_DESC) <= 64);
@@ -5422,6 +5437,7 @@ namespace rhi {
 			}
 			impl->pNativeDevice->CreateRenderTargetView(pRes, &r, dst);
 			Dx12KeptNoteSlot(dst.ptr, pRes, "render target view");
+			Dx12CaptureSlot(impl, dst, rhi::dx12::DescriptorSlotKind::Rtv, pRes, &r, sizeof(r));
 			return Result::Ok;
 		}
 
@@ -5493,6 +5509,7 @@ namespace rhi {
 
 			impl->pNativeDevice->CreateDepthStencilView(T->res.Get(), &z, dst);
 			Dx12KeptNoteSlot(dst.ptr, T->res.Get(), "depth stencil view");
+			Dx12CaptureSlot(impl, dst, rhi::dx12::DescriptorSlotKind::Dsv, T->res.Get(), &z, sizeof(z));
 			return Result::Ok;
 		}
 
@@ -5758,6 +5775,7 @@ namespace rhi {
 			};
 
 			if (td.debugName) res->SetName(std::wstring(td.debugName, td.debugName + ::strlen(td.debugName)).c_str());
+			Dx12CaptureTexture(impl, res.Get(), initialLayout, castableFormats);
 
 			const auto arraySize = td.type == ResourceType::Texture3D ? 1 : td.texture.depthOrLayers;
 			const auto depth = td.type == ResourceType::Texture3D ? td.texture.depthOrLayers : 1;
@@ -6057,6 +6075,7 @@ namespace rhi {
 				RHI_FAIL(ToRHI(hr));
 			}
 			if (td.debugName) res->SetName(std::wstring(td.debugName, td.debugName + ::strlen(td.debugName)).c_str());
+			Dx12CaptureTexture(impl, res.Get(), initialLayout, castableFormats);
 			Dx12Resource T(std::move(res), desc.Format, td.texture.width, td.texture.height,
 				td.texture.mipLevels, (td.type == ResourceType::Texture3D) ? 1 : td.texture.depthOrLayers,
 				(td.type == ResourceType::Texture3D) ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
@@ -7806,7 +7825,9 @@ namespace rhi {
 				Dx12StampCrashMarkerSubmit(lists, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
 				Dx12TapSubmit(dev, lists, q->GetKind(), *qs);
 				uint32_t first = 0;
-				if (dev->splitMovedLists && q->GetKind() != QueueKind::Copy) {
+				if (const bool split = Dx12SubmitPieces(dev, *qs, lists); split) {
+					first = static_cast<uint32_t>(native.size());
+				} else if (dev->splitMovedLists && q->GetKind() != QueueKind::Copy) {
 					uint64_t behind = 0;
 					for (uint32_t i = 0; i < lists.size; ++i) {
 						auto& list = *dx12_detail::CL(&lists.data[i]);
@@ -7817,7 +7838,8 @@ namespace rhi {
 						behind = list.recording;
 					}
 				}
-				qs->pNativeQueue->ExecuteCommandLists(static_cast<uint32_t>(native.size()) - first, native.data() + first);
+				if (first < native.size())
+					qs->pNativeQueue->ExecuteCommandLists(static_cast<uint32_t>(native.size()) - first, native.data() + first);
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 				for (auto& L : lists) {
 					Dx12EmitSubmittedTracyGpuZones(*dx12_detail::CL(&L));
@@ -11000,6 +11022,7 @@ namespace rhi {
 			}
 			l->boundPipeline = nullptr;
 #endif
+			Dx12DropPieces(*l);
 			l->boundLayout = {};
 			l->boundLayoutPtr = nullptr;
 			l->rootConstantValues.clear();
@@ -11903,6 +11926,7 @@ namespace rhi {
 			}
 			if (n) {
 				l->cl->SetDescriptorHeaps(n, heaps);
+				Dx12CaptureHeaps(l, heaps, csu, samp);
 				Dx12SetPushIndexTables(l);
 			}
 		}
@@ -12226,6 +12250,7 @@ namespace rhi {
 				groups[groupCount++] = g;
 			}
 
+			Dx12CaptureBarriers(l, initialise, tex, buf, glob);
 			if (groupCount != 0) {
 				Dx12NoteCommand(l, "Barrier(textures, buffers, globals)", tex.size(), buf.size(), glob.size());
 				l->cl->Barrier(groupCount, groups.data());
@@ -15359,6 +15384,55 @@ namespace rhi {
 				out.push_back({ resource, resource->GetGPUVirtualAddress(), desc.Width });
 			}
 		}
+
+#if BASICRHI_ENABLE_PASS_CAPTURE
+		notes::Sink* BeginPassCapture(const CommandList& list, const char* pass) noexcept
+		{
+			return Dx12BeginPassCapture(list, pass);
+		}
+		void EndPassCapture(notes::Sink* sink) noexcept { Dx12EndPassCapture(sink); }
+
+		bool ArmPassCaptures(Device device, const PassCaptureRequest& request) noexcept
+		{
+			if (!CaptureTablesEnabled(device))
+				return false;
+			auto& tables = static_cast<Dx12Device*>(device.impl)->capture;
+			std::lock_guard lock(tables.mutex);
+			tables.request = request;
+			tables.done.clear();
+			tables.armed.store(true, std::memory_order_release);
+			return true;
+		}
+
+		std::string DescribePassCaptures(Device device)
+		{
+			if (!CaptureTablesEnabled(device))
+				return "the capture tables are off";
+			auto& tables = static_cast<Dx12Device*>(device.impl)->capture;
+			std::lock_guard lock(tables.mutex);
+			std::string text = std::format("{} dumped", tables.done.size());
+			for (const auto& name : tables.done)
+				text += (&name == &tables.done.front() ? ": " : ", ") + name;
+			if (const auto missing = Dx12PassesMissing(tables); !missing.empty())
+				text += "; not seen with work: " + missing;
+			return text;
+		}
+
+		bool PassCapturesPending(Device device) noexcept
+		{
+			if (!CaptureTablesEnabled(device))
+				return false;
+			auto& tables = static_cast<Dx12Device*>(device.impl)->capture;
+			std::lock_guard lock(tables.mutex);
+			return tables.writing.load(std::memory_order_acquire) != 0 || (tables.armed.load(std::memory_order_acquire) && !Dx12PassesMissing(tables).empty());
+		}
+#else
+		notes::Sink* BeginPassCapture(const CommandList&, const char*) noexcept { return nullptr; }
+		void EndPassCapture(notes::Sink*) noexcept {}
+		bool ArmPassCaptures(Device, const PassCaptureRequest&) noexcept { return false; }
+		std::string DescribePassCaptures(Device) { return "this build has no pass captures"; }
+		bool PassCapturesPending(Device) noexcept { return false; }
+#endif
 
 		bool DescribePipeline(Device device, PipelineHandle pipeline, PipelineCaptureInfo& out) noexcept
 		{

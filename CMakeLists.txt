@@ -22,6 +22,8 @@ option(BASICRHI_ENABLE_MEMCHECK "Build the memory write validation layer (BasicR
 # The memory tap (rhi_memory_tap.h): reports placements, frees and what each submission touches to a host. Off compiles all of it
 # out: no call, no branch and no data in resources and lists.
 option(BASICRHI_ENABLE_MEMORY_TAP "Build the memory tap (rhi::MemoryTap)" OFF)
+# Pass captures on D3D12 (rhi_interop.h, BeginPassCapture): dumps one pass for a replay outside the host. Off compiles it out.
+option(BASICRHI_ENABLE_PASS_CAPTURE "Build D3D12 pass captures" OFF)
 set(BASICRHI_STREAMLINE_HEADERS_DIR "" CACHE PATH "Optional directory containing Streamline headers")
 set(BASICRHI_PIX_HEADERS_DIR "" CACHE PATH "Optional directory containing PIX headers")
 
@@ -445,6 +447,7 @@ target_compile_definitions(BasicRHI PUBLIC
     BASICRHI_ENABLE_MEMORY_TAP=$<BOOL:${BASICRHI_ENABLE_MEMORY_TAP}>
 )
 target_compile_definitions(BasicRHI PUBLIC NOMINMAX)
+target_compile_definitions(BasicRHI PRIVATE BASICRHI_ENABLE_PASS_CAPTURE=$<BOOL:${BASICRHI_ENABLE_PASS_CAPTURE}>)
 
 # The D3D12 backend calls the Streamline C API when Streamline is enabled; the renderer links the interposer, but a test or
 # tool executable that links BasicRHI on its own must provide the API. BasicRHI::StreamlineStubs plays the host (no
@@ -556,6 +559,15 @@ if(BASICRHI_BUILD_TESTS)
         target_link_libraries(BasicRHID3D12PushIndexSmoke PRIVATE BasicRHI::BasicRHI d3dcompiler)
         basicrhi_link_test_host(BasicRHID3D12PushIndexSmoke)
         add_test(NAME BasicRHID3D12PushIndexSmoke COMMAND BasicRHID3D12PushIndexSmoke)
+
+        if(BASICRHI_ENABLE_PASS_CAPTURE)
+            # Dumps two passes of a kept list; the dumps stay in the build folder for the replayer. DXC is the Windows SDK's.
+            add_executable(BasicRHID3D12PassCaptureSmoke tests/D3D12PassCaptureSmoke.cpp)
+            target_link_libraries(BasicRHID3D12PassCaptureSmoke PRIVATE BasicRHI::BasicRHI)
+            basicrhi_link_test_host(BasicRHID3D12PassCaptureSmoke)
+            add_test(NAME BasicRHID3D12PassCaptureSmoke COMMAND BasicRHID3D12PassCaptureSmoke "${CMAKE_CURRENT_BINARY_DIR}/pass_capture"
+                "$ENV{WindowsSdkDir}bin/$ENV{WindowsSDKVersion}x64")
+        endif()
 
         # Clustered raytracing needs the preview runtime and SM 6.10 compiler the renderer ships beside BasicRHI.
         set(_basicrhi_rt_tools "${CMAKE_CURRENT_SOURCE_DIR}/../BasicRenderer")
