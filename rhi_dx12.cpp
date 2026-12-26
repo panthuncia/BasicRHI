@@ -13585,18 +13585,32 @@ namespace rhi {
 			return caps;
 		}
 
+		// Whether the monitor that holds the window is in HDR mode now (Windows HDR on). A factory keeps the outputs as they were when it
+		// was made, and a swapchain's GetContainingOutput answers from its factory, so a change since then needs a new factory.
+		static bool Dx12WindowOutputIsHdr10(HWND window) noexcept {
+			const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+			ComPtr<IDXGIFactory1> factory;
+			if (!monitor || FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return false;
+			ComPtr<IDXGIAdapter1> adapter;
+			for (UINT a = 0; SUCCEEDED(factory->EnumAdapters1(a, adapter.ReleaseAndGetAddressOf())); ++a) {
+				ComPtr<IDXGIOutput> output;
+				for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(o, output.ReleaseAndGetAddressOf())); ++o) {
+					ComPtr<IDXGIOutput6> output6;
+					DXGI_OUTPUT_DESC1 desc{};
+					if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc)) && desc.Monitor == monitor)
+						return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+				}
+			}
+			return false;
+		}
+
 		static bool sc_isColorSpaceSupported(Swapchain* sc, SwapchainColorSpace colorSpace) noexcept {
 			auto* s = dx12_detail::SC(sc);
 			if (!s) return false;
 			if (colorSpace != SwapchainColorSpace::SrgbNonlinear) {
-				// HDR needs the output itself in HDR mode (Windows HDR on), not only a swapchain that accepts the colour space.
-				ComPtr<IDXGIOutput> output;
-				ComPtr<IDXGIOutput6> output6;
-				DXGI_OUTPUT_DESC1 outputDesc{};
-				if (FAILED(s->pSlProxySC->GetContainingOutput(&output)) || FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&outputDesc)) ||
-					outputDesc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-					return false;
-				}
+				// HDR needs the output itself in HDR mode, not only a swapchain that accepts the colour space.
+				HWND window = nullptr;
+				if (FAILED(s->pSlProxySC->GetHwnd(&window)) || !Dx12WindowOutputIsHdr10(window)) return false;
 			}
 			UINT support = 0;
 			return SUCCEEDED(s->pSlProxySC->CheckColorSpaceSupport(Dx12ColorSpace(colorSpace), &support)) &&
