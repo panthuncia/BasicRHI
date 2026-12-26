@@ -3328,7 +3328,7 @@ namespace rhi {
 			}
 
 			VkPipelineStageFlags stages = 0;
-			if ((bits & static_cast<uint32_t>(ResourceSyncState::Draw)) != 0) stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+			if ((bits & static_cast<uint32_t>(ResourceSyncState::Draw)) != 0) stages |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
 			if ((bits & static_cast<uint32_t>(ResourceSyncState::IndexInput)) != 0) stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
 			if ((bits & static_cast<uint32_t>(ResourceSyncState::VertexShading)) != 0) stages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
 			if ((bits & static_cast<uint32_t>(ResourceSyncState::PixelShading)) != 0) stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
