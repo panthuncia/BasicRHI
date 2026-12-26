@@ -427,7 +427,7 @@
 	}
 
 	static notes::Sink* Dx12BeginPassCapture(const CommandList& a_list, const char* a_pass) noexcept {
-		if (!a_list.IsValid() || a_list.vt != &g_clvt) return nullptr;
+		if (!a_list.IsValid() || memcheck::BackendTable(a_list.vt) != &g_clvt) return nullptr;
 		auto* list = dx12_detail::CL(&a_list);
 		if (!list || !list->dev || !list->dev->capture.enabled.load(std::memory_order_relaxed)) return nullptr;
 		if (list->bundle || list->type == D3D12_COMMAND_LIST_TYPE_COPY || !list->open) {
@@ -533,14 +533,14 @@
 			auto files = std::make_shared<std::vector<File>>();
 			manifest = Manifest(*files);
 			spdlog::info("DX12 pass capture: '{}' took {:.0f} ms: {} buffers, {} textures, {} views, {:.0f} MiB, {} errors; writing {}", pass.name, ms, buffers.size(),
-				textures.size(), views.size(), double(taken) / 1048576.0, errors.size(), folder.string());
+				textures.size(), views.size(), double(taken) / 1048576.0, errors.size(), detail::PathText(folder));
 			for (const auto& error : errors) spdlog::warn("DX12 pass capture: '{}': {}", pass.name, error);
 			std::error_code ignored;
 			std::filesystem::create_directories(folder / "res", ignored);
 			std::filesystem::create_directories(folder / "shaders", ignored);
 			for (const auto& [name, code] : shaders) {
 				Write(folder / name, code.data(), code.size());
-				if (request.shader) request.shader(code.data(), code.size(), (folder / name).string().c_str());
+				if (request.shader) request.shader(code.data(), code.size(), detail::PathText(folder / name).c_str());
 			}
 			// The contents can be gigabytes: written beside the game's frames. The manifest comes last, so a folder with one is whole.
 			auto& writing = dev.capture.writing;
@@ -551,7 +551,7 @@
 				for (const auto& file : *files) good &= Write(folder / file.name, file.bytes->data(), file.bytes->size());
 				good &= Write(folder / "manifest.json", manifest.data(), manifest.size());
 				if (good) spdlog::info("DX12 pass capture: '{}' written", name);
-				else spdlog::error("DX12 pass capture: '{}' could not be written to {}", name, folder.string());
+				else spdlog::error("DX12 pass capture: '{}' could not be written to {}", name, detail::PathText(folder));
 				writing.fetch_sub(1, std::memory_order_acq_rel);
 			}).detach();
 		}

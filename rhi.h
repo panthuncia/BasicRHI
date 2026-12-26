@@ -770,6 +770,9 @@ namespace rhi {
 	// The command list sets it whenever PushConstants writes either dword of a non-zero address, and again after BindLayout and
 	// after an ExecuteIndirect whose signature sets it (IndirectArgKind::ConstantBuffer). An address must be a multiple of 256,
 	// and the data must stay unchanged from the time it is set until the draws that read it are done.
+	// How an indirect command changes a PushAddress buffer differs. D3D12: with an IndirectArgKind::ConstantBuffer argument;
+	// CreateCommandSignature fails with InvalidArgument when a Constant argument covers a dword of the address. Vulkan: with a
+	// Constant argument over the address; a ConstantBuffer argument is Unsupported.
 	enum class LayoutRangeSource : uint32_t {
 		HeapSlot,         // binding b reads descriptor heap slot b
 		IndirectIndex,    // binding (binding + i) reads the heap slot whose index (uint32) is at record + recordOffset + 4 * i;
@@ -814,11 +817,13 @@ namespace rhi {
 	};
 
 	struct StaticSamplerDesc {
+		// A border colour of BorderPreset::Custom must equal one of the other presets when an address mode is Border: CreatePipelineLayout
+		// fails with Unsupported otherwise.
 		SamplerDesc sampler;
 		ShaderStage visibility = ShaderStage::All;
 		uint32_t set = 0;            // DX12 RegisterSpace / Vulkan set index
 		uint32_t binding = 0;        // DX12 ShaderRegister / Vulkan binding
-		uint32_t arrayCount = 1;
+		uint32_t arrayCount = 1;     // the sampler at `arrayCount` elements: DX12 registers from ShaderRegister on / the Vulkan binding's array
 	};
 
 	enum PipelineLayoutFlags : uint32_t { PF_None = 0, PF_AllowInputAssembler = 1 << 0 }; // only for graphics pipelines
@@ -2144,7 +2149,9 @@ namespace rhi {
 		StoreOp storeOp = StoreOp::Store;
 		ClearValue clear{};
 		ResourceHandle resource{};  // Required for LoadOp::DontCare (DiscardResource)
-		int8_t mipSlice = -1; // Required for LoadOp::DontCare when discarding a specific mip level of a texture
+		// For LoadOp::DontCare: the mip level of `rtv`, of which the view's array slices are discarded. -1 discards the whole texture, so
+		// only a view of a single-subresource texture, or a first use of all of it, may leave it.
+		int8_t mipSlice = -1;
 	};
 
 	struct DepthAttachment {
@@ -2883,6 +2890,7 @@ namespace rhi {
 		constexpr void Reset() noexcept { impl = nullptr; vt = nullptr; }
 		const TimelineHandle& GetHandle() const noexcept { return handle; }
 		uint64_t GetCompletedValue() noexcept { return vt->getCompletedValue(this); }
+		// WaitTimeout past timeout_ms, InvalidArgument for a destroyed timeline, a device error when the device was lost.
 		Result HostWait(const uint64_t p, uint32_t timeout_ms = UINT32_MAX) noexcept { return vt->hostWait(this, p, timeout_ms); }
 		void SetName(const char* n) noexcept { vt->setName(this, n); }
 		/** @brief Signals the value from the CPU. Values must rise. Unsupported (older backend) when hostSignal is null. */
@@ -2944,7 +2952,12 @@ namespace rhi {
 		}
 		constexpr bool IsValid() const noexcept { return static_cast<bool>(*this); }
 		constexpr void Reset() noexcept { impl = nullptr; vt = nullptr; }
+		// Every wait and signal names a live timeline and a value other than 0 and UINT64_MAX, and a signal's value is above every value
+		// submitted for its timeline before (on any queue, or by the host), earlier signals of the same call included. Otherwise
+		// InvalidArgument, with no list run and nothing waited on or signalled. Vulkan does not check that the value rises on a timeline
+		// opened from a D3D12 fence, which D3D12 signals too.
 		Result Submit(Span<CommandList> lists, const SubmitDesc& s = {}) noexcept;
+		// The value under the same rule.
 		Result Signal(const TimelinePoint& p) noexcept;
 		Result Wait(const TimelinePoint& p) noexcept;
 		void CheckDebugMessages() noexcept;
@@ -3518,6 +3531,8 @@ namespace rhi {
 		Format(*format)(Swapchain*) noexcept = nullptr;
 		// abi_version 6.
 		Result(*resizeBuffersAfterFrames)(Swapchain*, uint32_t bufferCount, uint32_t w, uint32_t h, Format newFormat, uint32_t flags) noexcept = nullptr;
+		// abi_version 7.
+		Result(*imageStatus)(Swapchain*) noexcept = nullptr;
 	};
 
 	class Swapchain {
@@ -3537,15 +3552,23 @@ namespace rhi {
 		/** @brief The image the next Present shows. Vulkan: the first read after a Present waits for the next image's acquire
 		 * (PresentSyncDesc). Read it on the thread that presents. */
 		inline uint32_t CurrentImageIndex() noexcept;
+		/** @brief Ok when CurrentImageIndex names an image work may use. Otherwise why there is none (Vulkan: the last acquire
+		 * failed): record nothing that touches an image, and call Present, which makes the swapchain again when it can. It
+		 * waits as CurrentImageIndex does. D3D12: always Ok. */
+		Result ImageStatus() noexcept { return vt->abi_version >= 7 && vt->imageStatus ? vt->imageStatus(this) : Result::Ok; }
 		//inline ViewHandle RTV(uint32_t i) noexcept;
 		inline ResourceHandle Image(uint32_t i) noexcept;
 		/**
 		 * @brief Presents the current image and acquires the next one. Frame pacing differs by backend. Vulkan: Present
 		 * blocks until no more than SetMaximumFrameLatency presented frames are unfinished on the GPU. D3D12: Present does
 		 * not block for latency; pace with WaitForFrameLatency (or FrameLatencyWaitableObject) before each frame.
+		 * PresentOccluded: the window shows nothing (minimized), so nothing was shown and nothing paces the caller. It is no
+		 * failure. Present again once the window has a client area.
 		 */
 		inline Result Present(bool vsync) noexcept;
 		inline Result Present(bool vsync, const PresentSyncDesc& sync) noexcept;
+		/// Vulkan: PresentOccluded, with the images as they were, while the window has no client area (minimized): images can only
+		/// have the window's size. Ask again once it has one. SetColorSpace and ResizeBuffersAfterFrames do the same.
 		inline Result ResizeBuffers(uint32_t bufferCount, uint32_t w, uint32_t h, Format newFmt, uint32_t flags) noexcept {
 			return vt->resizeBuffers ? vt->resizeBuffers(this, bufferCount, w, h, newFmt, flags) : Result::Unsupported;
 		}
@@ -4052,8 +4075,10 @@ namespace rhi {
 		CopyableFootprintsInfo GetCopyableFootprints(const FootprintRangeDesc& r, CopyableFootprint* out, uint32_t outCap) noexcept {
 			return vt->getCopyableFootprints(this, r, out, outCap);
 		}
-		void GetResourceAllocationInfo(const ResourceDesc* resourceDescriptions, uint32_t numResourceDescriptions, ResourceAllocationInfo* outAllocationInfo) const noexcept {
-			vt->getResourceAllocationInfo(this, resourceDescriptions, numResourceDescriptions, outAllocationInfo);
+		/** @brief The memory each resource takes. A block-compressed texture written through an uncompressed view needs its
+		 * castableFormats in the description. On failure every size is UINT64_MAX: plan nothing with it. */
+		Result GetResourceAllocationInfo(const ResourceDesc* resourceDescriptions, uint32_t numResourceDescriptions, ResourceAllocationInfo* outAllocationInfo) const noexcept {
+			return vt->getResourceAllocationInfo(this, resourceDescriptions, numResourceDescriptions, outAllocationInfo);
 		}
 		Result QueryFeatureInfo(FeatureInfoHeader* chain) const noexcept { return vt->queryFeatureInfo(this, chain); }
 		// What command recording holds now (CommandMemoryFeatureInfo): lists, allocators and their scratch pages. Zero where

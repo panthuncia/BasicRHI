@@ -265,7 +265,7 @@ namespace {
 		const rhi::Result present = sc.Present(vsync, sync);
 		c.queue.CheckDebugMessages();
 		PumpMessages();
-		return present == rhi::Result::Ok || present == rhi::Result::ModeChanged || Ok(present, "Swapchain::Present");
+		return rhi::IsOk(present) || present == rhi::Result::ModeChanged || Ok(present, "Swapchain::Present");
 	}
 
 	bool RenderFrames(Context& c, bool vsync, uint32_t count) {

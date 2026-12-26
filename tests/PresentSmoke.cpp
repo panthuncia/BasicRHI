@@ -123,7 +123,7 @@ namespace {
 		c.queue.CheckDebugMessages();
 		PumpMessages();
 		// ModeChanged: the swapchain was rebuilt (a vsync switch without in-place mode changes, or a suboptimal surface).
-		return present == rhi::Result::Ok || present == rhi::Result::ModeChanged || Ok(present, "Swapchain::Present");
+		return rhi::IsOk(present) || present == rhi::Result::ModeChanged || Ok(present, "Swapchain::Present");
 	}
 
 	bool RunPhase(Context& c, const char* name, bool vsync, uint32_t frameCount, float r, float g, float b) {

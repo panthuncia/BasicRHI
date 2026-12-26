@@ -936,8 +936,9 @@ namespace rhi::ma
     // Creates an allocator instance using the provided configuration.
     rhi::Result CreateAllocator(const AllocatorDesc* desc, Allocator** outAllocator) noexcept;
 
-    // Creates a standalone virtual allocator block (no GPU memory). Implemented in shared module.
-    rhi::Result CreateVirtualBlock(const VirtualBlockDesc* desc, VirtualBlock* outBlock) noexcept;
+    // Creates a standalone virtual allocator block (no GPU memory). Implemented in shared module. VirtualBlock::ReleaseThis
+    // destroys it; every allocation in it must be freed first.
+    rhi::Result CreateVirtualBlock(const VirtualBlockDesc* desc, VirtualBlock** outBlock) noexcept;
 
     // ---------------- Optional helper "C*" descriptors ----------------
 

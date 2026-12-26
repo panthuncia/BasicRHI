@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <cstddef>
@@ -3327,7 +3328,7 @@ namespace rhi {
 			}
 
 			VkPipelineStageFlags stages = 0;
-			if ((bits & static_cast<uint32_t>(ResourceSyncState::Draw)) != 0) stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+			if ((bits & static_cast<uint32_t>(ResourceSyncState::Draw)) != 0) stages |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
 			if ((bits & static_cast<uint32_t>(ResourceSyncState::IndexInput)) != 0) stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
 			if ((bits & static_cast<uint32_t>(ResourceSyncState::VertexShading)) != 0) stages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
 			if ((bits & static_cast<uint32_t>(ResourceSyncState::PixelShading)) != 0) stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
@@ -3928,7 +3929,7 @@ namespace rhi {
 			return mip + arraySlice * texture.mipLevels;
 		}
 
-		static bool VkBuildBufferImageCopy(const VulkanResource& texture, const BufferTextureCopyFootprint& footprint, VkBufferImageCopy& out) noexcept {
+		static bool VkBuildBufferImageCopy(VulkanCommandList& commandListState, const VulkanResource& texture, const BufferTextureCopyFootprint& footprint, VkBufferImageCopy& out) noexcept {
 			if (footprint.mip >= texture.mipLevels || footprint.arraySlice >= VkTextureLayerCount(texture)) {
 				return false;
 			}
@@ -3974,6 +3975,13 @@ namespace rhi {
 				out.imageExtent.height = (std::min)(out.imageExtent.height, VkMipDim(texture.height, footprint.mip) - (std::min)(footprint.y, VkMipDim(texture.height, footprint.mip)));
 			}
 			out.imageExtent.depth = footprint.footprint.depth ? footprint.footprint.depth : (texture.type == ResourceType::Texture3D ? VkMipDim(texture.depthOrLayers, footprint.mip) : 1u);
+			// bufferRowLength is in texels, so it cannot step a pitch between two texels: every row but the first would be read askew.
+			if (footprint.footprint.rowPitch % blockInfo.bytesPerBlock != 0 && (out.imageExtent.height > blockInfo.blockHeight || out.imageExtent.depth > 1u)) {
+				spdlog::error("Vulkan buffer-texture copy: row pitch {} is not a multiple of the format's {} bytes per texel (Device::GetCopyableFootprints gives one that is)",
+					footprint.footprint.rowPitch, blockInfo.bytesPerBlock);
+				VkMarkCommandListError(&commandListState, Result::InvalidArgument);
+				return false;
+			}
 			return true;
 		}
 
@@ -6895,17 +6903,20 @@ namespace rhi {
 			return ToRHI(acquired);
 		}
 
-		// Acquires the next image on this thread, host and GPU parts.
+		// Acquires the next image on this thread, host and GPU parts. Without an image, acquireError holds the failure.
 		static Result VkAcquireNextSwapchainImage(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
 			if (!impl || impl->device == VK_NULL_HANDLE || swapchain.swapchain == VK_NULL_HANDLE || swapchain.acquireSemaphores.empty()) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			const uint32_t slot = swapchain.nextAcquireSlot;
-			if (const Result slotResult = VkWaitAcquireSlot(impl, swapchain, slot); slotResult != Result::Ok) return slotResult;
+			swapchain.acquireError = VkWaitAcquireSlot(impl, swapchain, slot);
+			if (swapchain.acquireError != Result::Ok) return swapchain.acquireError;
 			uint32_t imageIndex = 0;
 			const VkResult acquired = VkAcquireImageOnHost(impl, swapchain.swapchain, swapchain.acquireSemaphores[slot], imageIndex);
-			if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return ToRHI(acquired);
-			return VkSubmitAcquiredImage(impl, swapchain, slot, imageIndex, acquired);
+			swapchain.acquireError = acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR
+				? VkSubmitAcquiredImage(impl, swapchain, slot, imageIndex, VK_SUCCESS)
+				: ToRHI(acquired);
+			return swapchain.acquireError != Result::Ok ? swapchain.acquireError : ToRHI(acquired);
 		}
 
 		// The thread a swapchain's host acquires run on (VulkanSwapchain::acquireWorker). One acquire at a time: Start hands it the
@@ -6988,7 +6999,10 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			const uint32_t slot = swapchain.nextAcquireSlot;
-			if (const Result slotResult = VkWaitAcquireSlot(impl, swapchain, slot); slotResult != Result::Ok) return slotResult;
+			if (const Result slotResult = VkWaitAcquireSlot(impl, swapchain, slot); slotResult != Result::Ok) {
+				swapchain.acquireError = slotResult;
+				return slotResult;
+			}
 			try {
 				if (!swapchain.acquireWorker) swapchain.acquireWorker = std::make_shared<VulkanAcquireWorker>(impl);
 			} catch (...) {
@@ -7014,8 +7028,8 @@ namespace rhi {
 
 		// Makes the acquire VkAcquiresAtUse put off, or waits for the one VkStartAcquire started, if any. Then submits its GPU batch
 		// on this thread, so the batch reaches the queue after the work submitted meanwhile and before the work that reads the image index. A
-		// failure stays in acquireError for the next present to return instead of presenting; currentImageIndex then keeps its
-		// last value. A suboptimal acquire has its image: the next present shows it, then reports the mode change.
+		// failure stays in acquireError, so the next present shows nothing; currentImageIndex then keeps its last value. A
+		// suboptimal acquire has its image: the next present shows it, then reports the mode change.
 		static void VkFinishAcquire(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
 			uint32_t imageIndex = 0;
 			VkResult acquired;
@@ -7175,6 +7189,18 @@ namespace rhi {
 			return imageCount;
 		}
 
+		// A minimized Win32 window's surface has the extent 0x0, and a swapchain needs a non-zero one
+		// (VUID-VkSwapchainCreateInfoKHR-imageExtent-01689).
+		static bool VkHasNoArea(const VkSurfaceCapabilitiesKHR& capabilities) noexcept {
+			return capabilities.currentExtent.width == 0 || capabilities.currentExtent.height == 0;
+		}
+
+		// Whether the surface can have no swapchain now. Asked before anything waits for the device or lets go of the old swapchain.
+		static bool VkSurfaceHasNoArea(const VulkanDevice* impl, VkSurfaceKHR surface) noexcept {
+			VkSurfaceCapabilitiesKHR capabilities{};
+			return vkGetPhysicalDeviceSurfaceCapabilitiesKHR(impl->physicalDevice, surface, &capabilities) == VK_SUCCESS && VkHasNoArea(capabilities);
+		}
+
 		static VkExtent2D VkChooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities, uint32_t width, uint32_t height) noexcept {
 			if (capabilities.currentExtent.width != UINT32_MAX) {
 				return capabilities.currentExtent;
@@ -7230,17 +7256,17 @@ namespace rhi {
 		}
 
 		// Creates the swapchain, or replaces it (resize, colour space, present mode). A replacement must find the device
-		// idle. The first creation picks the present mode from allowTearing; later ones keep swapchain.presentMode.
+		// idle. The first creation picks the present mode from allowTearing; later ones keep swapchain.presentMode. PresentOccluded,
+		// with the swapchain as it was, when the surface has no area.
 		static Result VkCreateOrResizeSwapchain(VulkanDevice* impl, VulkanSwapchain& swapchain, uint32_t width, uint32_t height, Format requestedFormat, uint32_t bufferCount, bool allowTearing) noexcept {
 			if (!impl || impl->device == VK_NULL_HANDLE || impl->physicalDevice == VK_NULL_HANDLE || swapchain.surface == VK_NULL_HANDLE || !impl->swapchainExtensionEnabled) {
 				RHI_FAIL(Result::Unsupported);
 			}
-			// An acquire the acquire thread still holds completes against the old swapchain first. Its result no longer matters:
-			// the new swapchain acquires its own first image below. One put off is not made.
-			swapchain.acquireAtUse = false;
+			// An acquire the acquire thread still holds completes against the old swapchain first. One put off is not made. The
+			// new swapchain acquires its own first image below; until then acquireError tells whether the old one, which stays
+			// when making the new one fails, has an image to present.
+			if (std::exchange(swapchain.acquireAtUse, false)) swapchain.acquireError = Result::ModeChanged;
 			VkFinishAcquire(impl, swapchain);
-			swapchain.acquireError = Result::Ok;
-			swapchain.acquireSuboptimal = false;
 			// That submits the acquire's batch, after the caller found the device idle. It waits on a semaphore the old swapchain
 			// signals, so it ends before that swapchain goes.
 			if (const Result waitResult = VkWaitSwapchainAcquireSlots(impl, swapchain); waitResult != Result::Ok) return waitResult;
@@ -7263,6 +7289,7 @@ namespace rhi {
 			if (result != VK_SUCCESS) {
 				return ToRHI(result);
 			}
+			if (VkHasNoArea(capabilities)) return Result::PresentOccluded;
 
 			std::vector<VkSurfaceFormatKHR> surfaceFormats;
 			if (const Result formatsResult = VkQuerySurfaceFormats(impl, swapchain.surface, surfaceFormats); formatsResult != Result::Ok) {
@@ -7336,6 +7363,9 @@ namespace rhi {
 				swapchain.presentWaitSemaphores = std::move(oldPresentWaitSemaphores);
 				swapchain.imageNeedsInitialLayout = std::move(oldNeedsInitialLayout);
 				swapchain.imageCount = oldImageCount;
+				// The create call retired it. It gives no more images, so the next present makes the swapchain again.
+				swapchain.retired = oldSwapchain != VK_NULL_HANDLE;
+				swapchain.acquireError = Result::ModeChanged;
 			};
 
 			VkSwapchainCreateInfoKHR createInfo{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
@@ -7351,7 +7381,7 @@ namespace rhi {
 			createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 			createInfo.presentMode = presentMode;
 			createInfo.clipped = VK_TRUE;
-			createInfo.oldSwapchain = oldSwapchain;
+			createInfo.oldSwapchain = swapchain.retired ? VK_NULL_HANDLE : oldSwapchain;
 			VkSwapchainPresentModesCreateInfoEXT presentModesInfo{ VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT };
 			if (!switchableModes.empty()) {
 				presentModesInfo.presentModeCount = static_cast<uint32_t>(switchableModes.size());
@@ -7420,6 +7450,8 @@ namespace rhi {
 				extent.width, extent.height, swapchain.imageCount, static_cast<int>(surfaceFormat.format), static_cast<int>(surfaceFormat.colorSpace),
 				static_cast<int>(presentMode), swapchain.switchablePresentModes.size(), swapchain.presentationLayer,
 				VkAcquiresAtUse(swapchain));
+			swapchain.acquireSuboptimal = false;
+			swapchain.retired = false;
 			return VkAcquireNextSwapchainImage(impl, swapchain);
 		}
 
@@ -8173,6 +8205,18 @@ namespace rhi {
 			return progress;
 		}
 
+		// Adds the queue's carried waits (VulkanQueueState::carriedWaits) to a batch's waits. A carried wait whose timeline was
+		// destroyed since is dropped: its owner waited for its work before destroying it. The queue's lock and timelinesMutex must be
+		// held. The caller clears the queue's list once its batch is submitted: one that fails leaves them to the next.
+		static void VkAppendCarriedWaits(VulkanDevice* impl, const VulkanQueueState& queueState, std::vector<VkSemaphore>& semaphores, std::vector<uint64_t>& values) noexcept {
+			for (const TimelinePoint& wait : queueState.carriedWaits) {
+				const VulkanTimeline* timeline = VkTimelineState(impl, wait.t);
+				if (!timeline || timeline->semaphore == VK_NULL_HANDLE) continue;
+				semaphores.push_back(timeline->semaphore);
+				values.push_back(wait.value);
+			}
+		}
+
 		static Result q_submit(Queue* queue, Span<CommandList> lists, const SubmitDesc& submitIn) noexcept {
 			SubmitDesc submit = submitIn;
 			ZoneScopedN("RHI.Vulkan.Submit");
@@ -8205,15 +8249,38 @@ namespace rhi {
 			}
 			for (const TimelinePoint& wait : submit.waits) {
 				const VulkanTimeline* timeline = VkTimelineState(impl, wait.t);
-				if (!timeline || timeline->semaphore == VK_NULL_HANDLE || wait.value == UINT64_MAX) {
+				if (!timeline || timeline->semaphore == VK_NULL_HANDLE || wait.value == 0 || wait.value == UINT64_MAX) {
 					if (wait.value == UINT64_MAX) {
 						spdlog::error(
 							"Vulkan queue submit rejected timeline wait on terminal value UINT64_MAX (timeline idx={}, gen={})",
 							wait.t.index,
 							wait.t.generation);
 					} else {
-						spdlog::error("Vulkan queue submit rejected a wait on a timeline this device does not own (timeline idx={}, gen={}, value={})", wait.t.index, wait.t.generation, wait.value);
+						spdlog::error("Vulkan queue submit rejected a wait on a timeline this device does not own, or for value 0 (timeline idx={}, gen={}, value={})", wait.t.index, wait.t.generation, wait.value);
 					}
+					RHI_FAIL(Result::InvalidArgument);
+				}
+			}
+			// A timeline's signals rise in submission order. One at or below an earlier one is invalid, and the driver may then never
+			// see the earlier batch complete. The values of an imported D3D12 fence are also signalled where BasicRHI does not see it.
+			for (uint32_t index = 0; index < submit.signals.size; ++index) {
+				const TimelinePoint& signal = submit.signals.data[index];
+				const VulkanTimeline* timeline = VkTimelineState(impl, signal.t);
+				if (!timeline || timeline->semaphore == VK_NULL_HANDLE || signal.value == 0 || signal.value == UINT64_MAX) {
+					spdlog::error("Vulkan queue submit rejected a signal on a timeline this device does not own, or of value 0 or UINT64_MAX (timeline idx={}, gen={}, value={})",
+						signal.t.index, signal.t.generation, signal.value);
+					RHI_FAIL(Result::InvalidArgument);
+				}
+				if (timeline->importedD3D12Fence) continue;
+				uint64_t last = timeline->lastSubmittedSignalValue;
+				for (uint32_t earlier = 0; earlier < index; ++earlier) {
+					if (VkTimelineState(impl, submit.signals.data[earlier].t) == timeline) last = (std::max)(last, submit.signals.data[earlier].value);
+				}
+				if (signal.value <= last) {
+					const auto names = submittrace::TimelineNames();
+					const auto name = names.find(signal.t.index);
+					spdlog::critical("Vulkan queue submit refused: it signals timeline t{} '{}' to {}, not above its last submitted signal {} (thread {})", signal.t.index,
+						name != names.end() ? name->second : std::string("?"), signal.value, last, GetCurrentThreadId());
 					RHI_FAIL(Result::InvalidArgument);
 				}
 			}
@@ -8343,27 +8410,7 @@ namespace rhi {
 				waitValues.push_back(wait.value);
 			}
 			for (const TimelinePoint& signal : submit.signals) {
-				VulkanTimeline* timeline = VkTimelineState(impl, signal.t);
-				if (!timeline || timeline->semaphore == VK_NULL_HANDLE || signal.value == 0 || signal.value == UINT64_MAX) {
-					if (signal.value == UINT64_MAX) {
-						spdlog::error(
-							"Vulkan queue submit rejected timeline signal to terminal value UINT64_MAX (timeline idx={}, gen={})",
-							signal.t.index,
-							signal.t.generation);
-					} else {
-						spdlog::error("Vulkan queue submit rejected a signal on a timeline this device does not own, or of value 0 (timeline idx={}, gen={}, value={})", signal.t.index, signal.t.generation, signal.value);
-					}
-					RHI_FAIL(Result::InvalidArgument);
-				}
-				// A timeline's signals rise in submission order. One at or below an earlier one is invalid; the driver may then never
-				// see the earlier batch complete (post-hang).
-				if (!timeline->importedD3D12Fence && signal.value <= timeline->lastSubmittedSignalValue) {
-					const auto names = submittrace::TimelineNames();
-					const auto name = names.find(signal.t.index);
-					spdlog::critical("Vulkan queue submit signals timeline t{} '{}' to {}, not above its last submitted signal {} (thread {})", signal.t.index,
-						name != names.end() ? name->second : std::string("?"), signal.value, timeline->lastSubmittedSignalValue, GetCurrentThreadId());
-				}
-				signalSemaphores.push_back(timeline->semaphore);
+				signalSemaphores.push_back(VkTimelineState(impl, signal.t)->semaphore);
 				signalValues.push_back(signal.value);
 			}
 			if (signalProgress) {
@@ -11184,7 +11231,15 @@ namespace rhi {
 					static_cast<unsigned long long>(countOffset), maxCommandCount, stride);
 				VkDetailedCheckpoint(commandList, marker);
 			}
-			if (signatureState->indirectLayout != VK_NULL_HANDLE) {
+			// Plain dispatches need generated commands only to read a count buffer.
+			const bool plainDispatch = signatureState->args.size() == 1 && signatureState->args[0].kind == IndirectArgKind::Dispatch;
+			const bool hasCount = countResource && countResource->buffer != VK_NULL_HANDLE;
+			if (plainDispatch && hasCount && (signatureState->indirectLayout == VK_NULL_HANDLE || countResource->deviceAddress == 0)) {
+				spdlog::error("Vulkan ExecuteIndirect: dispatches with a count buffer need device-generated commands, and a count buffer with a device address");
+				VkMarkCommandListError(commandListState, Result::Unsupported);
+				return;
+			}
+			if (signatureState->indirectLayout != VK_NULL_HANDLE && (!plainDispatch || hasCount)) {
 				VkGeneratedCommandsInfoEXT generatedInfo{};
 				// Generated commands leave push constants (push data), and with an execution set the pipeline, undefined. What
 				// BasicRHI tracks is recorded again: the push data before the next command that reads it (both models), the pipeline
@@ -11295,7 +11350,9 @@ namespace rhi {
 				}
 				break;
 			case IndirectArgKind::Dispatch:
-				vkCmdDispatchIndirect(commandListState->commandBuffer, argumentResource->buffer, argumentOffset);
+				for (uint32_t command = 0; command < maxCommandCount; ++command) {
+					vkCmdDispatchIndirect(commandListState->commandBuffer, argumentResource->buffer, argumentOffset + uint64_t(command) * stride);
+				}
 				break;
 			case IndirectArgKind::DispatchMesh:
 				if (impl && impl->meshShaderEnabled && vkCmdDrawMeshTasksIndirectEXT) {
@@ -11581,7 +11638,7 @@ namespace rhi {
 			VulkanResource* texture = VkResourceState(impl, footprint.texture);
 			VulkanResource* buffer = VkResourceState(impl, footprint.buffer);
 			VkBufferImageCopy region{};
-			if (!commandListState || !texture || !buffer || !VkBuildBufferImageCopy(*texture, footprint, region)) {
+			if (!commandListState || !texture || !buffer || !VkBuildBufferImageCopy(*commandListState, *texture, footprint, region)) {
 				return;
 			}
 			VkTapTouch(*commandListState, footprint.texture);
@@ -11598,7 +11655,7 @@ namespace rhi {
 			VulkanResource* texture = VkResourceState(impl, footprint.texture);
 			VulkanResource* buffer = VkResourceState(impl, footprint.buffer);
 			VkBufferImageCopy region{};
-			if (!commandListState || !texture || !buffer || !VkBuildBufferImageCopy(*texture, footprint, region)) {
+			if (!commandListState || !texture || !buffer || !VkBuildBufferImageCopy(*commandListState, *texture, footprint, region)) {
 				return;
 			}
 			VkTapTouch(*commandListState, footprint.buffer);
@@ -12157,6 +12214,15 @@ namespace rhi {
 			return 0;
 		}
 
+		static Result sc_imageStatus(Swapchain* swapchain) noexcept {
+			VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
+			if (!swapchainState) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			VkFinishAcquire(static_cast<VulkanDevice*>(swapchain->impl), *swapchainState);
+			return swapchainState->acquireError;
+		}
+
 		static ResourceHandle sc_img(Swapchain* swapchain, uint32_t imageIndex) noexcept {
 			if (VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
 				swapchainState && imageIndex < swapchainState->imageHandles.size()) {
@@ -12190,17 +12256,36 @@ namespace rhi {
 			return Result::Ok;
 		}
 
+		// Makes a swapchain without an acquired image again, at the surface's extent (Win32 allows no other), and returns
+		// ModeChanged; the caller re-points its images (their handles change) and resizes properly when it can. When this fails, or
+		// the window is minimized (PresentOccluded, before any wait), the next present tries again.
+		static Result VkRemakeSwapchainAtPresent(VulkanDevice* impl, VulkanSwapchain& swapchain, const char* why) noexcept {
+			swapchain.acquireError = Result::ModeChanged;
+			if (VkSurfaceHasNoArea(impl, swapchain.surface)) return Result::PresentOccluded;
+			spdlog::info("Vulkan swapchain: {}; made again at the surface's extent", why);
+			if (const Result idleResult = VkWaitDeviceIdle(impl); idleResult != Result::Ok) return idleResult;
+			swapchain.pendingFrames.clear();
+			const Result result = VkCreateOrResizeSwapchain(impl, swapchain, swapchain.width, swapchain.height, swapchain.sdrFormat,
+				swapchain.imageCount, swapchain.allowTearing);
+			return result == Result::Ok ? Result::ModeChanged : result;
+		}
+
 		static Result sc_present(Swapchain* swapchain, bool vsync, const PresentSyncDesc* sync) noexcept {
 			auto* impl = swapchain ? static_cast<VulkanDevice*>(swapchain->impl) : nullptr;
 			VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
-			if (!impl || !swapchainState || swapchainState->swapchain == VK_NULL_HANDLE) {
+			// Under a presentation layer a failed create leaves no swapchain, with ModeChanged as its acquireError: made again below.
+			if (!impl || !swapchainState || (swapchainState->swapchain == VK_NULL_HANDLE && swapchainState->acquireError != Result::ModeChanged)) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 
 			// The image this present shows: acquired when its index was read, or here when nobody read it.
+			// Without one there is nothing to present: an image that was not acquired must not be named.
 			VkFinishAcquire(impl, *swapchainState);
-			if (const Result acquireError = std::exchange(swapchainState->acquireError, Result::Ok); acquireError != Result::Ok) {
-				return acquireError;
+			if (swapchainState->acquireError == Result::ModeChanged) {
+				return VkRemakeSwapchainAtPresent(impl, *swapchainState, "out of date at acquire");
+			}
+			if (swapchainState->acquireError != Result::Ok) {
+				return swapchainState->acquireError;
 			}
 			const bool acquiredSuboptimal = std::exchange(swapchainState->acquireSuboptimal, false);
 			VkBarrierProbePoll(impl);
@@ -12269,20 +12354,27 @@ namespace rhi {
 				const uint64_t progressValue = signalQueueState->progressSubmitted + 1;
 				const VkSemaphore signalSemaphores[2] = { presentWaitSemaphore, progressTimeline ? progressTimeline->semaphore : VK_NULL_HANDLE };
 				const uint64_t signalValues[2] = { 0, progressValue };
-				const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-				// Copied out: the timeline pool can move while timelinesMutex is released below.
-				const VkSemaphore waitSemaphore = waitTimeline ? waitTimeline->semaphore : VK_NULL_HANDLE;
+				// Copied out: the timeline pool can move while timelinesMutex is released below. The queue's carried waits hold the
+				// present too, as a D3D12 queue wait does.
+				std::vector<VkSemaphore> waitSemaphores;
+				std::vector<uint64_t> waitValues;
+				if (waitTimeline) {
+					waitSemaphores.push_back(waitTimeline->semaphore);
+					waitValues.push_back(waitValue);
+				}
+				VkAppendCarriedWaits(impl, *signalQueueState, waitSemaphores, waitValues);
+				const std::vector<VkPipelineStageFlags> waitStages(waitSemaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 				const bool hasProgress = progressTimeline != nullptr;
 				VkTimelineSemaphoreSubmitInfo timelineInfo{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
-				timelineInfo.waitSemaphoreValueCount = waitTimeline ? 1u : 0u;
-				timelineInfo.pWaitSemaphoreValues = waitTimeline ? &waitValue : nullptr;
+				timelineInfo.waitSemaphoreValueCount = static_cast<uint32_t>(waitValues.size());
+				timelineInfo.pWaitSemaphoreValues = waitValues.data();
 				timelineInfo.signalSemaphoreValueCount = progressTimeline ? 2u : 1u;
 				timelineInfo.pSignalSemaphoreValues = signalValues;
 				VkSubmitInfo relayInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-				relayInfo.pNext = (waitTimeline || progressTimeline) ? &timelineInfo : nullptr;
-				relayInfo.waitSemaphoreCount = waitTimeline ? 1u : 0u;
-				relayInfo.pWaitSemaphores = waitTimeline ? &waitSemaphore : nullptr;
-				relayInfo.pWaitDstStageMask = waitTimeline ? &waitStage : nullptr;
+				relayInfo.pNext = (!waitSemaphores.empty() || progressTimeline) ? &timelineInfo : nullptr;
+				relayInfo.waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size());
+				relayInfo.pWaitSemaphores = waitSemaphores.data();
+				relayInfo.pWaitDstStageMask = waitStages.data();
 				relayInfo.signalSemaphoreCount = progressTimeline ? 2u : 1u;
 				relayInfo.pSignalSemaphores = signalSemaphores;
 
@@ -12312,6 +12404,7 @@ namespace rhi {
 				if (relayResult != VK_SUCCESS) {
 					return ToRHI(relayResult);
 				}
+				signalQueueState->carriedWaits.clear();
 				if (hasProgress) {
 					signalQueueState->progressSubmitted = progressValue;
 					if (VulkanTimeline* progress = VkTimelineState(impl, signalQueueState->progress))
@@ -12371,38 +12464,26 @@ namespace rhi {
 			}
 			if (presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
 				// The surface changed (a window resized while the caller keeps presenting at the old size): this swapchain can
-				// neither present nor acquire again, and the caller's next frame needs an acquired image. It is made again now, at
-				// the surface's extent (Win32 allows no other), and returns ModeChanged; the caller re-points its images (their
-				// handles change) and resizes properly when it can.
-				spdlog::info("Vulkan swapchain: out of date at present; made again at the surface's extent");
-				const Result idleResult = VkWaitDeviceIdle(impl);
-				if (idleResult != Result::Ok) return idleResult;
-				swapchainState->pendingFrames.clear();
-				const Result recreateResult = VkCreateOrResizeSwapchain(impl, *swapchainState, swapchainState->width, swapchainState->height,
-					swapchainState->sdrFormat, swapchainState->imageCount, swapchainState->allowTearing);
-				return recreateResult == Result::Ok ? Result::ModeChanged : recreateResult;
+				// neither present nor acquire again, and the caller's next frame needs an acquired image.
+				return VkRemakeSwapchainAtPresent(impl, *swapchainState, "out of date at present");
 			}
+			// The image is given back from here on. A return before the next acquire leaves the reason in acquireError.
 			if (presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR) {
-				return ToRHI(presentResult);
+				swapchainState->acquireError = ToRHI(presentResult);
+				return swapchainState->acquireError;
 			}
 
 			// The host-side limit on frames in flight.
 			if (const Result latencyResult = VkWaitPresentedFrames(impl, *swapchainState, swapchainState->maxFrameLatency, UINT64_MAX); latencyResult != Result::Ok) {
+				swapchainState->acquireError = latencyResult;
 				return latencyResult;
 			}
 
 			if (presentMode != swapchainState->presentMode) {
 				// No VK_EXT_swapchain_maintenance1 switch to this mode: it needs a new swapchain.
 				spdlog::info("Vulkan swapchain: vsync {} needs present mode {}; recreating the swapchain", vsync ? "on" : "off", static_cast<int>(presentMode));
-				const Result idleResult = VkWaitDeviceIdle(impl);
-				if (idleResult != Result::Ok) {
-					return idleResult;
-				}
-				swapchainState->pendingFrames.clear();
 				swapchainState->presentMode = presentMode;
-				const Result recreateResult = VkCreateOrResizeSwapchain(impl, *swapchainState, swapchainState->width, swapchainState->height,
-					swapchainState->sdrFormat, swapchainState->imageCount, swapchainState->allowTearing);
-				return recreateResult == Result::Ok ? Result::ModeChanged : recreateResult;
+				return VkRemakeSwapchainAtPresent(impl, *swapchainState, "another present mode");
 			}
 
 			// The next image's acquire waits for its first use, or runs on the acquire thread, so this thread goes on to submit the
@@ -12425,6 +12506,7 @@ namespace rhi {
 			if (!impl || !swapchainState) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
+			if (VkSurfaceHasNoArea(impl, swapchainState->surface)) return Result::PresentOccluded;
 
 			const Result idleResult = VkWaitDeviceIdle(impl);
 			if (idleResult != Result::Ok) {
@@ -12453,6 +12535,7 @@ namespace rhi {
 			if (swapchainState->presentationLayer || !impl->ownsDevice || impl->sharedQueues) {
 				return sc_resizeBuffers(swapchain, bufferCount, width, height, newFormat, flags);
 			}
+			if (VkSurfaceHasNoArea(impl, swapchainState->surface)) return Result::PresentOccluded;
 			if (const Result waitResult = VkWaitPresentedFrames(impl, *swapchainState, 0, UINT64_MAX); waitResult != Result::Ok) {
 				return waitResult;
 			}
@@ -12512,6 +12595,7 @@ namespace rhi {
 			}
 			if (colorSpace == swapchainState->colorSpace) return Result::Ok;
 			if (!sc_isColorSpaceSupported(swapchain, colorSpace)) return Result::Unsupported;
+			if (VkSurfaceHasNoArea(impl, swapchainState->surface)) return Result::PresentOccluded;
 
 			const Result idleResult = VkWaitDeviceIdle(impl);
 			if (idleResult != Result::Ok) {
@@ -13681,7 +13765,7 @@ namespace rhi {
 				{
 					std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
 					if (!file) {
-						spdlog::warn("Vulkan pipeline binaries '{}': save failed (cannot write {})", path, temporary.string());
+						spdlog::warn("Vulkan pipeline binaries '{}': save failed (cannot write {})", path, detail::PathText(temporary));
 						return Result::Failed;
 					}
 					header.placementCount = static_cast<uint32_t>(placements.size());
@@ -13724,8 +13808,8 @@ namespace rhi {
 					header.payloadHash = hash.Value().lo;
 					file.seekp(0);
 					file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+					file.close();
 					if (!file) {
-						file.close();
 						std::filesystem::remove(temporary, error);
 						spdlog::warn("Vulkan pipeline binaries '{}': save failed (write error)", path);
 						return Result::Failed;
@@ -14003,7 +14087,7 @@ namespace rhi {
 				{
 					std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
 					if (!file) {
-						spdlog::warn("Vulkan module identifiers '{}': save failed (cannot write {})", path, temporary.string());
+						spdlog::warn("Vulkan module identifiers '{}': save failed (cannot write {})", path, detail::PathText(temporary));
 						return Result::Failed;
 					}
 					header.placementCount = static_cast<uint32_t>(placements.size());
@@ -14032,8 +14116,8 @@ namespace rhi {
 					header.payloadHash = hash.Value().lo;
 					file.seekp(0);
 					file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+					file.close();
 					if (!file) {
-						file.close();
 						std::filesystem::remove(temporary, error);
 						spdlog::warn("Vulkan module identifiers '{}': save failed (write error)", path);
 						return Result::Failed;
@@ -15864,6 +15948,7 @@ namespace rhi {
 					VulkanQueueState state = *queueState;
 					state.tracyGpuContext = nullptr;
 					state.progressSubmitted = 0;
+					state.carriedWaits.clear();
 					impl->spareQueues.push_back(state);
 				}
 				impl->queues.free(handle);
@@ -15960,6 +16045,11 @@ namespace rhi {
 					VkDestroySurfaceKHRHooked(impl->instance, swapchainState.surface, nullptr);
 				}
 				out.Reset();
+				// PresentOccluded counts as success, and there is no swapchain here.
+				if (createResult == Result::PresentOccluded) {
+					spdlog::error("Vulkan swapchain: a window without a client area (minimized) can have none");
+					return Result::Failed;
+				}
 				return createResult;
 			}
 
@@ -16256,6 +16346,15 @@ namespace rhi {
 			layoutState.ranges.assign(desc.ranges.data, desc.ranges.data + desc.ranges.size);
 			layoutState.pushConstants.assign(desc.pushConstants.data, desc.pushConstants.data + desc.pushConstants.size);
 			layoutState.staticSamplers.assign(desc.staticSamplers.data, desc.staticSamplers.data + desc.staticSamplers.size);
+			for (const StaticSamplerDesc& staticSampler : layoutState.staticSamplers) {
+				const SamplerDesc& sampler = staticSampler.sampler;
+				if (sampler.borderPreset == BorderPreset::Custom && !VkCustomBorderIsExpressible(sampler)) {
+					spdlog::error("Vulkan CreatePipelineLayout: the static sampler at set {} binding {} has border color ({}, {}, {}, {}), which is none of the presets",
+						staticSampler.set, staticSampler.binding, sampler.borderColor[0], sampler.borderColor[1], sampler.borderColor[2], sampler.borderColor[3]);
+					out.Reset();
+					RHI_FAIL(Result::Unsupported);
+				}
+			}
 
 			uint32_t pushDataOffset = 0;
 			layoutState.pushConstantRanges.reserve(layoutState.pushConstants.size());
@@ -16830,10 +16929,15 @@ namespace rhi {
 			}
 
 			VkIndirectCommandsLayoutEXT indirectLayout = VK_NULL_HANDLE;
-			if (needsGeneratedCommands || desc.args.size != 1) {
-				VulkanPipelineLayout* layoutState = VkPipelineLayoutState(impl, layout);
-				const bool bufferModel = VkUniversalLayoutModel(impl);
-				if (!layoutState ||
+			VulkanPipelineLayout* layoutState = VkPipelineLayoutState(impl, layout);
+			const bool bufferModel = VkUniversalLayoutModel(impl);
+			// Vulkan has no dispatch with a count buffer, so plain dispatches get a generated-commands layout for the calls that
+			// pass one (cl_executeIndirect). Without it the signature still works for every other call.
+			const bool plainDispatch = desc.args.size == 1 && desc.args.data[0].kind == IndirectArgKind::Dispatch;
+			const bool countableDispatch = plainDispatch && impl->deviceGeneratedCommandsEnabled && impl->bufferDeviceAddressEnabled &&
+				vkCreateIndirectCommandsLayoutEXT && (!bufferModel || (layoutState && layoutState->usesDescriptorBuffer));
+			if (needsGeneratedCommands || desc.args.size != 1 || countableDispatch) {
+				if ((!layoutState && !countableDispatch) ||
 					(bufferModel && !layoutState->usesDescriptorBuffer) ||
 					!impl->deviceGeneratedCommandsEnabled ||
 					!impl->bufferDeviceAddressEnabled ||
@@ -16842,7 +16946,7 @@ namespace rhi {
 					RHI_FAIL(Result::Unsupported);
 				}
 				// Bound uniform buffers: a pushed heap slot is pass-wide, as on D3D12, so a Constant argument must not write it.
-				if (layoutState->boundUniformSetLayout != VK_NULL_HANDLE) {
+				if (layoutState && layoutState->boundUniformSetLayout != VK_NULL_HANDLE) {
 					for (const IndirectArg& arg : desc.args) {
 						if (arg.kind != IndirectArgKind::Constant) {
 							continue;
@@ -17012,7 +17116,7 @@ namespace rhi {
 				VkIndirectCommandsLayoutCreateInfoEXT layoutCreateInfo{ VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT };
 				layoutCreateInfo.pNext = nullptr;
 				layoutCreateInfo.flags = (desc.unorderedSequences ? VK_INDIRECT_COMMANDS_LAYOUT_USAGE_UNORDERED_SEQUENCES_BIT_EXT : 0) |
-					(desc.explicitPreprocess ? VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT : 0);
+					(desc.explicitPreprocess && !plainDispatch ? VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT : 0);
 				layoutCreateInfo.shaderStages = layoutShaderStages;
 				layoutCreateInfo.indirectStride = desc.byteStride;
 				layoutCreateInfo.pipelineLayout = bufferModel ? VkModelPipelineLayout(impl, *layoutState) : VK_NULL_HANDLE;
@@ -17020,8 +17124,11 @@ namespace rhi {
 				layoutCreateInfo.pTokens = tokens.data();
 				const VkResult createResult = vkCreateIndirectCommandsLayoutEXT(impl->device, &layoutCreateInfo, nullptr, &indirectLayout);
 				if (createResult != VK_SUCCESS) {
-					out.Reset();
-					return ToRHI(createResult);
+					if (!plainDispatch) {
+						out.Reset();
+						return ToRHI(createResult);
+					}
+					indirectLayout = VK_NULL_HANDLE;
 				}
 			}
 
@@ -17030,7 +17137,7 @@ namespace rhi {
 			signature.byteStride = desc.byteStride;
 			signature.indirectLayout = indirectLayout;
 			signature.pipelineSet = desc.pipelineSet;
-			signature.explicitPreprocess = desc.explicitPreprocess && indirectLayout != VK_NULL_HANDLE;
+			signature.explicitPreprocess = desc.explicitPreprocess && indirectLayout != VK_NULL_HANDLE && !plainDispatch;
 			const CommandSignatureHandle handle = impl->commandSignatures.alloc(signature);
 			CommandSignature object{ handle };
 			object.impl = impl;
@@ -19268,9 +19375,11 @@ namespace rhi {
 					const uint32_t rowSize = blockInfo.isCompressed
 						? blocksWide * blockInfo.bytesPerBlock
 						: width * blockInfo.bytesPerBlock;
-					uint32_t rowPitch = static_cast<uint32_t>(VkAlignUp(static_cast<uint64_t>(rowSize), 256));
-					rowPitch = static_cast<uint32_t>(VkAlignUp(static_cast<uint64_t>(rowPitch), blockInfo.bytesPerBlock));
-					offset = VkAlignUp(offset, 512);
+					// Whole texels, which bufferRowLength and bufferOffset count: 12-byte formats need more than the powers of two.
+					const uint32_t pitchStep = std::lcm(256u, blockInfo.bytesPerBlock);
+					const uint32_t rowPitch = (rowSize + pitchStep - 1u) / pitchStep * pitchStep;
+					const uint64_t offsetStep = std::lcm(512u, blockInfo.bytesPerBlock);
+					offset = (offset + offsetStep - 1u) / offsetStep * offsetStep;
 					out[written++] = { offset, rowPitch, width, height, depth };
 					offset += static_cast<uint64_t>(rowPitch) * rows * depth;
 				}
@@ -19279,7 +19388,7 @@ namespace rhi {
 			return { written, offset - range.baseOffset };
 		}
 
-		static Result d_getResourceAllocationInfo(const Device* device, const ResourceDesc* resources, uint32_t resourceCount, ResourceAllocationInfo* outInfos) noexcept {
+		static Result VkResourceAllocationInfo(const Device* device, const ResourceDesc* resources, uint32_t resourceCount, ResourceAllocationInfo* outInfos) noexcept {
 			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
 			if (!impl || !resources || resourceCount == 0 || !outInfos) {
 				RHI_FAIL(Result::InvalidArgument);
@@ -19342,6 +19451,11 @@ namespace rhi {
 					}
 					vkGetImageMemoryRequirements(impl->device, image, &requirements);
 					vkDestroyImage(impl->device, image, nullptr);
+					// A buffer and an image in one heap may not share a page of bufferImageGranularity bytes. Images take whole pages,
+					// so whatever a caller places next to one keeps off them.
+					const VkDeviceSize granularity = (std::max<VkDeviceSize>)(impl->physicalDeviceProperties.limits.bufferImageGranularity, 1);
+					requirements.alignment = (std::max)(requirements.alignment, granularity);
+					requirements.size = VkAlignUp(requirements.size, granularity);
 				}
 				else {
 					RHI_FAIL(Result::InvalidArgument);
@@ -19358,6 +19472,13 @@ namespace rhi {
 				runningOffset += requirements.size;
 			}
 			return Result::Ok;
+		}
+
+		// As D3D12: a query that fails gives every resource the size UINT64_MAX, also those before the one that failed.
+		static Result d_getResourceAllocationInfo(const Device* device, const ResourceDesc* resources, uint32_t resourceCount, ResourceAllocationInfo* outInfos) noexcept {
+			const Result result = VkResourceAllocationInfo(device, resources, resourceCount, outInfos);
+			if (Failed(result) && outInfos) std::fill_n(outInfos, resourceCount, ResourceAllocationInfo{ 0, 1, UINT64_MAX });
+			return result;
 		}
 
 		static Result d_setResidencyPriority(const Device* device, Span<PageableRef> objects, ResidencyPriority priority) noexcept {
@@ -19965,7 +20086,7 @@ namespace rhi {
 		&sc_present,
 		&sc_resizeBuffers,
 		&sc_setName,
-		6u,
+		7u,
 		&sc_caps,
 		&sc_isColorSpaceSupported,
 		&sc_setColorSpace,
@@ -19979,7 +20100,8 @@ namespace rhi {
 		&sc_acquirePoint,
 		&sc_extent,
 		&sc_format,
-		&sc_resizeBuffersAfterFrames
+		&sc_resizeBuffersAfterFrames,
+		&sc_imageStatus
 	};
 
 	const ResourceVTable g_vkbuf_rvt = {
@@ -23759,7 +23881,7 @@ namespace rhi {
 
 		OpaqueFdInteropCapabilities query_opaque_fd_interop(Device device) noexcept {
 			OpaqueFdInteropCapabilities caps{};
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return caps;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return caps;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			VkPhysicalDeviceIDProperties ids{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
 			VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
@@ -23781,7 +23903,7 @@ namespace rhi {
 		Result create_shared_texture(Device device, const ResourceDesc& desc, ResourcePtr& out, SharedTextureMemory& memory) noexcept {
 			out.Reset();
 			memory = {};
-			if (!device || device.vt != &g_vkdevvt || !device.impl || desc.type != ResourceType::Texture2D ||
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || desc.type != ResourceType::Texture2D ||
 				desc.heapType != HeapType::DeviceLocal || desc.texture.width == 0 || desc.texture.height == 0 ||
 				desc.texture.depthOrLayers == 0 || desc.texture.mipLevels == 0 || desc.texture.sampleCount != 1) return Result::InvalidArgument;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
@@ -23877,7 +23999,7 @@ namespace rhi {
 		Result export_shared_texture(Device device, Resource texture, ExternalHandle& out) noexcept {
 			out.Reset();
 #ifndef _WIN32
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return Result::InvalidArgument;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return Result::InvalidArgument;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			const auto getMemoryFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(impl->device, "vkGetMemoryFdKHR"));
 			if (!impl->externalMemoryFdEnabled || !getMemoryFd) return Result::Unsupported;
@@ -23899,7 +24021,7 @@ namespace rhi {
 
 		Result create_shared_semaphore(Device device, const char* debugName, VkSemaphore& out) noexcept {
 			out = VK_NULL_HANDLE;
-			if (!device || device.vt != &g_vkdevvt || !device.impl) return Result::InvalidArgument;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return Result::InvalidArgument;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			if (!impl->externalSemaphoreFdEnabled) return Result::Unsupported;
 			VkExportSemaphoreCreateInfo exportInfo{ VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO };
@@ -23915,7 +24037,7 @@ namespace rhi {
 		Result export_shared_semaphore(Device device, VkSemaphore semaphore, ExternalHandle& out) noexcept {
 			out.Reset();
 #ifndef _WIN32
-			if (!device || device.vt != &g_vkdevvt || !device.impl || semaphore == VK_NULL_HANDLE) return Result::InvalidArgument;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || semaphore == VK_NULL_HANDLE) return Result::InvalidArgument;
 			auto* impl = static_cast<VulkanDevice*>(device.impl);
 			const auto getSemaphoreFd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(vkGetDeviceProcAddr(impl->device, "vkGetSemaphoreFdKHR"));
 			if (!impl->externalSemaphoreFdEnabled || !getSemaphoreFd) return Result::Unsupported;
@@ -23934,32 +24056,51 @@ namespace rhi {
 		}
 
 		void destroy_shared_semaphore(Device device, VkSemaphore semaphore) noexcept {
-			if (!device || device.vt != &g_vkdevvt || !device.impl || semaphore == VK_NULL_HANDLE) return;
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl || semaphore == VK_NULL_HANDLE) return;
 			vkDestroySemaphore(static_cast<VulkanDevice*>(device.impl)->device, semaphore, nullptr);
 		}
 
 		static Result SubmitSemaphoreOnly(Queue queue, VkSemaphore semaphore, bool wait) noexcept {
 			auto* impl = static_cast<VulkanDevice*>(queue.impl);
 			if (!impl || impl->device == VK_NULL_HANDLE || semaphore == VK_NULL_HANDLE) return Result::InvalidArgument;
-			const VulkanQueueState* queueState = VkQueueStateForHandle(impl, queue.GetQueueHandle());
+			VulkanQueueState* queueState = VkQueueStateForHandle(impl, queue.GetQueueHandle());
 			if (!queueState || queueState->queue == VK_NULL_HANDLE) return Result::InvalidArgument;
 			const VkQueue vkQueue = queueState->queue;
 			// As q_submit: the queue's lock orders the queue.
 			const std::lock_guard submitLock(queueState->lock->mutex);
 			const VulkanDevice::SubmissionHooks* hooks = impl->submissionHooks.load(std::memory_order_acquire);
 			if (hooks && hooks->submit) return Result::Unsupported;  // The host orders its own stream.
-			const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-			VkSubmitInfo submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+			std::vector<VkSemaphore> waitSemaphores;
+			std::vector<uint64_t> waitValues;
+			{
+				const std::lock_guard timelineLock(impl->timelinesMutex);
+				VkAppendCarriedWaits(impl, *queueState, waitSemaphores, waitValues);
+			}
 			if (wait) {
-				submitInfo.waitSemaphoreCount = 1;
-				submitInfo.pWaitSemaphores = &semaphore;
-				submitInfo.pWaitDstStageMask = &stage;
-			} else {
+				waitSemaphores.push_back(semaphore);
+				waitValues.push_back(0);
+			}
+			const std::vector<VkPipelineStageFlags> stages(waitSemaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+			// The values cover the binary semaphore too (its value is ignored).
+			const uint64_t signalValue = 0;
+			VkTimelineSemaphoreSubmitInfo timelineInfo{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+			timelineInfo.waitSemaphoreValueCount = static_cast<uint32_t>(waitValues.size());
+			timelineInfo.pWaitSemaphoreValues = waitValues.data();
+			VkSubmitInfo submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+			submitInfo.pNext = impl->timelineSemaphoreEnabled ? &timelineInfo : nullptr;
+			submitInfo.waitSemaphoreCount = static_cast<uint32_t>(waitSemaphores.size());
+			submitInfo.pWaitSemaphores = waitSemaphores.data();
+			submitInfo.pWaitDstStageMask = stages.data();
+			if (!wait) {
+				timelineInfo.signalSemaphoreValueCount = 1;
+				timelineInfo.pSignalSemaphoreValues = &signalValue;
 				submitInfo.signalSemaphoreCount = 1;
 				submitInfo.pSignalSemaphores = &semaphore;
 			}
 			const VkQueueAccessGuard queueAccess(impl, vkQueue);
-			return ToRHI(VkCheckDeviceLost(impl, vkQueueSubmit(vkQueue, 1, &submitInfo, VK_NULL_HANDLE), "a shared semaphore's submission"));
+			const Result result = ToRHI(VkCheckDeviceLost(impl, vkQueueSubmit(vkQueue, 1, &submitInfo, VK_NULL_HANDLE), "a shared semaphore's submission"));
+			if (result == Result::Ok) queueState->carriedWaits.clear();
+			return result;
 		}
 
 		Result queue_wait_semaphore(Queue queue, VkSemaphore semaphore) noexcept { return SubmitSemaphoreOnly(queue, semaphore, true); }

@@ -183,6 +183,12 @@ namespace rhi::detail {
 		return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8Path)));
 	}
 
+	/** @brief A path as UTF-8 text for messages: path::string() throws on Windows for a name the ANSI code page does not hold. */
+	inline std::string PathText(const std::filesystem::path& path) {
+		const std::u8string text = path.u8string();
+		return std::string(text.begin(), text.end());
+	}
+
 	/**
 	 * @brief Reads a cache file into `payload`. Returns Empty when there is no file, Stale when it is for another device
 	 * or driver, Corrupt when it is damaged, and Loaded with the payload otherwise. `payloadHash`, when given, receives the
@@ -254,6 +260,7 @@ namespace rhi::detail {
 				header.payloadHash = PipelineCachePayloadHash(payload, payloadBytes);
 				file.write(reinterpret_cast<const char*>(&header), sizeof(header));
 				file.write(static_cast<const char*>(payload), static_cast<std::streamsize>(payloadBytes));
+				file.close();  // The last bytes are written here: a full disk shows only now.
 				if (!file) {
 					return Result::Failed;
 				}
