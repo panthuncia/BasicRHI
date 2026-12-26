@@ -651,7 +651,7 @@ public:
 		std::error_code error;
 		std::filesystem::create_directories(config.dumpDir, error);
 		findingsFile.open(std::filesystem::path(config.dumpDir) / "findings.jsonl", std::ios::out | std::ios::trunc);
-		if (!findingsFile) spdlog::warn("[MEMCHECK] cannot write {}", (std::filesystem::path(config.dumpDir) / "findings.jsonl").string());
+		if (!findingsFile) spdlog::warn("[MEMCHECK] cannot write findings.jsonl in {}", config.dumpDir);
 	}
 
 	void Report(const Finding& finding) {

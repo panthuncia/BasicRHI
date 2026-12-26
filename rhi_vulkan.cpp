@@ -7183,6 +7183,18 @@ namespace rhi {
 			return imageCount;
 		}
 
+		// A minimized Win32 window's surface has the extent 0x0, and a swapchain needs a non-zero one
+		// (VUID-VkSwapchainCreateInfoKHR-imageExtent-01689).
+		static bool VkHasNoArea(const VkSurfaceCapabilitiesKHR& capabilities) noexcept {
+			return capabilities.currentExtent.width == 0 || capabilities.currentExtent.height == 0;
+		}
+
+		// Whether the surface can have no swapchain now. Asked before anything waits for the device or lets go of the old swapchain.
+		static bool VkSurfaceHasNoArea(const VulkanDevice* impl, VkSurfaceKHR surface) noexcept {
+			VkSurfaceCapabilitiesKHR capabilities{};
+			return vkGetPhysicalDeviceSurfaceCapabilitiesKHR(impl->physicalDevice, surface, &capabilities) == VK_SUCCESS && VkHasNoArea(capabilities);
+		}
+
 		static VkExtent2D VkChooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities, uint32_t width, uint32_t height) noexcept {
 			if (capabilities.currentExtent.width != UINT32_MAX) {
 				return capabilities.currentExtent;
@@ -7238,7 +7250,8 @@ namespace rhi {
 		}
 
 		// Creates the swapchain, or replaces it (resize, colour space, present mode). A replacement must find the device
-		// idle. The first creation picks the present mode from allowTearing; later ones keep swapchain.presentMode.
+		// idle. The first creation picks the present mode from allowTearing; later ones keep swapchain.presentMode. PresentOccluded,
+		// with the swapchain as it was, when the surface has no area.
 		static Result VkCreateOrResizeSwapchain(VulkanDevice* impl, VulkanSwapchain& swapchain, uint32_t width, uint32_t height, Format requestedFormat, uint32_t bufferCount, bool allowTearing) noexcept {
 			if (!impl || impl->device == VK_NULL_HANDLE || impl->physicalDevice == VK_NULL_HANDLE || swapchain.surface == VK_NULL_HANDLE || !impl->swapchainExtensionEnabled) {
 				RHI_FAIL(Result::Unsupported);
@@ -7270,6 +7283,7 @@ namespace rhi {
 			if (result != VK_SUCCESS) {
 				return ToRHI(result);
 			}
+			if (VkHasNoArea(capabilities)) return Result::PresentOccluded;
 
 			std::vector<VkSurfaceFormatKHR> surfaceFormats;
 			if (const Result formatsResult = VkQuerySurfaceFormats(impl, swapchain.surface, surfaceFormats); formatsResult != Result::Ok) {
@@ -7343,6 +7357,9 @@ namespace rhi {
 				swapchain.presentWaitSemaphores = std::move(oldPresentWaitSemaphores);
 				swapchain.imageNeedsInitialLayout = std::move(oldNeedsInitialLayout);
 				swapchain.imageCount = oldImageCount;
+				// The create call retired it. It gives no more images, so the next present makes the swapchain again.
+				swapchain.retired = oldSwapchain != VK_NULL_HANDLE;
+				swapchain.acquireError = Result::ModeChanged;
 			};
 
 			VkSwapchainCreateInfoKHR createInfo{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
@@ -7358,7 +7375,7 @@ namespace rhi {
 			createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 			createInfo.presentMode = presentMode;
 			createInfo.clipped = VK_TRUE;
-			createInfo.oldSwapchain = oldSwapchain;
+			createInfo.oldSwapchain = swapchain.retired ? VK_NULL_HANDLE : oldSwapchain;
 			VkSwapchainPresentModesCreateInfoEXT presentModesInfo{ VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT };
 			if (!switchableModes.empty()) {
 				presentModesInfo.presentModeCount = static_cast<uint32_t>(switchableModes.size());
@@ -7428,6 +7445,7 @@ namespace rhi {
 				static_cast<int>(presentMode), swapchain.switchablePresentModes.size(), swapchain.presentationLayer,
 				VkAcquiresAtUse(swapchain));
 			swapchain.acquireSuboptimal = false;
+			swapchain.retired = false;
 			return VkAcquireNextSwapchainImage(impl, swapchain);
 		}
 
@@ -12190,6 +12208,15 @@ namespace rhi {
 			return 0;
 		}
 
+		static Result sc_imageStatus(Swapchain* swapchain) noexcept {
+			VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
+			if (!swapchainState) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			VkFinishAcquire(static_cast<VulkanDevice*>(swapchain->impl), *swapchainState);
+			return swapchainState->acquireError;
+		}
+
 		static ResourceHandle sc_img(Swapchain* swapchain, uint32_t imageIndex) noexcept {
 			if (VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
 				swapchainState && imageIndex < swapchainState->imageHandles.size()) {
@@ -12224,10 +12251,12 @@ namespace rhi {
 		}
 
 		// Makes a swapchain without an acquired image again, at the surface's extent (Win32 allows no other), and returns
-		// ModeChanged; the caller re-points its images (their handles change) and resizes properly when it can. When this fails,
-		// the next present tries again.
-		static Result VkRemakeSwapchainAtPresent(VulkanDevice* impl, VulkanSwapchain& swapchain) noexcept {
+		// ModeChanged; the caller re-points its images (their handles change) and resizes properly when it can. When this fails, or
+		// the window is minimized (PresentOccluded, before any wait), the next present tries again.
+		static Result VkRemakeSwapchainAtPresent(VulkanDevice* impl, VulkanSwapchain& swapchain, const char* why) noexcept {
 			swapchain.acquireError = Result::ModeChanged;
+			if (VkSurfaceHasNoArea(impl, swapchain.surface)) return Result::PresentOccluded;
+			spdlog::info("Vulkan swapchain: {}; made again at the surface's extent", why);
 			if (const Result idleResult = VkWaitDeviceIdle(impl); idleResult != Result::Ok) return idleResult;
 			swapchain.pendingFrames.clear();
 			const Result result = VkCreateOrResizeSwapchain(impl, swapchain, swapchain.width, swapchain.height, swapchain.sdrFormat,
@@ -12238,7 +12267,8 @@ namespace rhi {
 		static Result sc_present(Swapchain* swapchain, bool vsync, const PresentSyncDesc* sync) noexcept {
 			auto* impl = swapchain ? static_cast<VulkanDevice*>(swapchain->impl) : nullptr;
 			VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
-			if (!impl || !swapchainState || swapchainState->swapchain == VK_NULL_HANDLE) {
+			// Under a presentation layer a failed create leaves no swapchain, with ModeChanged as its acquireError: made again below.
+			if (!impl || !swapchainState || (swapchainState->swapchain == VK_NULL_HANDLE && swapchainState->acquireError != Result::ModeChanged)) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 
@@ -12246,8 +12276,7 @@ namespace rhi {
 			// Without one there is nothing to present: an image that was not acquired must not be named.
 			VkFinishAcquire(impl, *swapchainState);
 			if (swapchainState->acquireError == Result::ModeChanged) {
-				spdlog::info("Vulkan swapchain: out of date at acquire; made again at the surface's extent");
-				return VkRemakeSwapchainAtPresent(impl, *swapchainState);
+				return VkRemakeSwapchainAtPresent(impl, *swapchainState, "out of date at acquire");
 			}
 			if (swapchainState->acquireError != Result::Ok) {
 				return swapchainState->acquireError;
@@ -12430,8 +12459,7 @@ namespace rhi {
 			if (presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
 				// The surface changed (a window resized while the caller keeps presenting at the old size): this swapchain can
 				// neither present nor acquire again, and the caller's next frame needs an acquired image.
-				spdlog::info("Vulkan swapchain: out of date at present; made again at the surface's extent");
-				return VkRemakeSwapchainAtPresent(impl, *swapchainState);
+				return VkRemakeSwapchainAtPresent(impl, *swapchainState, "out of date at present");
 			}
 			// The image is given back from here on. A return before the next acquire leaves the reason in acquireError.
 			if (presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR) {
@@ -12449,7 +12477,7 @@ namespace rhi {
 				// No VK_EXT_swapchain_maintenance1 switch to this mode: it needs a new swapchain.
 				spdlog::info("Vulkan swapchain: vsync {} needs present mode {}; recreating the swapchain", vsync ? "on" : "off", static_cast<int>(presentMode));
 				swapchainState->presentMode = presentMode;
-				return VkRemakeSwapchainAtPresent(impl, *swapchainState);
+				return VkRemakeSwapchainAtPresent(impl, *swapchainState, "another present mode");
 			}
 
 			// The next image's acquire waits for its first use, or runs on the acquire thread, so this thread goes on to submit the
@@ -12472,6 +12500,7 @@ namespace rhi {
 			if (!impl || !swapchainState) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
+			if (VkSurfaceHasNoArea(impl, swapchainState->surface)) return Result::PresentOccluded;
 
 			const Result idleResult = VkWaitDeviceIdle(impl);
 			if (idleResult != Result::Ok) {
@@ -12500,6 +12529,7 @@ namespace rhi {
 			if (swapchainState->presentationLayer || !impl->ownsDevice || impl->sharedQueues) {
 				return sc_resizeBuffers(swapchain, bufferCount, width, height, newFormat, flags);
 			}
+			if (VkSurfaceHasNoArea(impl, swapchainState->surface)) return Result::PresentOccluded;
 			if (const Result waitResult = VkWaitPresentedFrames(impl, *swapchainState, 0, UINT64_MAX); waitResult != Result::Ok) {
 				return waitResult;
 			}
@@ -12559,6 +12589,7 @@ namespace rhi {
 			}
 			if (colorSpace == swapchainState->colorSpace) return Result::Ok;
 			if (!sc_isColorSpaceSupported(swapchain, colorSpace)) return Result::Unsupported;
+			if (VkSurfaceHasNoArea(impl, swapchainState->surface)) return Result::PresentOccluded;
 
 			const Result idleResult = VkWaitDeviceIdle(impl);
 			if (idleResult != Result::Ok) {
@@ -13728,7 +13759,7 @@ namespace rhi {
 				{
 					std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
 					if (!file) {
-						spdlog::warn("Vulkan pipeline binaries '{}': save failed (cannot write {})", path, temporary.string());
+						spdlog::warn("Vulkan pipeline binaries '{}': save failed (cannot write {})", path, detail::PathText(temporary));
 						return Result::Failed;
 					}
 					header.placementCount = static_cast<uint32_t>(placements.size());
@@ -13771,8 +13802,8 @@ namespace rhi {
 					header.payloadHash = hash.Value().lo;
 					file.seekp(0);
 					file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+					file.close();
 					if (!file) {
-						file.close();
 						std::filesystem::remove(temporary, error);
 						spdlog::warn("Vulkan pipeline binaries '{}': save failed (write error)", path);
 						return Result::Failed;
@@ -14050,7 +14081,7 @@ namespace rhi {
 				{
 					std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
 					if (!file) {
-						spdlog::warn("Vulkan module identifiers '{}': save failed (cannot write {})", path, temporary.string());
+						spdlog::warn("Vulkan module identifiers '{}': save failed (cannot write {})", path, detail::PathText(temporary));
 						return Result::Failed;
 					}
 					header.placementCount = static_cast<uint32_t>(placements.size());
@@ -14079,8 +14110,8 @@ namespace rhi {
 					header.payloadHash = hash.Value().lo;
 					file.seekp(0);
 					file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+					file.close();
 					if (!file) {
-						file.close();
 						std::filesystem::remove(temporary, error);
 						spdlog::warn("Vulkan module identifiers '{}': save failed (write error)", path);
 						return Result::Failed;
@@ -16008,6 +16039,11 @@ namespace rhi {
 					VkDestroySurfaceKHRHooked(impl->instance, swapchainState.surface, nullptr);
 				}
 				out.Reset();
+				// PresentOccluded counts as success, and there is no swapchain here.
+				if (createResult == Result::PresentOccluded) {
+					spdlog::error("Vulkan swapchain: a window without a client area (minimized) can have none");
+					return Result::Failed;
+				}
 				return createResult;
 			}
 
@@ -19346,14 +19382,11 @@ namespace rhi {
 			return { written, offset - range.baseOffset };
 		}
 
-		static Result d_getResourceAllocationInfo(const Device* device, const ResourceDesc* resources, uint32_t resourceCount, ResourceAllocationInfo* outInfos) noexcept {
+		static Result VkResourceAllocationInfo(const Device* device, const ResourceDesc* resources, uint32_t resourceCount, ResourceAllocationInfo* outInfos) noexcept {
 			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
 			if (!impl || !resources || resourceCount == 0 || !outInfos) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
-
-			// As D3D12: a query that fails gives every resource the size UINT64_MAX.
-			std::fill_n(outInfos, resourceCount, ResourceAllocationInfo{ 0, 1, UINT64_MAX });
 
 			uint64_t runningOffset = 0;
 			for (uint32_t index = 0; index < resourceCount; ++index) {
@@ -19433,6 +19466,13 @@ namespace rhi {
 				runningOffset += requirements.size;
 			}
 			return Result::Ok;
+		}
+
+		// As D3D12: a query that fails gives every resource the size UINT64_MAX, also those before the one that failed.
+		static Result d_getResourceAllocationInfo(const Device* device, const ResourceDesc* resources, uint32_t resourceCount, ResourceAllocationInfo* outInfos) noexcept {
+			const Result result = VkResourceAllocationInfo(device, resources, resourceCount, outInfos);
+			if (Failed(result) && outInfos) std::fill_n(outInfos, resourceCount, ResourceAllocationInfo{ 0, 1, UINT64_MAX });
+			return result;
 		}
 
 		static Result d_setResidencyPriority(const Device* device, Span<PageableRef> objects, ResidencyPriority priority) noexcept {
@@ -20040,7 +20080,7 @@ namespace rhi {
 		&sc_present,
 		&sc_resizeBuffers,
 		&sc_setName,
-		6u,
+		7u,
 		&sc_caps,
 		&sc_isColorSpaceSupported,
 		&sc_setColorSpace,
@@ -20054,7 +20094,8 @@ namespace rhi {
 		&sc_acquirePoint,
 		&sc_extent,
 		&sc_format,
-		&sc_resizeBuffersAfterFrames
+		&sc_resizeBuffersAfterFrames,
+		&sc_imageStatus
 	};
 
 	const ResourceVTable g_vkbuf_rvt = {

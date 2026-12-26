@@ -69,8 +69,7 @@
 			placement.size = R->placedSize;
 			// Only a placed texture's size matters to the checks, and asking the driver for it is slow.
 			if (!placement.size && placement.space) {
-				const D3D12_RESOURCE_DESC desc = R->res->GetDesc();
-				placement.size = impl->pNativeDevice->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+				placement.size = Dx12TextureBytes(impl->pNativeDevice.Get(), R->res.Get(), R->castableFormats);
 			}
 		}
 		R->tapped = true;

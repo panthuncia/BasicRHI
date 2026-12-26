@@ -3530,6 +3530,8 @@ namespace rhi {
 		Format(*format)(Swapchain*) noexcept = nullptr;
 		// abi_version 6.
 		Result(*resizeBuffersAfterFrames)(Swapchain*, uint32_t bufferCount, uint32_t w, uint32_t h, Format newFormat, uint32_t flags) noexcept = nullptr;
+		// abi_version 7.
+		Result(*imageStatus)(Swapchain*) noexcept = nullptr;
 	};
 
 	class Swapchain {
@@ -3549,15 +3551,23 @@ namespace rhi {
 		/** @brief The image the next Present shows. Vulkan: the first read after a Present waits for the next image's acquire
 		 * (PresentSyncDesc). Read it on the thread that presents. */
 		inline uint32_t CurrentImageIndex() noexcept;
+		/** @brief Ok when CurrentImageIndex names an image work may use. Otherwise why there is none (Vulkan: the last acquire
+		 * failed): record nothing that touches an image, and call Present, which makes the swapchain again when it can. It
+		 * waits as CurrentImageIndex does. D3D12: always Ok. */
+		Result ImageStatus() noexcept { return vt->abi_version >= 7 && vt->imageStatus ? vt->imageStatus(this) : Result::Ok; }
 		//inline ViewHandle RTV(uint32_t i) noexcept;
 		inline ResourceHandle Image(uint32_t i) noexcept;
 		/**
 		 * @brief Presents the current image and acquires the next one. Frame pacing differs by backend. Vulkan: Present
 		 * blocks until no more than SetMaximumFrameLatency presented frames are unfinished on the GPU. D3D12: Present does
 		 * not block for latency; pace with WaitForFrameLatency (or FrameLatencyWaitableObject) before each frame.
+		 * PresentOccluded: the window shows nothing (minimized), so nothing was shown and nothing paces the caller. It is no
+		 * failure. Present again once the window has a client area.
 		 */
 		inline Result Present(bool vsync) noexcept;
 		inline Result Present(bool vsync, const PresentSyncDesc& sync) noexcept;
+		/// Vulkan: PresentOccluded, with the images as they were, while the window has no client area (minimized): images can only
+		/// have the window's size. Ask again once it has one. SetColorSpace and ResizeBuffersAfterFrames do the same.
 		inline Result ResizeBuffers(uint32_t bufferCount, uint32_t w, uint32_t h, Format newFmt, uint32_t flags) noexcept {
 			return vt->resizeBuffers ? vt->resizeBuffers(this, bufferCount, w, h, newFmt, flags) : Result::Unsupported;
 		}
@@ -4064,8 +4074,10 @@ namespace rhi {
 		CopyableFootprintsInfo GetCopyableFootprints(const FootprintRangeDesc& r, CopyableFootprint* out, uint32_t outCap) noexcept {
 			return vt->getCopyableFootprints(this, r, out, outCap);
 		}
-		void GetResourceAllocationInfo(const ResourceDesc* resourceDescriptions, uint32_t numResourceDescriptions, ResourceAllocationInfo* outAllocationInfo) const noexcept {
-			vt->getResourceAllocationInfo(this, resourceDescriptions, numResourceDescriptions, outAllocationInfo);
+		/** @brief The memory each resource takes. A block-compressed texture written through an uncompressed view needs its
+		 * castableFormats in the description. On failure every size is UINT64_MAX: plan nothing with it. */
+		Result GetResourceAllocationInfo(const ResourceDesc* resourceDescriptions, uint32_t numResourceDescriptions, ResourceAllocationInfo* outAllocationInfo) const noexcept {
+			return vt->getResourceAllocationInfo(this, resourceDescriptions, numResourceDescriptions, outAllocationInfo);
 		}
 		Result QueryFeatureInfo(FeatureInfoHeader* chain) const noexcept { return vt->queryFeatureInfo(this, chain); }
 		// What command recording holds now (CommandMemoryFeatureInfo): lists, allocators and their scratch pages. Zero where

@@ -96,6 +96,7 @@ namespace rhi {
 		std::shared_ptr<void> live;  // the live ledger's token, for a committed resource (it owns its memory)
 		uint64_t committedBytes = 0;  // a committed resource's memory, for the release zone
 		std::string committedName;    // a committed resource's debug name, for the release zone
+		std::vector<DXGI_FORMAT> castableFormats;  // those a texture was created with: its size cannot be asked for without them
 
 		// A packed buffer is a byte range of its heap's shared buffer (Dx12HeapSpan), not a resource of its own. res is the shared
 		// buffer, buf.offset the range's start. Its heap's memory is counted once, by the heap.

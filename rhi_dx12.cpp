@@ -100,6 +100,24 @@ namespace rhi {
 		});
 	}
 
+	// The memory a resource takes, sized with the castable formats it was created with. 0 when the device gives no size.
+	static uint64_t Dx12AllocationBytes(ID3D12Device10* device, const D3D12_RESOURCE_DESC1& desc, const std::vector<DXGI_FORMAT>& castableFormats) noexcept {
+		uint64_t bytes = UINT64_MAX;
+		Microsoft::WRL::ComPtr<ID3D12Device12> device12;
+		if (castableFormats.empty()) {
+			bytes = device->GetResourceAllocationInfo2(0, 1, &desc, nullptr).SizeInBytes;
+		} else if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device12)))) {
+			const UINT32 count = static_cast<UINT32>(castableFormats.size());
+			const DXGI_FORMAT* list = castableFormats.data();
+			bytes = device12->GetResourceAllocationInfo3(0, 1, &desc, &count, &list, nullptr).SizeInBytes;
+		}
+		return bytes != UINT64_MAX ? bytes : 0;
+	}
+	static uint64_t Dx12TextureBytes(ID3D12Device10* device, ID3D12Resource* texture, const std::vector<DXGI_FORMAT>& castableFormats) noexcept {
+		Microsoft::WRL::ComPtr<ID3D12Resource2> resource2;
+		return SUCCEEDED(texture->QueryInterface(IID_PPV_ARGS(&resource2))) ? Dx12AllocationBytes(device, resource2->GetDesc1(), castableFormats) : 0;
+	}
+
 	// A Tracy message per heap or committed resource made or released: "mem <alloc|free> dx12 <site> <bytes> <name>". Scripts
 	// read messages (tracy-csvexport -m); the CSV export has no zone text.
 	static void Dx12NoteMemoryEvent([[maybe_unused]] const char* op, [[maybe_unused]] const char* site, [[maybe_unused]] uint64_t bytes,
@@ -316,7 +334,13 @@ namespace rhi {
 				return;
 			}
 
-			const std::string normalized = candidate.lexically_normal().string();
+			std::string normalized;
+			try {
+				normalized = candidate.lexically_normal().string();
+			}
+			catch (const std::system_error&) {
+				return;  // GPU-Reshape opens these as ANSI paths, and the code page does not hold this one.
+			}
 			if (normalized.empty()) {
 				return;
 			}
@@ -5892,7 +5916,7 @@ namespace rhi {
 			}
 
 			Dx12Resource B(std::move(res), bd.buffer.sizeBytes, impl);
-			B.committedBytes = impl->pNativeDevice->GetResourceAllocationInfo2(0, 1, &desc, nullptr).SizeInBytes;
+			B.committedBytes = Dx12AllocationBytes(impl->pNativeDevice.Get(), desc, castableFormats);
 			if (bd.debugName) B.committedName = bd.debugName;
 			B.live = Dx12TrackLive(static_cast<uint32_t>(LiveMemorySite::Buffers), Dx12LiveKind(hp), B.committedBytes);
 			Dx12NoteMemoryEvent("alloc", "Buffer", B.committedBytes, bd.debugName);
@@ -5958,7 +5982,8 @@ namespace rhi {
 				? D3D12_RESOURCE_DIMENSION_TEXTURE3D
 				: (td.type == ResourceType::Texture2D ? D3D12_RESOURCE_DIMENSION_TEXTURE2D
 					: D3D12_RESOURCE_DIMENSION_TEXTURE1D), depth, impl);
-			T.committedBytes = impl->pNativeDevice->GetResourceAllocationInfo2(0, 1, &desc, nullptr).SizeInBytes;
+			T.committedBytes = Dx12AllocationBytes(impl->pNativeDevice.Get(), desc, castableFormats);
+			T.castableFormats = std::move(castableFormats);
 			if (td.debugName) T.committedName = td.debugName;
 			ZoneValue(T.committedBytes);
 			T.live = Dx12TrackLive(static_cast<uint32_t>(LiveMemorySite::Textures), Dx12LiveKind(hp), T.committedBytes);
@@ -6258,7 +6283,8 @@ namespace rhi {
 				(td.type == ResourceType::Texture3D) ? td.texture.depthOrLayers : 1,
 				impl);
 			Dx12KeptNotePlacement(T, H->heap.Get(), offset,
-				Dx12KeptListCheckMode() > 0 ? impl->pNativeDevice->GetResourceAllocationInfo2(0, 1, &desc, nullptr).SizeInBytes : 0);
+				Dx12KeptListCheckMode() > 0 ? Dx12AllocationBytes(impl->pNativeDevice.Get(), desc, castableFormats) : 0);
+			T.castableFormats = std::move(castableFormats);
 
 			const auto handle = impl->resources.alloc(T);
 			Resource ret(handle, true);
@@ -7131,6 +7157,8 @@ namespace rhi {
 			if (!impl || !resources || resourceCount == 0 || !outInfos) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
+			// A query that fails gives every resource the size UINT64_MAX.
+			std::fill_n(outInfos, resourceCount, ResourceAllocationInfo{ 0, 1, UINT64_MAX });
 			// TODO: Should we store this elsewhere to avoid reallocating every call?
 			std::vector<D3D12_RESOURCE_DESC1> descs;
 			descs.resize(resourceCount);
@@ -7155,6 +7183,7 @@ namespace rhi {
 			bool castable = false;
 			for (size_t i = 0; i < resourceCount; ++i) castable = castable || resources[i].castableFormats.size != 0;
 			Microsoft::WRL::ComPtr<ID3D12Device12> device12;
+			uint64_t totalBytes = 0;
 			if (castable && SUCCEEDED(impl->pNativeDevice.As(&device12))) {
 				std::vector<UINT32> castableCounts(resourceCount);
 				std::vector<std::vector<DXGI_FORMAT>> castableFormats(resourceCount);
@@ -7164,12 +7193,13 @@ namespace rhi {
 					castableCounts[i] = static_cast<UINT32>(castableFormats[i].size());
 					castableLists[i] = castableFormats[i].empty() ? nullptr : castableFormats[i].data();
 				}
-				device12->GetResourceAllocationInfo3(0, resourceCount, descs.data(), castableCounts.data(), castableLists.data(),
-					dxInfos.data());
+				totalBytes = device12->GetResourceAllocationInfo3(0, resourceCount, descs.data(), castableCounts.data(), castableLists.data(),
+					dxInfos.data()).SizeInBytes;
 			}
 			else {
-				impl->pNativeDevice->GetResourceAllocationInfo2(0, resourceCount, descs.data(), dxInfos.data());
+				totalBytes = impl->pNativeDevice->GetResourceAllocationInfo2(0, resourceCount, descs.data(), dxInfos.data()).SizeInBytes;
 			}
+			if (totalBytes == UINT64_MAX) return Result::InvalidArgument;
 			// Pack back
 			bool packs = false;
 			for (size_t i = 0; i < resourceCount; ++i) {
@@ -13301,8 +13331,10 @@ namespace rhi {
 				LogDredData();
 				return ToRHI(hr);
 			}
-			return Result::Ok;
+			return hr == DXGI_STATUS_OCCLUDED ? Result::PresentOccluded : Result::Ok;
 		}
+
+		static Result sc_imageStatus(Swapchain*) noexcept { return Result::Ok; }
 
 		// waitForDevice: ResizeBuffers' wait for every queue. Without it (resizeBuffersAfterFrames) the caller has waited for the
 		// frames that used the images: their copies and presents ran on the queue the swapchain presents on, and DXGI needs only
@@ -14649,7 +14681,7 @@ namespace rhi {
 									static_cast<unsigned long long>(n), names[site], kinds[kind]);
 					written = std::fclose(file) == 0;
 				}
-				struct Row { uint64_t bytes = 0; bool texture = false; bool committed = false; bool packed = false; bool placed = false; uint32_t width = 0, height = 0, layers = 0, mips = 0, format = 0; ID3D12Resource* res = nullptr; std::string name; };
+				struct Row { uint64_t bytes = 0; bool texture = false; bool committed = false; bool packed = false; bool placed = false; uint32_t width = 0, height = 0, layers = 0, mips = 0, format = 0; ID3D12Resource* res = nullptr; std::string name; std::vector<DXGI_FORMAT> castableFormats; };
 				std::vector<Row> rows;
 				{
 					std::shared_lock lock(impl->resources.mutex);
@@ -14672,13 +14704,13 @@ namespace rhi {
 						if (r.packed) row.name = r.name;
 						row.res = r.res.Get();
 						row.res->AddRef();
+						row.castableFormats = r.castableFormats;
 						rows.push_back(std::move(row));
 					}
 				}
 				for (auto& row : rows) {
 					if (row.texture && impl->pNativeDevice) {
-						const D3D12_RESOURCE_DESC desc = row.res->GetDesc();
-						row.bytes = impl->pNativeDevice->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+						row.bytes = Dx12TextureBytes(impl->pNativeDevice.Get(), row.res, row.castableFormats);
 					}
 					if (row.name.empty()) row.name = Dx12KeptName(row.res);
 					row.res->Release();
@@ -14897,7 +14929,7 @@ namespace rhi {
 		&sc_present,
 		&sc_resizeBuffers,
 		&sc_setName,
-		6u,
+		7u,
 		&sc_caps,
 		&sc_isColorSpaceSupported,
 		&sc_setColorSpace,
@@ -14911,7 +14943,8 @@ namespace rhi {
 		&sc_acquirePoint,
 		&sc_extent,
 		&sc_format,
-		&sc_resizeBuffersAfterFrames };
+		&sc_resizeBuffersAfterFrames,
+		&sc_imageStatus };
 	const ResourceVTable g_buf_rvt = {
 		&buf_map,
 		&buf_unmap,

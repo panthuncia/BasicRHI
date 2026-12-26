@@ -259,7 +259,7 @@ namespace rhi::dx12 {
 		std::string passes = "*";                 // names separated by ';', each may end in '*'
 		uint64_t scanBytes = 1ull << 20;          // a buffer view up to this size is searched for descriptor indices
 		uint64_t mostBytes = 12ull << 30;         // of contents per pass; past it a resource is listed as an error
-		// Called for each shader of a captured pass, on the submitting thread. It may write files beside the shader's.
+		// Called for each shader of a captured pass, on the submitting thread. The path is UTF-8. It may write files beside the shader's.
 		void (*shader)(const void* dxil, size_t bytes, const char* path) = nullptr;
 	};
 	/** @brief Records what a pass is given, from here to EndPassCapture. Null when the list or the build cannot. */
