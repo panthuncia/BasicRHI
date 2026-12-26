@@ -3471,6 +3471,8 @@ namespace rhi {
 		void CopyBufferToTexture(const BufferTextureCopyFootprint& r) noexcept;
 		void CopyTextureRegion(const TextureCopyRegion& dst, const TextureCopyRegion& src) noexcept;
 		void CopyBufferRegion(ResourceHandle dst, uint64_t dstOffset, ResourceHandle src, uint64_t srcOffset, uint64_t numBytes) noexcept;
+		// Vulkan: a query must be reset (ResetQueries) before each write or begin, also when a kept recording runs again, and ResolveQueryData
+		// waits on the GPU for every query it copies, so each must have been written. D3D12 needs neither; its ResetQueries does nothing.
 		void WriteTimestamp(QueryPoolHandle p, uint32_t idx, Stage s) noexcept;
 		void BeginQuery(QueryPoolHandle p, uint32_t idx) noexcept;
 		void EndQuery(QueryPoolHandle p, uint32_t idx) noexcept;

@@ -302,7 +302,7 @@
 					}
 				}
 				lists.push_back(list->tapRecording);
-				if (list->crashMarkerSlot != UINT32_MAX) submission.seq = g_dx12Markers.slots[list->crashMarkerSlot].submitSeq;
+				if (list->crashMarkerSlot != UINT32_MAX) submission.seq = impl->crashMarkers.slots[list->crashMarkerSlot].submitSeq;
 			}
 			submission.queue = a_kind;
 			submission.point = a_queue.hasProgress && Dx12TapPrimary(impl, a_kind, a_queue.pNativeQueue.Get()) ? a_queue.progressSubmitted + 1 : 0;

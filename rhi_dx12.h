@@ -7,6 +7,7 @@
 
 #ifdef _WIN32
 #include <Windows.h>
+#include <chrono>
 #include <string>
 #include <string_view>
 #include <wrl.h>
@@ -1107,6 +1108,49 @@ namespace rhi {
 		std::vector<Copy> m_copies;
 	};
 
+	// DeviceCreateInfo::enableCrashMarkers: each recording of a list gets a slot pair of a system-memory buffer, and writes into it
+	// with WriteBufferImmediate the id of the marker the GPU began (top of pipe) and the last it finished (bottom of pipe), at its
+	// begin and end and at every debug label. A submission stamps the slots of the recordings it carries. The buffer stays
+	// readable after a removal, so the report names, per queue, the first submitted recording that did not finish and the label it
+	// stopped after, when DRED gives nothing (AMD's driver reports no breadcrumbs). A slot is per recording, not per list, because
+	// a list may be reset while its last submission still runs. A slot stays its recording's while the list may still submit it
+	// (kept lists are submitted again for many frames); the list's next reset or its destruction frees it, and freed slots are
+	// taken oldest first. Each device has its own, as in the Vulkan backend: the lists write to the buffer by its GPU address.
+	struct Dx12CrashMarkers {
+		static constexpr uint32_t kSlots = 16384;       // recordings remembered at once
+		static constexpr uint32_t kSlotMarkers = 4096;  // the markers a recording remembers
+		struct Slot {
+			const char* name = nullptr;
+			std::vector<std::pair<uint32_t, const char*>> markers;
+			uint32_t endId = 0;       // its "command list end" marker; 0 while it records
+			uint64_t submitSeq = 0;   // the last submission that carried it; 0 if none did
+			uint32_t submits = 0;     // how many submissions carried it
+			uint32_t call = 0;        // the ExecuteCommandLists call of that submission it was in, and its place in the call
+			uint32_t place = 0;
+			uint32_t lastCall = 0;    // the same for the submission before
+			uint32_t lastPlace = 0;
+			std::chrono::steady_clock::time_point submitted{};  // when it was last submitted
+			std::chrono::steady_clock::time_point recorded{};   // when it began recording
+			int queueKind = -1;
+			ID3D12CommandQueue* queue = nullptr;
+			bool live = false;        // its list may still submit it
+			D3D12_COMMAND_LIST_TYPE type{};
+		};
+		bool enabled = false;  // set before the device is handed out
+		std::once_flag created;
+		Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+		D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
+		volatile uint32_t* mapped = nullptr;  // kSlots pairs of { begun, finished }
+		std::mutex mutex;  // guards everything below
+		std::deque<uint32_t> freeSlots;  // oldest freed first
+		uint64_t recordings = 0;
+		uint64_t forcedReuse = 0;  // slots taken from a live recording because none was free
+		uint64_t nextSubmit = 1;
+		uint32_t nextId = 1;
+		std::unordered_set<std::string> names;  // interned, so the pointers below stay valid
+		std::vector<Slot> slots;
+	};
+
 	struct Dx12Device {
 		~Dx12Device() = default;
 		void Shutdown() noexcept;
@@ -1153,6 +1197,7 @@ namespace rhi {
 		std::once_flag dispatchRaysIndirectOnce;
 		ComPtr<ID3D12CommandSignature> dispatchRaysIndirectSignature;
 		Dx12LateCopies lateCopies;
+		Dx12CrashMarkers crashMarkers;
 
 		Registry<Dx12QueueState> queues;
 		QueueHandle gfxHandle, compHandle, copyHandle;

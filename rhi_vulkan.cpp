@@ -12564,6 +12564,12 @@ namespace rhi {
 			VkIgnoreUnused(swapchain, name);
 		}
 
+		// Whether vkWaitForPresentKHR can wait for this swapchain's presents. A presentation layer's presents carry no present ID (sc_present),
+		// so a wait for one would never end.
+		static bool VkHasPresentWait(const VulkanDevice* impl, const VulkanSwapchain& swapchain) noexcept {
+			return impl->presentIdEnabled && impl->presentWaitEnabled && !swapchain.presentationLayer;
+		}
+
 		static SwapchainCaps sc_caps(Swapchain* swapchain) noexcept {
 			auto* impl = swapchain ? static_cast<VulkanDevice*>(swapchain->impl) : nullptr;
 			const VulkanSwapchain* swapchainState = VkSwapchainState(swapchain);
@@ -12571,7 +12577,7 @@ namespace rhi {
 			SwapchainCaps caps{};
 			caps.tearing = swapchainState->allowTearing && VkHasPresentMode(swapchainState->surfacePresentModes, VK_PRESENT_MODE_IMMEDIATE_KHR);
 			caps.presentModeSwitch = !swapchainState->switchablePresentModes.empty();
-			caps.presentWait = impl->presentIdEnabled && impl->presentWaitEnabled && !swapchainState->presentationLayer;
+			caps.presentWait = VkHasPresentWait(impl, *swapchainState);
 			caps.hdrMetadata = impl->hdrMetadataEnabled;
 			caps.presentationLayer = swapchainState->presentationLayer;
 			return caps;
@@ -12646,7 +12652,7 @@ namespace rhi {
 			}
 			// Room for one more frame: no more than maxFrameLatency - 1 outstanding.
 			const uint32_t outstanding = swapchainState->maxFrameLatency - 1;
-			if (impl->presentIdEnabled && impl->presentWaitEnabled) {
+			if (VkHasPresentWait(impl, *swapchainState)) {
 				if (swapchainState->presentCount <= outstanding) return Result::Ok;
 				// Presented on a swapchain this one replaced (a color space switch, a resize): never seen by this one.
 				const uint64_t target = swapchainState->presentCount - outstanding;
@@ -12693,7 +12699,7 @@ namespace rhi {
 			if (!impl || !swapchainState) {
 				RHI_FAIL(Result::InvalidArgument);
 			}
-			if (!impl->presentIdEnabled || !impl->presentWaitEnabled) return Result::Unsupported;
+			if (!VkHasPresentWait(impl, *swapchainState)) return Result::Unsupported;
 			if (presentId == 0) return Result::Ok;
 			if (presentId > swapchainState->presentCount) {
 				RHI_FAIL(Result::InvalidArgument);

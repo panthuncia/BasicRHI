@@ -99,7 +99,7 @@ namespace rhi::dx12 {
 	}
     inline ID3D12QueryHeap* get_querypool(rhi::QueryPool qp) {
 		D3D12QueryPoolInfo info{};
-		if (!QueryNativeQueryPool(qp, RHI_IID_D3D12_HEAP, &info, sizeof(info))) return nullptr;
+		if (!QueryNativeQueryPool(qp, RHI_IID_D3D12_QUERY_POOL, &info, sizeof(info))) return nullptr;
 		return static_cast<ID3D12QueryHeap*>(info.queryPool);
 	}
     inline ID3D12PipelineState* get_pipeline(rhi::Pipeline p) {
