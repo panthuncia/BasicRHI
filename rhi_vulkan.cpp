@@ -8666,22 +8666,28 @@ namespace rhi {
 				return Result::Failed;
 			}
 
-			auto* context = tracy::CreateVkContext(
-				impl->instance,
-				impl->physicalDevice,
-				impl->device,
-				queueState->queue,
-				commandBuffer,
-				vkGetInstanceProcAddr,
-				vkGetDeviceProcAddr,
-				true);
+			// Tracy submits to the queue and idles it itself.
+			const Result created = VkIdleQueues(impl, queueState->lock, [&] {
+				const VkQueueAccessGuard queueAccess(impl, queueState->queue);
+				if (!queueState->tracyGpuContext) {
+					queueState->tracyGpuContext = tracy::CreateVkContext(
+						impl->instance,
+						impl->physicalDevice,
+						impl->device,
+						queueState->queue,
+						commandBuffer,
+						vkGetInstanceProcAddr,
+						vkGetDeviceProcAddr,
+						true);
+				}
+				return queueState->tracyGpuContext ? Result::Ok : Result::Failed;
+			});
 			vkDestroyCommandPool(impl->device, commandPool, nullptr);
-			if (!context) {
-				return Result::Failed;
+			if (created != Result::Ok) {
+				return created;
 			}
-			queueState->tracyGpuContext = context;
 			if (name) {
-				context->Name(name, static_cast<uint16_t>((std::min)(std::strlen(name), size_t{ UINT16_MAX })));
+				static_cast<tracy::VkCtx*>(queueState->tracyGpuContext)->Name(name, static_cast<uint16_t>((std::min)(std::strlen(name), size_t{ UINT16_MAX })));
 			}
 			return Result::Ok;
 #else
@@ -14011,7 +14017,7 @@ namespace rhi {
 				return;
 			}
 			if (!impl->shaderModuleIdentifierEnabled || !vkGetShaderModuleIdentifierEXT) {
-				spdlog::info("Vulkan module identifiers: off (the device has no VK_EXT_shader_module_identifier); every run lowers its pipelines' modules");
+				spdlog::info("Vulkan module identifiers: off (VK_EXT_shader_module_identifier or pipelineCreationCacheControl is not enabled on the device); every run lowers its pipelines' modules");
 				return;
 			}
 			try {
@@ -15872,7 +15878,10 @@ namespace rhi {
 					}
 				}
 				if (taken.queue != VK_NULL_HANDLE) {
-					out = Queue{ kind, impl->queues.alloc(taken) };
+					{
+						const std::lock_guard lock(impl->timelinesMutex);
+						out = Queue{ kind, impl->queues.alloc(taken) };
+					}
 					out.vt = &g_vkqvt;
 					out.impl = impl;
 					if (name) {
@@ -15900,12 +15909,16 @@ namespace rhi {
 
 			const uint32_t queueCount = impl->queueFamilyProperties[familyIndex].queueCount;
 			uint32_t queueIndex = UINT32_MAX;
-			if (familyIndex < impl->queueFamilyFreeQueueIndices.size() && !impl->queueFamilyFreeQueueIndices[familyIndex].empty()) {
-				queueIndex = impl->queueFamilyFreeQueueIndices[familyIndex].back();
-				impl->queueFamilyFreeQueueIndices[familyIndex].pop_back();
-			}
-			else {
-				queueIndex = impl->queueFamilyNextQueueIndex[familyIndex];
+			{
+				const std::lock_guard lock(impl->spareQueuesMutex);
+				if (familyIndex < impl->queueFamilyFreeQueueIndices.size() && !impl->queueFamilyFreeQueueIndices[familyIndex].empty()) {
+					queueIndex = impl->queueFamilyFreeQueueIndices[familyIndex].back();
+					impl->queueFamilyFreeQueueIndices[familyIndex].pop_back();
+				}
+				else {
+					queueIndex = impl->queueFamilyNextQueueIndex[familyIndex];
+					if (queueIndex < queueCount) ++impl->queueFamilyNextQueueIndex[familyIndex];
+				}
 			}
 			if (queueIndex >= queueCount) {
 				spdlog::warn(
@@ -15926,11 +15939,12 @@ namespace rhi {
 				RHI_FAIL(Result::Failed);
 			}
 
-			const QueueHandle handle = impl->queues.alloc(VkMakeQueueState(impl, vkQueue, familyIndex, queueIndex));
-			if (queueIndex == impl->queueFamilyNextQueueIndex[familyIndex]) {
-				++impl->queueFamilyNextQueueIndex[familyIndex];
+			// Made before timelinesMutex is taken: it takes queueLocksMutex, which goes first.
+			const VulkanQueueState state = VkMakeQueueState(impl, vkQueue, familyIndex, queueIndex);
+			{
+				const std::lock_guard lock(impl->timelinesMutex);
+				out = Queue{ kind, impl->queues.alloc(state) };
 			}
-			out = Queue{ kind, handle };
 			out.vt = &g_vkqvt;
 			out.impl = impl;
 			if (name) {
@@ -15957,14 +15971,13 @@ namespace rhi {
 					state.carriedWaits.clear();
 					impl->spareQueues.push_back(state);
 				}
+				const std::lock_guard lock(impl->timelinesMutex);
 				impl->queues.free(handle);
 				return;
 			}
-			// An owned device's kept copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue) is offered again, idle, once destroyed.
+			// The queue is offered again only once it is idle and nothing of this one's is left: its index, or itself when it is an
+			// owned device's kept copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue).
 			const bool ownedSpare = queueState && queueState->spare;
-			if (queueState && !ownedSpare && queueState->familyIndex < impl->queueFamilyFreeQueueIndices.size()) {
-				impl->queueFamilyFreeQueueIndices[queueState->familyIndex].push_back(queueState->queueIndex);
-			}
 			if (auto* mutableQueueState = impl->queues.get(handle)) {
 				if (mutableQueueState->queue != VK_NULL_HANDLE) {
 					(void)VkIdleQueues(impl, mutableQueueState->lock, [&] {
@@ -15979,8 +15992,13 @@ namespace rhi {
 					state.spare = true;
 					std::lock_guard lock(impl->spareQueuesMutex);
 					impl->spareQueues.push_back(state);
+				} else {
+					const std::lock_guard lock(impl->spareQueuesMutex);
+					if (mutableQueueState->familyIndex < impl->queueFamilyFreeQueueIndices.size())
+						impl->queueFamilyFreeQueueIndices[mutableQueueState->familyIndex].push_back(mutableQueueState->queueIndex);
 				}
 			}
+			const std::lock_guard lock(impl->timelinesMutex);
 			impl->queues.free(handle);
 		}
 
@@ -20377,7 +20395,8 @@ namespace rhi {
 		impl->pipelineBinaryEnabled = e.maintenance5 && e.pipelineBinary.pipelineBinaries == VK_TRUE;
 		impl->pipelineRobustnessEnabled = e.pipelineRobustness.pipelineRobustness == VK_TRUE;
 		impl->maintenance8Enabled = e.maintenance8.maintenance8 == VK_TRUE;
-		impl->shaderModuleIdentifierEnabled = e.shaderModuleIdentifier.shaderModuleIdentifier == VK_TRUE;
+		// A pipeline is made from identifiers with FAIL_ON_PIPELINE_COMPILE_REQUIRED, which needs pipelineCreationCacheControl.
+		impl->shaderModuleIdentifierEnabled = e.shaderModuleIdentifier.shaderModuleIdentifier == VK_TRUE && e.vulkan13.pipelineCreationCacheControl == VK_TRUE;
 		VkConfigurePipelineRobustness(impl);
 		impl->accelerationStructureFeatures = e.accelerationStructure;
 		impl->rayTracingPipelineFeatures = e.rayTracingPipeline;
@@ -22018,6 +22037,8 @@ namespace rhi {
 			enabledVulkan13Features.shaderDemoteToHelperInvocation = VK_TRUE;
 		}
 		enabledVulkan13Features.subgroupSizeControl = supportedVulkan13Features.subgroupSizeControl;
+		// Pipelines made from module identifiers fail instead of compiling when the pipeline cache lacks them.
+		enabledVulkan13Features.pipelineCreationCacheControl = supportedVulkan13Features.pipelineCreationCacheControl;
 		if (supportedVulkan12Features.timelineSemaphore == VK_TRUE) {
 			enabledVulkan12Features.timelineSemaphore = VK_TRUE;
 		}
@@ -22618,6 +22639,7 @@ namespace rhi {
 			enabled.pipelineBinary = enabledPipelineBinaryFeatures;
 			enabled.pipelineRobustness = enabledPipelineRobustnessFeatures;
 			enabled.maintenance8 = enabledMaintenance8Features;
+			enabled.shaderModuleIdentifier = enabledShaderModuleIdentifierFeatures;
 			enabled.shaderSubgroupPartitioned = enabledShaderSubgroupPartitionedFeatures;
 			enabled.accelerationStructure = enabledAccelerationStructureFeatures;
 			enabled.rayTracingPipeline = enabledRayTracingPipelineFeatures;
@@ -22944,6 +22966,9 @@ namespace rhi {
 						break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
 						e.vulkan13.dynamicRendering |= reinterpret_cast<const VkPhysicalDeviceDynamicRenderingFeatures*>(node)->dynamicRendering;
+						break;
+					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES:
+						e.vulkan13.pipelineCreationCacheControl |= reinterpret_cast<const VkPhysicalDevicePipelineCreationCacheControlFeatures*>(node)->pipelineCreationCacheControl;
 						break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES:
 						e.vulkan13.subgroupSizeControl |= reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures*>(node)->subgroupSizeControl;

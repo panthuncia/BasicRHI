@@ -1315,10 +1315,15 @@ namespace rhi {
 		{
 			if (!q.pNativeQueue || !q.fence) return;
 
-			const UINT64 v = ++q.value;
 			const D3D12_COMMAND_QUEUE_DESC queueDesc = q.pNativeQueue->GetDesc();
 			const char* queueType = Dx12CommandQueueTypeName(queueDesc.Type);
-			const HRESULT signalHr = q.pNativeQueue->Signal(q.fence.Get(), v);
+			UINT64 v = 0;
+			HRESULT signalHr = S_OK;
+			{
+				const std::lock_guard lock(*q.progressMutex);
+				v = ++*q.value;
+				signalHr = q.pNativeQueue->Signal(q.fence.Get(), v);
+			}
 			if (FAILED(signalHr)) {
 				spdlog::warn(
 					"DX12 WaitQueueIdle failed to signal queue type={} target={} hr=0x{:08X} completed={}",
@@ -2939,7 +2944,6 @@ namespace rhi {
 			qs.dev = impl;
 			hr = impl->pNativeDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&qs.fence));
 			if (FAILED(hr)) { RHI_FAIL(ToRHI(hr)); }
-			qs.value = 0;
 
 			if (name) {
 				const int wLen = MultiByteToWideChar(CP_UTF8, 0, name, -1, nullptr, 0);
@@ -2972,9 +2976,15 @@ namespace rhi {
 		}
 
 		static void Dx12WaitDeviceIdle(Dx12Device* impl) noexcept {
-			for (auto& slot : impl->queues.slots) {
-				if (slot.alive) Dx12WaitQueueIdle(slot.obj);
+			// Copies, which keep the queues alive: other threads may make and destroy queues during the wait, which holds no lock.
+			std::vector<Dx12QueueState> queues;
+			{
+				const std::shared_lock lock(impl->queues.mutex);
+				for (const auto& slot : impl->queues.slots) {
+					if (slot.alive) queues.push_back(slot.obj);
+				}
 			}
+			for (auto& queue : queues) Dx12WaitQueueIdle(queue);
 		}
 
 		static Result d_waitIdle(Device* d) noexcept {
@@ -3115,6 +3125,21 @@ namespace rhi {
 			return d_createSwapchainFromDesc(d, desc, out);
 		}
 
+		/**
+		 * @brief Drops the capture tables' references to a swapchain's images. The tables hold every viewed resource, and DXGI neither
+		 * resizes nor destroys a swapchain while a reference to one of its images is left. Called before the swapchain lets go of them.
+		 */
+		static void Dx12ForgetCapturedImages(Dx12Device* impl, const Dx12Swapchain& a_swapchain) noexcept {
+			auto& tables = impl->capture;
+			if (!tables.enabled.load(std::memory_order_relaxed))
+				return;
+			std::lock_guard lock(tables.mutex);
+			std::erase_if(tables.slots, [&](const auto& entry) {
+				const ID3D12Resource* const resource = entry.second.resource.Get();
+				return resource && std::ranges::any_of(a_swapchain.images, [&](const auto& image) { return image.Get() == resource; });
+			});
+		}
+
 		static void d_destroySwapchain(DeviceDeletionContext*, Swapchain* sc) noexcept {
 			auto* s = dx12_detail::SC(sc);
 			if (!s) { sc->impl = nullptr; sc->vt = nullptr; return; }
@@ -3130,6 +3155,7 @@ namespace rhi {
 
 			if (s->dev)
 			{
+				Dx12ForgetCapturedImages(s->dev, *s);
 				// Release references held by the resource registry and free the handles.
 				for (auto h : s->imageHandles)
 				{
@@ -6136,7 +6162,9 @@ namespace rhi {
 			auto* impl = static_cast<Dx12Device*>(d->impl);
 			if (auto* P = impl->pipelines.get(p)) {
 				std::wstring w(n, n + ::strlen(n));
-				P->pso->SetName(w.c_str());
+				// A ray tracing pipeline is a state object and has no pipeline state.
+				if (P->stateObject) P->stateObject->SetName(w.c_str());
+				else if (P->pso) P->pso->SetName(w.c_str());
 			}
 		}
 
@@ -13332,6 +13360,7 @@ namespace rhi {
 			if (waitForDevice) Dx12WaitDeviceIdle(dev);
 
 			// Release all refs to old backbuffers.
+			Dx12ForgetCapturedImages(dev, *s);
 			for (uint32_t i = 0; i < oldCount; ++i)
 			{
 				if (i < s->images.size())
@@ -15346,7 +15375,6 @@ namespace rhi {
 				}
 				out.dev = impl.get();
 				impl->pNativeDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&out.fence));
-				out.value = 0;
 
 				if (out.pNativeQueue) {
 					out.pNativeQueue->SetName(debugName);

@@ -1109,7 +1109,8 @@ namespace rhi {
 		// and AMD's driver lays out a pipeline's push constants and descriptor buffer addresses differently for each, so a
 		// pipeline built by one misreads its bindings on the other.
 		uint64_t deviceConfigurationHash = 0;
-		// VK_EXT_shader_module_identifier's shaderModuleIdentifier: the module identifier store (loweredModules.identifiers).
+		// VK_EXT_shader_module_identifier's shaderModuleIdentifier, with pipelineCreationCacheControl: the module identifier store
+		// (loweredModules.identifiers).
 		bool shaderModuleIdentifierEnabled = false;
 		// VK_EXT_pipeline_robustness's pipelineRobustness. When chainPipelineRobustness is set, every graphics and compute
 		// pipeline gets pipelineRobustness chained in (VkConfigurePipelineRobustness, BASICRHI_VK_PIPELINE_ROBUSTNESS).
@@ -1276,7 +1277,9 @@ namespace rhi {
 		mutable std::mutex queryResetMutex;
 		VulkanRegistry<VulkanAccelerationStructure> accelerationStructures;
 		VulkanRegistry<VulkanCommandList> commandLists;
+		// Changed under timelinesMutex once the device is made: whoever walks the slots holds that.
 		VulkanRegistry<VulkanQueueState> queues;
+		// The queue indices CreateQueue has not handed out, and those DestroyQueue gave back. Under spareQueuesMutex.
 		std::vector<uint32_t> queueFamilyNextQueueIndex;
 		std::vector<std::vector<uint32_t>> queueFamilyFreeQueueIndices;
 #if BASICRHI_ENABLE_RESHAPE

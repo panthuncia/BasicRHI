@@ -743,7 +743,8 @@ namespace rhi {
 		Microsoft::WRL::ComPtr<ID3D12CommandQueue> pNativeQueue;
 		Microsoft::WRL::ComPtr<ID3D12CommandQueue> pSLProxyQueue;
 		Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-		UINT64 value = 0;
+		// The last value an idle wait signalled on fence. Under progressMutex with its signal, so the fence never goes back.
+		std::shared_ptr<UINT64> value = std::make_shared<UINT64>(0);
 		Dx12Device* dev = nullptr;
 		void* tracyGpuContext = nullptr;
 		// A timeline every submission signals, made at the first; the last value submitted. Under progressMutex,

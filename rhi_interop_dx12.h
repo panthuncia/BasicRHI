@@ -11,7 +11,7 @@ struct ID3D12Device; struct IDXGIFactory7; struct IDXGIAdapter4; struct ID3D12Co
 struct ID3D12GraphicsCommandList; struct ID3D12CommandAllocator; struct IDXGISwapChain3;
 struct ID3D12Resource; struct ID3D12Heap; struct ID3D12QueryHeap; struct ID3D12PipelineState;
 struct ID3D12RootSignature; struct ID3D12CommandSignature; struct ID3D12DescriptorHeap;
-struct ID3D12Fence; struct ID3D12StateObject;
+struct ID3D12Fence;
 #endif
 
 namespace rhi::dx12 {
@@ -127,9 +127,4 @@ namespace rhi::dx12 {
         if (!QueryNativeTimeline(t, RHI_IID_D3D12_TIMELINE, &info, sizeof(info))) return nullptr;
         return static_cast<ID3D12Fence*>(info.timeline);
 	}
-    inline ID3D12StateObject* get_work_graph(rhi::WorkGraph wg) {
-        D3D12WorkGraphInfo info{};
-        if (!QueryNativeWorkGraph(wg, RHI_IID_D3D12_WORK_GRAPH, &info, sizeof(info))) return nullptr;
-        return static_cast<ID3D12StateObject*>(info.workGraph);
-    }
 } // namespace rhi::dx12
