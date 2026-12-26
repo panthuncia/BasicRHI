@@ -1126,6 +1126,7 @@ namespace rhi {
 		bool computeDerivativeGroupQuadsEnabled = false;
 		bool computeDerivativeGroupLinearEnabled = false;
 		bool shaderImageInt64AtomicsEnabled = false;
+		bool fragmentShaderBarycentricEnabled = false;
 		bool shaderSubgroupPartitionedEnabled = false;
 		bool shaderStencilExportEnabled = false;  // VK_EXT_shader_stencil_export
 		bool maintenance8Enabled = false;  // VK_KHR_maintenance8: vkCmdCopyImage between depth and colour aspects

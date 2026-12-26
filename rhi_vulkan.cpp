@@ -3968,6 +3968,12 @@ namespace rhi {
 			out.imageOffset = { static_cast<int32_t>(footprint.x), static_cast<int32_t>(footprint.y), static_cast<int32_t>(footprint.z) };
 			out.imageExtent.width = footprint.footprint.width ? footprint.footprint.width : VkMipDim(texture.width, footprint.mip);
 			out.imageExtent.height = footprint.footprint.height ? footprint.footprint.height : VkMipDim(texture.height, footprint.mip);
+			// D3D12 sizes a footprint in whole blocks, so one of a compressed mip below 4 texels is larger than the mip. Vulkan wants
+			// the mip's own size.
+			if (blockInfo.isCompressed) {
+				out.imageExtent.width = (std::min)(out.imageExtent.width, VkMipDim(texture.width, footprint.mip) - (std::min)(footprint.x, VkMipDim(texture.width, footprint.mip)));
+				out.imageExtent.height = (std::min)(out.imageExtent.height, VkMipDim(texture.height, footprint.mip) - (std::min)(footprint.y, VkMipDim(texture.height, footprint.mip)));
+			}
 			out.imageExtent.depth = footprint.footprint.depth ? footprint.footprint.depth : (texture.type == ResourceType::Texture3D ? VkMipDim(texture.depthOrLayers, footprint.mip) : 1u);
 			// bufferRowLength is in texels, so it cannot step a pitch between two texels: every row but the first would be read askew.
 			if (footprint.footprint.rowPitch % blockInfo.bytesPerBlock != 0 && (out.imageExtent.height > blockInfo.blockHeight || out.imageExtent.depth > 1u)) {
@@ -16527,7 +16533,7 @@ namespace rhi {
 					out->unboundedDescriptorTables = VkBindlessModel(impl);
 					out->waveOps = impl->waveOpsSupported;
 					out->int64ShaderOps = impl->supportedFeatures.shaderInt64 == VK_TRUE;
-					out->barycentrics = false;
+					out->barycentrics = impl->fragmentShaderBarycentricEnabled;
 					out->derivativesInMeshAndTaskShaders =
 						impl->computeDerivativeGroupQuadsEnabled &&
 						impl->computeShaderDerivativesProperties.meshAndTaskShaderDerivatives == VK_TRUE;
@@ -20277,6 +20283,7 @@ namespace rhi {
 		VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT deviceGeneratedCommands{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT };
 		VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR computeShaderDerivatives{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR };
 		VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT shaderImageAtomicInt64{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT };
+		VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fragmentShaderBarycentric{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR };
 		VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT shaderSubgroupPartitioned{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_PARTITIONED_FEATURES_EXT };
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructure{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR rayTracingPipeline{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR };
@@ -20438,6 +20445,7 @@ namespace rhi {
 		impl->computeDerivativeGroupQuadsEnabled = e.computeShaderDerivatives.computeDerivativeGroupQuads == VK_TRUE;
 		impl->computeDerivativeGroupLinearEnabled = e.computeShaderDerivatives.computeDerivativeGroupLinear == VK_TRUE;
 		impl->shaderImageInt64AtomicsEnabled = e.shaderImageAtomicInt64.shaderImageInt64Atomics == VK_TRUE;
+		impl->fragmentShaderBarycentricEnabled = e.fragmentShaderBarycentric.fragmentShaderBarycentric == VK_TRUE;
 		impl->shaderSubgroupPartitionedEnabled = e.shaderSubgroupPartitioned.shaderSubgroupPartitioned == VK_TRUE || e.nvShaderSubgroupPartitioned;
 		impl->shaderStencilExportEnabled = e.shaderStencilExport;
 		impl->deferredHostOperationsEnabled = e.accelerationStructure.accelerationStructure == VK_TRUE;
@@ -21544,6 +21552,7 @@ namespace rhi {
 		VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT supportedDeviceGeneratedCommandsFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT };
 		VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR supportedComputeShaderDerivativesFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR };
 		VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT supportedShaderImageAtomicInt64Features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT };
+		VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR supportedFragmentShaderBarycentricFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR };
 		VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT supportedShaderSubgroupPartitionedFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_PARTITIONED_FEATURES_EXT };
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedAccelerationStructureFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR supportedRayTracingPipelineFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR };
@@ -21563,7 +21572,8 @@ namespace rhi {
 		supportedDeviceGeneratedCommandsFeatures.pNext = &supportedComputeShaderDerivativesFeatures;
 		VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR supportedPipelineExecutableFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
 		supportedComputeShaderDerivativesFeatures.pNext = &supportedShaderImageAtomicInt64Features;
-		supportedShaderImageAtomicInt64Features.pNext = &supportedPipelineExecutableFeatures;
+		supportedShaderImageAtomicInt64Features.pNext = &supportedFragmentShaderBarycentricFeatures;
+		supportedFragmentShaderBarycentricFeatures.pNext = &supportedPipelineExecutableFeatures;
 		supportedPipelineExecutableFeatures.pNext = &supportedShaderSubgroupPartitionedFeatures;
 		supportedShaderSubgroupPartitionedFeatures.pNext = &supportedAccelerationStructureFeatures;
 		supportedAccelerationStructureFeatures.pNext = &supportedRayTracingPipelineFeatures;
@@ -21805,6 +21815,7 @@ namespace rhi {
 		const bool hasComputeShaderDerivativesExtension = VkHasDeviceExtension(physicalDevice, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
 		const bool hasNvComputeShaderDerivativesExtension = !hasComputeShaderDerivativesExtension && VkHasDeviceExtension(physicalDevice, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
 		const bool hasShaderImageAtomicInt64Extension = VkHasDeviceExtension(physicalDevice, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+		const bool hasFragmentShaderBarycentricExtension = VkHasDeviceExtension(physicalDevice, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
 		const bool hasShaderSubgroupPartitionedExtension = VkHasDeviceExtension(physicalDevice, VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME);
 		const bool hasNvShaderSubgroupPartitionedExtension = !hasShaderSubgroupPartitionedExtension && VkHasDeviceExtension(physicalDevice, VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME);
 		const bool hasPushDescriptorExtension = VkHasDeviceExtension(physicalDevice, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -21959,6 +21970,7 @@ namespace rhi {
 		VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT enabledDeviceGeneratedCommandsFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT };
 		VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR enabledComputeShaderDerivativesFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR };
 		VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT enabledShaderImageAtomicInt64Features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT };
+		VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR enabledFragmentShaderBarycentricFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR };
 		VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT enabledShaderSubgroupPartitionedFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_PARTITIONED_FEATURES_EXT };
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR enabledAccelerationStructureFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR enabledRayTracingPipelineFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR };
@@ -21976,7 +21988,8 @@ namespace rhi {
 		enabledDeviceGeneratedCommandsFeatures.pNext = &enabledComputeShaderDerivativesFeatures;
 		VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR enabledPipelineExecutableFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
 		enabledComputeShaderDerivativesFeatures.pNext = &enabledShaderImageAtomicInt64Features;
-		enabledShaderImageAtomicInt64Features.pNext = &enabledPipelineExecutableFeatures;
+		enabledShaderImageAtomicInt64Features.pNext = &enabledFragmentShaderBarycentricFeatures;
+		enabledFragmentShaderBarycentricFeatures.pNext = &enabledPipelineExecutableFeatures;
 		enabledPipelineExecutableFeatures.pNext = &enabledShaderSubgroupPartitionedFeatures;
 		enabledShaderSubgroupPartitionedFeatures.pNext = &enabledAccelerationStructureFeatures;
 		enabledAccelerationStructureFeatures.pNext = &enabledRayTracingPipelineFeatures;
@@ -22174,6 +22187,11 @@ namespace rhi {
 		if (hasShaderImageAtomicInt64Extension && supportedShaderImageAtomicInt64Features.shaderImageInt64Atomics == VK_TRUE) {
 			enabledDeviceExtensions.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
 			enabledShaderImageAtomicInt64Features.shaderImageInt64Atomics = VK_TRUE;
+		}
+		// A pixel stage reads the values of its triangle's three corners (GetAttributeAtVertex).
+		if (hasFragmentShaderBarycentricExtension && supportedFragmentShaderBarycentricFeatures.fragmentShaderBarycentric == VK_TRUE) {
+			enabledDeviceExtensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+			enabledFragmentShaderBarycentricFeatures.fragmentShaderBarycentric = VK_TRUE;
 		}
 		// Only on request (DXVK_PIPELINE_STATS, BASICRHI_VK_DUMP_ISA): a driver may keep more per pipeline with it enabled.
 		if (PipelineExecutableDebugRequested() && VkHasDeviceExtension(physicalDevice, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) &&
@@ -22589,6 +22607,7 @@ namespace rhi {
 			enabled.deviceGeneratedCommands = enabledDeviceGeneratedCommandsFeatures;
 			enabled.computeShaderDerivatives = enabledComputeShaderDerivativesFeatures;
 			enabled.shaderImageAtomicInt64 = enabledShaderImageAtomicInt64Features;
+			enabled.fragmentShaderBarycentric = enabledFragmentShaderBarycentricFeatures;
 			enabled.pipelineExecutableProperties = enabledPipelineExecutableFeatures;
 			enabled.pipelineBinary = enabledPipelineBinaryFeatures;
 			enabled.pipelineRobustness = enabledPipelineRobustnessFeatures;
@@ -22872,6 +22891,7 @@ namespace rhi {
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT: VkCopyFeatureStruct(e.deviceGeneratedCommands, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR: VkCopyFeatureStruct(e.computeShaderDerivatives, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT: VkCopyFeatureStruct(e.shaderImageAtomicInt64, node); break;
+					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR: VkCopyFeatureStruct(e.fragmentShaderBarycentric, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR: VkCopyFeatureStruct(e.pipelineExecutableProperties, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR: VkCopyFeatureStruct(e.pipelineBinary, node); break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT: VkCopyFeatureStruct(e.pipelineRobustness, node); break;
@@ -22987,6 +23007,7 @@ namespace rhi {
 			if (!hasExtension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) && !hasExtension(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME))
 				enabled.computeShaderDerivatives = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR };
 			if (!hasExtension(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME)) enabled.shaderImageAtomicInt64 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT };
+			if (!hasExtension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME)) enabled.fragmentShaderBarycentric = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR };
 			if (!hasExtension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME))
 				enabled.pipelineExecutableProperties = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
 			if (!hasExtension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME))
