@@ -16045,10 +16045,8 @@ namespace rhi {
 					VkDestroySurfaceKHRHooked(impl->instance, swapchainState.surface, nullptr);
 				}
 				out.Reset();
-				// PresentOccluded counts as success, and there is no swapchain here.
 				if (createResult == Result::PresentOccluded) {
-					spdlog::error("Vulkan swapchain: a window without a client area (minimized) can have none");
-					return Result::Failed;
+					spdlog::info("Vulkan swapchain: a window without a client area (minimized) can have none");
 				}
 				return createResult;
 			}

@@ -181,6 +181,9 @@ namespace {
 				if (resized != rhi::Result::PresentOccluded) ++otherResizes;
 			PumpMessages();
 		}
+		// A host that makes a new swapchain now (a change of the colour space) is told to ask again later, not that it failed.
+		rhi::SwapchainPtr another;
+		const rhi::Result createdMinimized = device.CreateSwapchain(desc, another);
 		const uint32_t minimizedCreates = fake::creates.load() - createsBefore;
 		const uint32_t emptyCreates = fake::emptyCreates.load();
 		if (fake::outOfDateAnswers.load() == 0) return Broken("a present or an acquire of the minimized window was answered out of date");
@@ -211,6 +214,11 @@ namespace {
 		if (otherPresents != 0 || otherResizes != 0) {
 			std::printf("BUG: expected PresentOccluded from every present and resize of the minimized window, got %d other presents and %d other resizes\n",
 				otherPresents, otherResizes);
+			code = kBug;
+		}
+		if (createdMinimized != rhi::Result::PresentOccluded || another) {
+			std::printf("BUG: expected PresentOccluded and no swapchain from a create for the minimized window, got %s and %s\n",
+				rhi::ResultName(createdMinimized), another ? "one" : "none");
 			code = kBug;
 		}
 		if (imagesClaimed != 0) {

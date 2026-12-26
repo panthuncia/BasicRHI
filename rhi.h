@@ -3953,6 +3953,8 @@ namespace rhi {
 		Result CreateSwapchain(void* hwnd, const uint32_t w, const uint32_t h, const Format fmt, const uint32_t buffers, const bool allowTearing, SwapchainPtr& out) noexcept { return vt->createSwapchain(this, hwnd, w, h, fmt, buffers, allowTearing, out); }
 		/// Creates a swapchain from a desc (SwapchainDesc: the colour space, a presentation layer). A backend without it
 		/// takes only an SDR desc without a presentation layer, through the older overload.
+		/// Vulkan: PresentOccluded, with no swapchain in out, while the window has no client area (minimized). Failed() does not
+		/// count it as a failure, so check out too. Ask again once the window has one.
 		Result CreateSwapchain(const SwapchainDesc& desc, SwapchainPtr& out) noexcept {
 			if (vt->abi_version >= 17 && vt->createSwapchainFromDesc) return vt->createSwapchainFromDesc(this, desc, out);
 			if (desc.presentationLayer || desc.colorSpace != SwapchainColorSpace::SrgbNonlinear) return Result::Unsupported;
