@@ -3967,6 +3967,12 @@ namespace rhi {
 			out.imageOffset = { static_cast<int32_t>(footprint.x), static_cast<int32_t>(footprint.y), static_cast<int32_t>(footprint.z) };
 			out.imageExtent.width = footprint.footprint.width ? footprint.footprint.width : VkMipDim(texture.width, footprint.mip);
 			out.imageExtent.height = footprint.footprint.height ? footprint.footprint.height : VkMipDim(texture.height, footprint.mip);
+			// D3D12 sizes a footprint in whole blocks, so one of a compressed mip below 4 texels is larger than the mip. Vulkan wants
+			// the mip's own size.
+			if (blockInfo.isCompressed) {
+				out.imageExtent.width = (std::min)(out.imageExtent.width, VkMipDim(texture.width, footprint.mip) - (std::min)(footprint.x, VkMipDim(texture.width, footprint.mip)));
+				out.imageExtent.height = (std::min)(out.imageExtent.height, VkMipDim(texture.height, footprint.mip) - (std::min)(footprint.y, VkMipDim(texture.height, footprint.mip)));
+			}
 			out.imageExtent.depth = footprint.footprint.depth ? footprint.footprint.depth : (texture.type == ResourceType::Texture3D ? VkMipDim(texture.depthOrLayers, footprint.mip) : 1u);
 			return true;
 		}
