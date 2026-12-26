@@ -6154,7 +6154,7 @@ Synchronized internally with a mutex.
         // Creates and returns Allocation object and optionally D3D12 resource.
         Result AllocateCommittedResource(
             const CommittedAllocationParameters& committedAllocParams,
-            UINT64 resourceSize, bool withinBudget, void* pPrivateData,
+            const ResourceAllocationInfo& resourceInfo, bool withinBudget, void* pPrivateData,
             const CreateResourceParams& createParams,
             Allocation** ppOutAllocation,
             ResourcePtr ptr);
@@ -6497,7 +6497,7 @@ Synchronized internally with a mutex.
         if (committedAllocationParams.IsValid() && preferCommitted)
         {
             hr = AllocateCommittedResource(committedAllocationParams,
-                resAllocInfo.sizeInBytes, withinBudget, pAllocDesc->privateData,
+                resAllocInfo, withinBudget, pAllocDesc->privateData,
                 finalCreateParams, ppAllocation, std::move(out));
             if (IsOk(hr)) {
                 return hr;
@@ -6515,7 +6515,7 @@ Synchronized internally with a mutex.
         if (committedAllocationParams.IsValid() && !preferCommitted)
         {
             hr = AllocateCommittedResource(committedAllocationParams,
-                resAllocInfo.sizeInBytes, withinBudget, pAllocDesc->privateData,
+                resAllocInfo, withinBudget, pAllocDesc->privateData,
                 finalCreateParams, ppAllocation, std::move(out));
             if (IsOk(hr)) {
                 return hr;
@@ -7224,13 +7224,14 @@ Synchronized internally with a mutex.
 
     Result AllocatorPimpl::AllocateCommittedResource(
         const CommittedAllocationParameters& committedAllocParams,
-        UINT64 resourceSize, bool withinBudget, void* pPrivateData,
+        const ResourceAllocationInfo& resourceInfo, bool withinBudget, void* pPrivateData,
         const CreateResourceParams& createParams,
         Allocation** ppOutAllocation,
         ResourcePtr ptr)
     {
         D3D12MA_ASSERT(committedAllocParams.IsValid());
 
+        const UINT64 resourceSize = resourceInfo.sizeInBytes;
         Result hr;
         // Allocate aliasing memory with explicit heap
         if (committedAllocParams.m_CanAlias)
@@ -7238,6 +7239,7 @@ Synchronized internally with a mutex.
             ResourceAllocationInfo heapAllocInfo = {};
             heapAllocInfo.sizeInBytes = resourceSize;
             heapAllocInfo.alignment = HeapFlagsToAlignment(committedAllocParams.m_HeapFlags, m_MsaaAlwaysCommitted);
+            heapAllocInfo.systemMemoryTypes = resourceInfo.systemMemoryTypes;
             hr = AllocateHeap(committedAllocParams, heapAllocInfo, withinBudget, pPrivateData, ppOutAllocation);
             if (IsOk(hr))
             {
@@ -7252,7 +7254,9 @@ Synchronized internally with a mutex.
                     }
                     ptr.Reset();
                 }
-                FreeHeapMemory(*ppOutAllocation);
+                // The whole allocation goes: the caller tries other memory, and must not be left with one whose heap is gone.
+                (*ppOutAllocation)->ReleaseThis();
+                *ppOutAllocation = nullptr;
             }
             return hr;
         }
@@ -7284,11 +7288,8 @@ Synchronized internally with a mutex.
 
             // TODO: Original MA wanted alignment from the desc struct, but we don't specify that. 
             // Is there any reason using output from GetResourceAllocationInfo would be suboptimal?
-            ResourceAllocationInfo info;
-            m_Device.GetResourceAllocationInfo(createParams.GetResourceDesc(), 1, &info);
-
             Allocation* alloc = m_AllocationObjectAllocator.Allocate(
-                this, resourceSize, info.alignment);
+                this, resourceSize, resourceInfo.alignment);
             alloc->InitCommitted(committedAllocParams.m_List);
             alloc->SetResourcePointer(std::move(ptr), createParams.GetResourceDesc());
             alloc->SetPrivateData(pPrivateData);
@@ -7534,7 +7535,8 @@ Synchronized internally with a mutex.
 
     ResourceAllocationInfo AllocatorPimpl::GetResourceAllocationInfoNative(const ResourceDesc& resourceDesc) const
     {
-        ResourceAllocationInfo info;
+        // A query that fails before it writes anything must read as failed (GetResourceAllocationInfoMiddle).
+        ResourceAllocationInfo info{ 0, 1, UINT64_MAX };
         m_Device.GetResourceAllocationInfo(&resourceDesc, 1, &info);
 		return info;
     }
@@ -9050,6 +9052,7 @@ Synchronized internally with a mutex.
         m_GlobalStats.bytesMoved += m_PassStats.bytesMoved;
         m_GlobalStats.heapsFreed += m_PassStats.heapsFreed;
         m_PassStats = { 0 };
+        m_IgnoredAllocs = 0;
 
         // Blocks with immovable allocations go to the front of their vector at the next BeginPass (RefreshCursor), so
         // later passes do not take moves out of them again.
@@ -9425,6 +9428,13 @@ Synchronized internally with a mutex.
             state.avgAllocSize += metadata->GetSize();
         }
 
+        // Only kept empty blocks: there is nothing to average or to move. The next pass counts again.
+        if (allocCount == 0)
+        {
+            state.avgFreeSize = 0;
+            state.avgAllocSize = UINT64_MAX;
+            return;
+        }
         state.avgAllocSize = (state.avgAllocSize - state.avgFreeSize) / allocCount;
         state.avgFreeSize /= freeCount;
     }
@@ -9539,12 +9549,12 @@ Synchronized internally with a mutex.
         return hr;
     }
 
-    HRESULT CreateVirtualBlock(const VirtualBlockDesc* pDesc, VirtualBlock** ppVirtualBlock)
+    Result CreateVirtualBlock(const VirtualBlockDesc* pDesc, VirtualBlock** ppVirtualBlock) noexcept
     {
         if (!pDesc || !ppVirtualBlock)
         {
             D3D12MA_ASSERT(0 && "Invalid arguments passed to CreateVirtualBlock.");
-            return E_INVALIDARG;
+            return Result::InvalidArgument;
         }
 
         D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
@@ -9553,7 +9563,7 @@ Synchronized internally with a mutex.
         SetupAllocationCallbacks(allocationCallbacks, pDesc->allocationCallbacks);
 
         *ppVirtualBlock = D3D12MA_NEW(allocationCallbacks, VirtualBlock)(allocationCallbacks, *pDesc);
-        return S_OK;
+        return Result::Ok;
     }
 
 #ifndef _D3D12MA_ALLOCATION_FUNCTIONS
@@ -9634,7 +9644,7 @@ Synchronized internally with a mutex.
         {
             const size_t nameCharCount = strlen(Name) + 1;
             m_name = D3D12MA_NEW_ARRAY(m_allocator->GetAllocs(), char, nameCharCount);
-            memcpy((void*)m_name, Name, nameCharCount * sizeof(WCHAR));
+            memcpy((void*)m_name, Name, nameCharCount * sizeof(char));
         }
     }
 
@@ -10032,8 +10042,8 @@ Synchronized internally with a mutex.
                     ResourceDesc resourceDesc = *pResourceDesc;
                     if (systemMemory)
                         resourceDesc.heapType = HeapType::SystemMemory;
-                    else if (!desc.customPool)
-                        resourceDesc.heapType = desc.heapType;
+                    else
+                        resourceDesc.heapType = desc.customPool ? desc.customPool->GetDesc().heapType : desc.heapType;
                     return m_Pimpl->CreateResource(&desc,
                         CreateResourceParams(&resourceDesc, NumCastableFormats, pCastableFormats),
                         ppAllocation, ResourcePtr{});

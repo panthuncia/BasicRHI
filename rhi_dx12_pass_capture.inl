@@ -427,7 +427,7 @@
 	}
 
 	static notes::Sink* Dx12BeginPassCapture(const CommandList& a_list, const char* a_pass) noexcept {
-		if (!a_list.IsValid() || a_list.vt != &g_clvt) return nullptr;
+		if (!a_list.IsValid() || memcheck::BackendTable(a_list.vt) != &g_clvt) return nullptr;
 		auto* list = dx12_detail::CL(&a_list);
 		if (!list || !list->dev || !list->dev->capture.enabled.load(std::memory_order_relaxed)) return nullptr;
 		if (list->bundle || list->type == D3D12_COMMAND_LIST_TYPE_COPY || !list->open) {

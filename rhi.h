@@ -770,6 +770,9 @@ namespace rhi {
 	// The command list sets it whenever PushConstants writes either dword of a non-zero address, and again after BindLayout and
 	// after an ExecuteIndirect whose signature sets it (IndirectArgKind::ConstantBuffer). An address must be a multiple of 256,
 	// and the data must stay unchanged from the time it is set until the draws that read it are done.
+	// How an indirect command changes a PushAddress buffer differs. D3D12: with an IndirectArgKind::ConstantBuffer argument;
+	// CreateCommandSignature fails with InvalidArgument when a Constant argument covers a dword of the address. Vulkan: with a
+	// Constant argument over the address; a ConstantBuffer argument is Unsupported.
 	enum class LayoutRangeSource : uint32_t {
 		HeapSlot,         // binding b reads descriptor heap slot b
 		IndirectIndex,    // binding (binding + i) reads the heap slot whose index (uint32) is at record + recordOffset + 4 * i;
@@ -814,11 +817,13 @@ namespace rhi {
 	};
 
 	struct StaticSamplerDesc {
+		// A border colour of BorderPreset::Custom must equal one of the other presets when an address mode is Border: CreatePipelineLayout
+		// fails with Unsupported otherwise.
 		SamplerDesc sampler;
 		ShaderStage visibility = ShaderStage::All;
 		uint32_t set = 0;            // DX12 RegisterSpace / Vulkan set index
 		uint32_t binding = 0;        // DX12 ShaderRegister / Vulkan binding
-		uint32_t arrayCount = 1;
+		uint32_t arrayCount = 1;     // the sampler at `arrayCount` elements: DX12 registers from ShaderRegister on / the Vulkan binding's array
 	};
 
 	enum PipelineLayoutFlags : uint32_t { PF_None = 0, PF_AllowInputAssembler = 1 << 0 }; // only for graphics pipelines
@@ -2144,7 +2149,9 @@ namespace rhi {
 		StoreOp storeOp = StoreOp::Store;
 		ClearValue clear{};
 		ResourceHandle resource{};  // Required for LoadOp::DontCare (DiscardResource)
-		int8_t mipSlice = -1; // Required for LoadOp::DontCare when discarding a specific mip level of a texture
+		// For LoadOp::DontCare: the mip level of `rtv`, of which the view's array slices are discarded. -1 discards the whole texture, so
+		// only a view of a single-subresource texture, or a first use of all of it, may leave it.
+		int8_t mipSlice = -1;
 	};
 
 	struct DepthAttachment {
@@ -2883,6 +2890,7 @@ namespace rhi {
 		constexpr void Reset() noexcept { impl = nullptr; vt = nullptr; }
 		const TimelineHandle& GetHandle() const noexcept { return handle; }
 		uint64_t GetCompletedValue() noexcept { return vt->getCompletedValue(this); }
+		// WaitTimeout past timeout_ms, InvalidArgument for a destroyed timeline, a device error when the device was lost.
 		Result HostWait(const uint64_t p, uint32_t timeout_ms = UINT32_MAX) noexcept { return vt->hostWait(this, p, timeout_ms); }
 		void SetName(const char* n) noexcept { vt->setName(this, n); }
 		/** @brief Signals the value from the CPU. Values must rise. Unsupported (older backend) when hostSignal is null. */
@@ -2944,7 +2952,12 @@ namespace rhi {
 		}
 		constexpr bool IsValid() const noexcept { return static_cast<bool>(*this); }
 		constexpr void Reset() noexcept { impl = nullptr; vt = nullptr; }
+		// Every wait and signal names a live timeline and a value other than 0 and UINT64_MAX, and a signal's value is above every value
+		// submitted for its timeline before (on any queue, or by the host), earlier signals of the same call included. Otherwise
+		// InvalidArgument, with no list run and nothing waited on or signalled. Vulkan does not check that the value rises on a timeline
+		// opened from a D3D12 fence, which D3D12 signals too.
 		Result Submit(Span<CommandList> lists, const SubmitDesc& s = {}) noexcept;
+		// The value under the same rule.
 		Result Signal(const TimelinePoint& p) noexcept;
 		Result Wait(const TimelinePoint& p) noexcept;
 		void CheckDebugMessages() noexcept;

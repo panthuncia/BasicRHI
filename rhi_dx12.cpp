@@ -1,4 +1,5 @@
 #include "rhi_dx12.h"
+#include "rhi_memcheck.h"
 #include "rhi_interop_dx12.h"
 // No ATL (atlbase.h): clang-cl cross toolchains lack it. ComPtr is WRL's, from rhi_dx12.h.
 #include <d3d12sdklayers.h>   // ID3D12DebugDevice + D3D12_RLDO_*
@@ -3466,7 +3467,6 @@ namespace rhi {
 
 			// Static samplers
 			std::vector<D3D12_STATIC_SAMPLER_DESC> ssmps;
-			ssmps.reserve(ld.staticSamplers.size);
 			for (uint32_t i = 0; i < ld.staticSamplers.size; ++i) {
 				const auto& ss = ld.staticSamplers.data[i];
 				D3D12_STATIC_SAMPLER_DESC s{};
@@ -3479,13 +3479,19 @@ namespace rhi {
 				s.ComparisonFunc = ss.sampler.compareEnable ? ToDX(ss.sampler.compareOp) : D3D12_COMPARISON_FUNC_NEVER;
 				s.MinLOD = EffectiveDxMinLod(ss.sampler);
 				s.MaxLOD = EffectiveDxMaxLod(ss.sampler);
-				s.ShaderRegister = ss.binding; // binding -> ShaderRegister
 				s.RegisterSpace = ss.set;     // set -> RegisterSpace
 				s.ShaderVisibility = ToDx12Vis(ss.visibility);
-				s.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+				if (!DxStaticBorderColor(ss.sampler, s.BorderColor)) {
+					spdlog::error("DX12 CreatePipelineLayout: the static sampler at space {} register {} has the border colour ({}, {}, {}, {}); a static sampler takes "
+						"transparent black, opaque black or opaque white", ss.set, ss.binding, ss.sampler.borderColor[0], ss.sampler.borderColor[1],
+						ss.sampler.borderColor[2], ss.sampler.borderColor[3]);
+					RHI_FAIL(Result::Unsupported);
+				}
 				s.MaxAnisotropy = (ss.sampler.maxAnisotropy > 1) ? (std::min<uint32_t>(ss.sampler.maxAnisotropy, 16u)) : 1u;
-				ssmps.push_back(s);
-				// (arrayCount>1: add multiple entries or extend StaticSamplerDesc to carry per-binding arrays)
+				for (uint32_t element = 0; element < (std::max)(1u, ss.arrayCount); ++element) {
+					s.ShaderRegister = ss.binding + element;
+					ssmps.push_back(s);
+				}
 			}
 
 			// Root signature flags
@@ -4322,18 +4328,17 @@ namespace rhi {
 			if (!impl || !impl->pNativeDevice) {
 				return nullptr;
 			}
-			if (impl->dispatchRaysIndirectSignature) {
-				return impl->dispatchRaysIndirectSignature.Get();
-			}
-
-			D3D12_INDIRECT_ARGUMENT_DESC arg{};
-			arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
-			D3D12_COMMAND_SIGNATURE_DESC desc{};
-			desc.ByteStride = sizeof(D3D12_DISPATCH_RAYS_DESC);
-			desc.NumArgumentDescs = 1;
-			desc.pArgumentDescs = &arg;
-			HRESULT hr = impl->pNativeDevice->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&impl->dispatchRaysIndirectSignature));
-			return SUCCEEDED(hr) ? impl->dispatchRaysIndirectSignature.Get() : nullptr;
+			std::call_once(impl->dispatchRaysIndirectOnce, [impl] {
+				D3D12_INDIRECT_ARGUMENT_DESC arg{};
+				arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
+				D3D12_COMMAND_SIGNATURE_DESC desc{};
+				desc.ByteStride = sizeof(D3D12_DISPATCH_RAYS_DESC);
+				desc.NumArgumentDescs = 1;
+				desc.pArgumentDescs = &arg;
+				if (const HRESULT hr = impl->pNativeDevice->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&impl->dispatchRaysIndirectSignature)); FAILED(hr))
+					spdlog::error("DX12: the indirect ray dispatch signature could not be made (hr=0x{:08X})", static_cast<uint32_t>(hr));
+			});
+			return impl->dispatchRaysIndirectSignature.Get();
 		}
 
 		static Result d_createCommandSignature(Device* d,
@@ -4430,6 +4435,16 @@ namespace rhi {
 								i,
 								table.dword,
 								rootIndex);
+							RHI_FAIL(Result::InvalidArgument);
+						}
+					}
+					// A pushed address's root view is set by the command list, so a command that writes the address alone would still
+					// read the buffer pushed before.
+					for (const auto& buffer : L->pushAddressBuffers) {
+						if (buffer.pushRootIndex == rootIndex && uint64_t(buffer.dword) + 2 > constants.destOffset32 &&
+							buffer.dword < uint64_t(constants.destOffset32) + constants.num32) {
+							spdlog::error("DX12 CreateCommandSignature: root constant arg {} writes the address of push address buffer space {} register {}; "
+								"use an IndirectArgKind::ConstantBuffer argument", i, buffer.set, buffer.binding);
 							RHI_FAIL(Result::InvalidArgument);
 						}
 					}
@@ -4594,12 +4609,19 @@ namespace rhi {
 		}
 		static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) <= 64 && sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) <= 64 &&
 			sizeof(D3D12_CONSTANT_BUFFER_VIEW_DESC) <= 64 && sizeof(D3D12_SAMPLER_DESC) <= 64);
-		/** @brief a_copy: the slot's place in the heap's SRV copies (Dx12SrvCopies), or none. */
+		/** @brief A slot's place in its heap's SRV copies (Dx12SrvCopies), or none. */
+		struct Dx12SrvCopySlot {
+			Dx12SrvCopies* copies = nullptr;
+			uint32_t slot = 0;
+			D3D12_CPU_DESCRIPTOR_HANDLE place{};
+		};
 		static void Dx12CreateSrv(Dx12Device* impl, ID3D12Resource* a_resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* a_desc, D3D12_CPU_DESCRIPTOR_HANDLE a_dst,
-			D3D12_CPU_DESCRIPTOR_HANDLE a_copy = {}) noexcept {
+			const Dx12SrvCopySlot& a_copy = {}) noexcept {
 			impl->pNativeDevice->CreateShaderResourceView(a_resource, a_desc, a_dst);
-			if (a_copy.ptr)
-				impl->pNativeDevice->CreateShaderResourceView(a_resource, a_desc, a_copy);
+			if (a_copy.copies) {
+				impl->pNativeDevice->CreateShaderResourceView(a_resource, a_desc, a_copy.place);
+				a_copy.copies->Made(a_copy.slot);
+			}
 			Dx12NoteSlot(impl, a_dst, rhi::dx12::DescriptorSlotKind::Srv, a_resource, a_desc, sizeof(*a_desc));
 		}
 		static void Dx12CreateUav(Dx12Device* impl, ID3D12Resource* a_resource, ID3D12Resource* a_counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* a_desc,
@@ -4952,10 +4974,10 @@ namespace rhi {
 				return Result::InvalidArgument;
 			}
 			Dx12TapSlotView(impl, s, resource);
-			D3D12_CPU_DESCRIPTOR_HANDLE copy{};
+			Dx12SrvCopySlot copy{};
 			if (const auto* heap = impl->descHeaps.get(s.heap); heap->srvCopies) {
-				copy = heap->srvCopies->Make(impl->pNativeDevice.Get(), s.index);
-				if (!copy.ptr) {
+				copy = { heap->srvCopies.get(), s.index, heap->srvCopies->Reserve(impl->pNativeDevice.Get(), s.index) };
+				if (!copy.place.ptr) {
 					spdlog::error("DX12 CreateShaderResourceView: no memory for the CPU copy of slot {}", s.index);
 					return Result::OutOfMemory;
 				}
@@ -5175,6 +5197,10 @@ namespace rhi {
 			auto* heap = impl ? impl->descHeaps.get(first.heap) : nullptr;
 			if (!heap || !heap->srvCopies) return Result::Unsupported;
 			if (sources.size == 0) return Result::Ok;
+			if (uint64_t(first.index) + sources.size > heap->capacity) {
+				spdlog::error("DX12 CopyShaderResourceViews: slots {} to {} are past the heap's {}", first.index, uint64_t(first.index) + sources.size - 1, heap->capacity);
+				return Result::InvalidArgument;
+			}
 			constexpr uint32_t kBatch = 128;
 			for (uint32_t i = 0; i < sources.size; ++i)
 				if (!heap->srvCopies->Find(sources.data[i]).ptr) {
@@ -5580,6 +5606,10 @@ namespace rhi {
 				return Result::Unsupported;
 			}
 			impl->pNativeDevice->CreateRenderTargetView(pRes, &r, dst);
+			if (const auto* heap = impl->descHeaps.get(s.heap); heap->rtvSlices && s.index < heap->rtvSlices->size()) {
+				const bool array = rd.dimension == RtvDim::Texture1DArray || rd.dimension == RtvDim::Texture2DArray || rd.dimension == RtvDim::Texture2DMSArray;
+				(*heap->rtvSlices)[s.index] = array ? Dx12RtvSlices{ rd.range.baseLayer, rd.range.layerCount } : Dx12RtvSlices{};
+			}
 			Dx12KeptNoteSlot(dst.ptr, pRes, "render target view");
 			Dx12CaptureSlot(impl, dst, rhi::dx12::DescriptorSlotKind::Rtv, pRes, &r, sizeof(r));
 			return Result::Ok;
@@ -7043,24 +7073,39 @@ namespace rhi {
 				BreakIfDebugging();
 				return {}; // TODO: partial?
 			}
-			// D3D12 subresource layout: Mip + Array*NumMips + Plane*NumMips*ArraySize
-			const UINT firstSubresource =
-				firstMip + firstArray * mipLevels + firstPlane * mipLevels * arrayLayers;
-
 			std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> placed(totalSubs);
 			std::vector<UINT>  numRows(totalSubs);
 			std::vector<UINT64> rowSizes(totalSubs);
 			UINT64 totalBytes = 0;
 
-			impl->pNativeDevice->GetCopyableFootprints(
-				&desc,
-				firstSubresource,
-				totalSubs,
-				in.baseOffset,
-				placed.data(),
-				numRows.data(),
-				rowSizes.data(),
-				&totalBytes);
+			// D3D12 subresource layout: Mip + Array*NumMips + Plane*NumMips*ArraySize. One native call lays out consecutive subresources,
+			// so a range that skips mips or slices takes a call for each run it holds, one behind the other as a single call places them.
+			UINT run = mipCount;
+			if (mipCount == mipLevels) {
+				run *= arrayCount;
+				if (arrayCount == arrayLayers) run *= planeCount;
+			}
+			for (UINT done = 0; done < totalSubs; done += run) {
+				const UINT slice = done / mipCount;
+				const UINT firstSubresource =
+					firstMip + (firstArray + slice % arrayCount) * mipLevels + (firstPlane + slice / arrayCount) * mipLevels * arrayLayers;
+				totalBytes = (totalBytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~UINT64(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+				UINT64 runBytes = 0;
+				impl->pNativeDevice->GetCopyableFootprints(
+					&desc,
+					firstSubresource,
+					run,
+					in.baseOffset + totalBytes,
+					placed.data() + done,
+					numRows.data() + done,
+					rowSizes.data() + done,
+					&runBytes);
+				if (runBytes == UINT64_MAX) {
+					BreakIfDebugging();
+					return {};
+				}
+				totalBytes += runBytes;
+			}
 
 			// Pack back into RHI-friendly structure
 			for (UINT i = 0; i < totalSubs; ++i) {
@@ -7273,11 +7318,14 @@ namespace rhi {
 			record.queueKind = static_cast<uint32_t>(queue.GetKind());
 			record.commandListCount = commandListCount;
 			Dx12CopyTimelineRecordSource(record.source, sizeof(record.source), source);
-			timeline.recentSignals.push_back(record);
-			while (timeline.recentSignals.size() > 32) {
-				timeline.recentSignals.pop_front();
+			{
+				const std::lock_guard lock(*timeline.historyMutex);
+				timeline.recentSignals.push_back(record);
+				while (timeline.recentSignals.size() > 32) {
+					timeline.recentSignals.pop_front();
+				}
 			}
-			timeline.lastSubmittedSignalValue = (std::max)(timeline.lastSubmittedSignalValue, value);
+			timeline.RaiseSubmittedSignal(value);
 		}
 
 		/** @brief Hang mode: the queue waits on or signals the timeline in its next submission, noted for the check at its destruction. */
@@ -7315,6 +7363,7 @@ namespace rhi {
 			record.queueHandleGeneration = queue.GetQueueHandle().generation;
 			record.queueKind = static_cast<uint32_t>(queue.GetKind());
 			Dx12CopyTimelineRecordSource(record.source, sizeof(record.source), source);
+			const std::lock_guard lock(*timeline.historyMutex);
 			timeline.recentWaits.push_back(record);
 			while (timeline.recentWaits.size() > 32) {
 				timeline.recentWaits.pop_front();
@@ -7345,6 +7394,14 @@ namespace rhi {
 				LogDredData();
 				return;
 			}
+			// Copied, so a queue noting a wait does not stand behind the log.
+			std::deque<Dx12Timeline::SignalRecord> recentSignals;
+			std::deque<Dx12Timeline::WaitRecord> recentWaits;
+			{
+				const std::lock_guard lock(*timeline.historyMutex);
+				recentSignals = timeline.recentSignals;
+				recentWaits = timeline.recentWaits;
+			}
 			spdlog::critical(
 				"DX12 timeline diagnostics [{}]: timeline(index={}, gen={}, name='{}') completed={} lastSubmittedSignal={} recentSignals={} recentWaits={}",
 				context ? context : "",
@@ -7352,10 +7409,10 @@ namespace rhi {
 				handle.generation,
 				timeline.debugName,
 				completedValue,
-				timeline.lastSubmittedSignalValue,
-				timeline.recentSignals.size(),
-				timeline.recentWaits.size());
-			for (const auto& signal : timeline.recentSignals) {
+				timeline.SubmittedSignal(),
+				recentSignals.size(),
+				recentWaits.size());
+			for (const auto& signal : recentSignals) {
 				spdlog::critical(
 					"  recent signal: source={} value={} completedBefore={} queueHandle(index={}, gen={}) queueKind={} commandLists={}",
 					signal.source,
@@ -7366,7 +7423,7 @@ namespace rhi {
 					signal.queueKind,
 					signal.commandListCount);
 			}
-			for (const auto& wait : timeline.recentWaits) {
+			for (const auto& wait : recentWaits) {
 				spdlog::critical(
 					"  recent wait: source={} value={} completedBefore={} queueHandle(index={}, gen={}) queueKind={}",
 					wait.source,
@@ -7528,6 +7585,11 @@ namespace rhi {
 					spdlog::critical("DX12 stall readback: the copy list did not close");
 					return;
 				}
+				std::vector<Microsoft::WRL::ComPtr<IUnknown>> used{ readback, allocator, list };
+				for (const auto& item : items) {
+					used.push_back(item.record->argument);
+					if (item.record->count) used.push_back(item.record->count);
+				}
 				ID3D12CommandList* lists[] = { list.Get() };
 				notes::NativeSubmit(QueueKind::Copy, "stall readback");
 				copyQueue->ExecuteCommandLists(1, lists);
@@ -7536,6 +7598,7 @@ namespace rhi {
 				while (fence->GetCompletedValue() < 1 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				if (fence->GetCompletedValue() < 1) {
 					spdlog::critical("DX12 stall readback: the copy queue did not finish in a second");
+					impl->lateCopies.Keep(fence, std::move(used));
 					return;
 				}
 				void* mapped = nullptr;
@@ -7659,11 +7722,16 @@ namespace rhi {
 		static void Dx12WaitForSubmittedSignals(Dx12Device* a_dev, const SubmitDesc& a_submit, Span<CommandList> a_lists) noexcept {
 			for (const auto& w : a_submit.waits) {
 				const auto* TL = a_dev->timelines.get(w.t);
-				if (!TL || TL->recentSignals.empty())
+				if (!TL)
 					continue;
-				const auto submitted = [&] { return *static_cast<const volatile uint64_t*>(&TL->lastSubmittedSignalValue); };
+				const auto submitted = [&] { return TL->SubmittedSignal(); };
 				if (submitted() >= w.value)
 					continue;
+				{
+					const std::lock_guard lock(*TL->historyMutex);
+					if (TL->recentSignals.empty())
+						continue;
+				}
 				const auto start = std::chrono::steady_clock::now();
 				while (submitted() < w.value && std::chrono::steady_clock::now() - start < std::chrono::seconds(2))
 					std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -7851,6 +7919,53 @@ namespace rhi {
 			return begins;
 		}
 
+		/** @brief Whether a queue may signal the value: above every value submitted for the timeline, and a_above. Logs one that is not. */
+		static bool Dx12SignalRises(const char* a_who, const TimelinePoint& a_point, const Dx12Timeline& a_timeline, uint64_t a_above = 0) noexcept {
+			const uint64_t last = (std::max)(a_timeline.SubmittedSignal(), a_above);
+			if (a_point.value > last)
+				return true;
+			spdlog::error("{} refused: the signal of timeline(index={}, gen={}, name='{}') to {} is not above its last submitted signal {}", a_who, a_point.t.index,
+				a_point.t.generation, a_timeline.debugName, a_point.value, last);
+			BreakIfDebugging();
+			return false;
+		}
+
+		/** @brief Checks a submission's waits and signals, before the queue is given any of it. */
+		static Result Dx12CheckSubmitPoints(Dx12Device* a_dev, const SubmitDesc& a_submit) noexcept {
+			const auto check = [&](const TimelinePoint& a_point, const char* a_what) {
+				auto* TL = a_dev->timelines.get(a_point.t);
+				if (!TL || !TL->fence) {
+					RHI_FAIL(Result::InvalidArgument);
+				}
+				if (a_point.value == 0 || a_point.value == UINT64_MAX) {
+					spdlog::error("q_submit refused: {} timeline(index={}, gen={}, name='{}') with the invalid value {}", a_what, a_point.t.index, a_point.t.generation,
+						TL->debugName, a_point.value);
+					RHI_FAIL(Result::InvalidArgument);
+				}
+				if (const uint64_t completed = TL->fence->GetCompletedValue(); completed == UINT64_MAX) {
+					Dx12LogTimelineHistory("q_submit saw UINT64_MAX", a_point.t, *TL, completed);
+					LogDredData();
+					return Result::InvalidArgument;
+				}
+				return Result::Ok;
+			};
+			for (uint32_t i = 0; i < a_submit.waits.size; ++i)
+				if (const Result result = check(a_submit.waits.data[i], "a wait on"); result != Result::Ok)
+					return result;
+			for (uint32_t i = 0; i < a_submit.signals.size; ++i) {
+				const TimelinePoint& signal = a_submit.signals.data[i];
+				if (const Result result = check(signal, "a signal of"); result != Result::Ok)
+					return result;
+				uint64_t earlier = 0;
+				for (uint32_t j = 0; j < i; ++j)
+					if (const TimelinePoint& other = a_submit.signals.data[j]; other.t.index == signal.t.index && other.t.generation == signal.t.generation)
+						earlier = (std::max)(earlier, other.value);
+				if (!Dx12SignalRises("q_submit", signal, *a_dev->timelines.get(signal.t), earlier))
+					return Result::InvalidArgument;
+			}
+			return Result::Ok;
+		}
+
 		static Result q_submit(Queue* q, Span<CommandList> lists, const SubmitDesc& s) noexcept {
 			auto* qs = dx12_detail::QState(q);
 			auto* dev = qs->dev;
@@ -7895,28 +8010,17 @@ namespace rhi {
 			}
 #endif
 
+			if (const Result result = Dx12CheckSubmitPoints(dev, s); result != Result::Ok) {
+				return result;
+			}
+
 			// Pre-waits
 			for (auto& w : s.waits) {
 				auto* TL = dev->timelines.get(w.t); if (!TL) {
 					RHI_FAIL(Result::InvalidArgument);
 				}
-				if (w.value == 0 || w.value == UINT64_MAX) {
-					spdlog::error(
-						"q_submit pre-wait rejected invalid timeline value: timeline(index={}, gen={}, name='{}') value={}",
-						w.t.index,
-						w.t.generation,
-						TL->debugName,
-						w.value);
-					return Result::InvalidArgument;
-				}
-				const uint64_t completedBefore = TL->fence ? TL->fence->GetCompletedValue() : 0;
-				Dx12RecordTimelineWait(*TL, *q, w.value, completedBefore, "q_submit");
+				Dx12RecordTimelineWait(*TL, *q, w.value, TL->fence->GetCompletedValue(), "q_submit");
 				Dx12NoteTimelineQueueRef(dev, qs, *TL, w.value, true);
-				if (completedBefore == UINT64_MAX) {
-					Dx12LogTimelineHistory("q_submit pre-wait saw UINT64_MAX", w.t, *TL, completedBefore);
-					LogDredData();
-					return Result::InvalidArgument;
-				}
 				if (FAILED(qs->pNativeQueue->Wait(TL->fence.Get(), w.value))) {
 					RHI_FAIL(Result::InvalidArgument);
 				}
@@ -8002,35 +8106,12 @@ namespace rhi {
 				auto* TL = dev->timelines.get(sgn.t); if (!TL) {
 					RHI_FAIL(Result::InvalidArgument);
 				}
-				if (sgn.value == 0 || sgn.value == UINT64_MAX) {
-					spdlog::error(
-						"q_submit post-signal: attempted to signal timeline(index={}, gen={}) "
-						"with invalid value {} via SubmitDesc. Break to inspect callstack.",
-						sgn.t.index, sgn.t.generation, sgn.value);
-					BreakIfDebugging();
-					return Result::InvalidArgument;
-				}
-				const uint64_t completedBefore = TL->fence ? TL->fence->GetCompletedValue() : 0;
+				const uint64_t completedBefore = TL->fence->GetCompletedValue();
 				if (completedBefore == UINT64_MAX) {
 					Dx12LogTimelineHistory("q_submit post-signal saw UINT64_MAX before signal", sgn.t, *TL, completedBefore);
 					LogDredData();
 					return Result::InvalidArgument;
 				}
-#if BUILD_TYPE == BUILD_DEBUG
-				{
-					auto last = qs->lastSignaledValue.find(sgn.t);
-					if (last != qs->lastSignaledValue.end() && sgn.value <= last->second) {
-						spdlog::error(
-							"q_submit post-signal monotonicity violation: timeline(index={}, gen={}) "
-							"attempted value={} but lastSignaled={}",
-							sgn.t.index, sgn.t.generation,
-							sgn.value, last->second);
-						BreakIfDebugging();
-						continue;
-					}
-					qs->lastSignaledValue[sgn.t] = sgn.value;
-				}
-#endif
 				Dx12NoteTimelineQueueRef(dev, qs, *TL, sgn.value, false);
 				if (const auto hr = qs->pNativeQueue->Signal(TL->fence.Get(), sgn.value); FAILED(hr)) {
 					RHI_FAIL(ToRHI(hr));
@@ -8064,7 +8145,7 @@ namespace rhi {
 					const uint64_t value = qs->progressSubmitted + 1;
 					if (SUCCEEDED(qs->pNativeQueue->Signal(progress->fence.Get(), value))) {
 						qs->progressSubmitted = value;
-						progress->lastSubmittedSignalValue = value;
+						progress->RaiseSubmittedSignal(value);
 						if (Dx12ListLifetimeMode() > 0) {
 							// The submission's first signal: the GPU signals it once the lists are done, before the later ones.
 							// A caller that waits on it may reuse the lists before the queue's progress fence follows.
@@ -10650,19 +10731,9 @@ namespace rhi {
 				LogDredData();
 				return Result::InvalidArgument;
 			}
-#if BUILD_TYPE == BUILD_DEBUG
-			auto last = qs->lastSignaledValue.find(p.t);
-			if (last != qs->lastSignaledValue.end() && p.value <= last->second) {
-				spdlog::error(
-					"q_signal monotonicity violation: timeline(index={}, gen={}) "
-					"attempted value={} but lastSignaled={}",
-					p.t.index, p.t.generation,
-					p.value, last->second);
-				BreakIfDebugging();
- 				return Result::InvalidArgument; // must be strictly greater
+			if (!Dx12SignalRises("q_signal", p, *TL)) {
+				return Result::InvalidArgument;
 			}
-			qs->lastSignaledValue[p.t] = p.value;
-#endif
 			Dx12NoteTimelineQueueRef(qs->dev, qs, *TL, p.value, false);
 			const HRESULT hr = qs->pNativeQueue->Signal(TL->fence.Get(), p.value);
 			if (FAILED(hr)) {
@@ -11370,17 +11441,26 @@ namespace rhi {
 						// Placed RT/DS resources in shared heaps must be initialized by a
 						// clear, copy, or discard before their first draw. The graph records
 						// the attachment transition in this same command list, so discard the
-						// exact mip after that transition and before binding the attachment.
+						// view's mip and slices after that transition and before binding the attachment.
 						if (auto* resource = l->dev->resources.get(p.colors.data[i].resource);
 							resource && resource->res) {
-							D3D12_DISCARD_REGION region{};
-							const D3D12_DISCARD_REGION* regionPtr = nullptr;
 							if (p.colors.data[i].mipSlice >= 0) {
-								region.FirstSubresource = static_cast<UINT>(p.colors.data[i].mipSlice);
-								region.NumSubresources = 1;
-								regionPtr = &region;
+								const D3D12_RESOURCE_DESC desc = resource->res->GetDesc();
+								const UINT layers = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
+								const DescriptorSlot rtv = p.colors.data[i].rtv;
+								Dx12RtvSlices slices{};
+								if (const auto* heap = l->dev->descHeaps.get(rtv.heap); heap && heap->rtvSlices && rtv.index < heap->rtvSlices->size())
+									slices = (*heap->rtvSlices)[rtv.index];
+								for (UINT slice = slices.first; slice < layers && slice - slices.first < slices.count; ++slice) {
+									D3D12_DISCARD_REGION region{};
+									region.FirstSubresource = static_cast<UINT>(p.colors.data[i].mipSlice) + slice * desc.MipLevels;
+									region.NumSubresources = 1;
+									l->cl->DiscardResource(resource->res.Get(), &region);
+								}
 							}
-							l->cl->DiscardResource(resource->res.Get(), regionPtr);
+							else {
+								l->cl->DiscardResource(resource->res.Get(), nullptr);
+							}
 						}
 					}
 				}
@@ -12467,11 +12547,8 @@ namespace rhi {
 
 			// Resource to clear
 			ID3D12Resource* res = nullptr;
-			if (u.resource.IsTexture()) {
-				res = impl->resources.get(u.resource.GetHandle())->res.Get();
-			}
-			else {
-				res = impl->resources.get(u.resource.GetHandle())->res.Get();
+			if (const auto* target = impl->resources.get(u.resource.GetHandle())) {
+				res = target->res.Get();
 			}
 			if (!res) {
 				BreakIfDebugging();
@@ -12510,11 +12587,8 @@ namespace rhi {
 			}
 
 			ID3D12Resource* res = nullptr;
-			if (u.resource.IsTexture()) {
-				res = impl->resources.get(u.resource.GetHandle())->res.Get();
-			}
-			else {
-				res = impl->resources.get(u.resource.GetHandle())->res.Get();
+			if (const auto* target = impl->resources.get(u.resource.GetHandle())) {
+				res = target->res.Get();
 			}
 			if (!res) {
 				BreakIfDebugging();
@@ -13111,7 +13185,12 @@ namespace rhi {
 				return;
 			} break;
 			case WorkGraphDispatchMode::NodeGpuInput: {
-				d.NodeGPUInput = l->dev->resources.get(desc.nodeGpuInput.inputBuffer)->BufferAddress() + desc.nodeGpuInput.inputAddressOffset;
+				const auto* input = l->dev->resources.get(desc.nodeGpuInput.inputBuffer);
+				if (!input || !input->res) {
+					BreakIfDebugging();
+					return;
+				}
+				d.NodeGPUInput = input->BufferAddress() + desc.nodeGpuInput.inputAddressOffset;
 				l->cl->DispatchGraph(&d);
 				return;
 			} break;
@@ -13124,7 +13203,12 @@ namespace rhi {
 				return;
 			} break;
 			case WorkGraphDispatchMode::MultiNodeGpuInput: {
-				d.MultiNodeGPUInput = l->dev->resources.get(desc.multiNodeGpuInput.inputBuffer)->BufferAddress() + desc.multiNodeGpuInput.inputAddressOffset;
+				const auto* input = l->dev->resources.get(desc.multiNodeGpuInput.inputBuffer);
+				if (!input || !input->res) {
+					BreakIfDebugging();
+					return;
+				}
+				d.MultiNodeGPUInput = input->BufferAddress() + desc.multiNodeGpuInput.inputAddressOffset;
 				l->cl->DispatchGraph(&d);
 			} break;
 			default:
@@ -14122,20 +14206,23 @@ namespace rhi {
 			if (FAILED(TL->fence->Signal(value))) {
 				RHI_FAIL(Result::Failed);
 			}
-			std::atomic_ref<uint64_t> submitted(TL->lastSubmittedSignalValue);
-			uint64_t seen = submitted.load(std::memory_order_relaxed);
-			while (seen < value && !submitted.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {}
+			TL->RaiseSubmittedSignal(value);
 			return Result::Ok;
 		}
 
 		static Result tl_timelineHostWait(Timeline* tl, const uint64_t p, uint32_t timeout_ms) noexcept {
 			auto* TL = dx12_detail::TL(tl);
+			if (!TL || !TL->fence) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			// Held past the wait, during which another thread may destroy the timeline.
+			const Microsoft::WRL::ComPtr<ID3D12Fence> fence = TL->fence;
 			HANDLE e = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 			if (!e) {
 				BreakIfDebugging();
 				return Result::Failed;
 			}
-			HRESULT hr = TL->fence->SetEventOnCompletion(p, e);
+			HRESULT hr = fence->SetEventOnCompletion(p, e);
 			if (FAILED(hr)) {
 				CloseHandle(e);
 				BreakIfDebugging();
@@ -14146,6 +14233,18 @@ namespace rhi {
 			CloseHandle(e);
 			if (waitResult == WAIT_TIMEOUT) {
 				return Result::WaitTimeout;
+			}
+			if (waitResult != WAIT_OBJECT_0) {
+				RHI_FAIL(Result::Failed);
+			}
+			// A removed device sets its fences to UINT64_MAX, which ends the wait without the work.
+			if (fence->GetCompletedValue() == UINT64_MAX) {
+				Microsoft::WRL::ComPtr<ID3D12Device> device;
+				if (SUCCEEDED(fence->GetDevice(IID_PPV_ARGS(&device)))) {
+					if (const HRESULT removed = device->GetDeviceRemovedReason(); FAILED(removed)) {
+						return ToRHI(removed);
+					}
+				}
 			}
 			return Result::Ok;
 		}
@@ -14460,6 +14559,7 @@ namespace rhi {
 			Dx12ClosePipelineCacheLocked(this);
 		}
 
+		lateCopies.Clear();
 		swapchains.clear();
 		queryPools.clear();
 		heaps.clear();
@@ -15282,7 +15382,7 @@ namespace rhi {
 
 		Result import_resource(Device device, ID3D12Resource* resource, ResourcePtr& out) noexcept
 		{
-			if (!device || device.vt != &g_devvt || !device.impl || !resource)
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || !device.impl || !resource)
 				return Result::InvalidArgument;
 
 			auto* impl = static_cast<Dx12Device*>(device.impl);
@@ -15324,8 +15424,9 @@ namespace rhi {
 		Result export_shared_resource(Device device, Resource resource, ExternalHandle& out) noexcept
 		{
 			out.Reset();
-			if (!device || device.vt != &g_devvt || resource.impl != device.impl ||
-				(resource.vt != &g_buf_rvt && resource.vt != &g_tex_rvt)) {
+			const auto* resourceTable = memcheck::BackendTable(resource.vt);
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || resource.impl != device.impl ||
+				(resourceTable != &g_buf_rvt && resourceTable != &g_tex_rvt)) {
 				return Result::InvalidArgument;
 			}
 			auto* impl = static_cast<Dx12Device*>(device.impl);
@@ -15344,7 +15445,7 @@ namespace rhi {
 		Result export_shared_heap(Device device, Heap heap, ExternalHandle& out) noexcept
 		{
 			out.Reset();
-			if (!device || device.vt != &g_devvt || heap.impl != device.impl || heap.vt != &g_hevt) {
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || heap.impl != device.impl || heap.vt != &g_hevt) {
 				return Result::InvalidArgument;
 			}
 			auto* impl = static_cast<Dx12Device*>(device.impl);
@@ -15361,7 +15462,7 @@ namespace rhi {
 		Result export_shared_timeline(Device device, Timeline timeline, ExternalHandle& out) noexcept
 		{
 			out.Reset();
-			if (!device || device.vt != &g_devvt || timeline.impl != device.impl || timeline.vt != &g_tlvt) {
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || timeline.impl != device.impl || timeline.vt != &g_tlvt) {
 				return Result::InvalidArgument;
 			}
 			auto* impl = static_cast<Dx12Device*>(device.impl);
@@ -15379,7 +15480,7 @@ namespace rhi {
 	namespace dx12 {
 		uint32_t DumpTimelineHistories(Device device) noexcept
 		{
-			if (!device || device.vt != &g_devvt || !device.impl)
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || !device.impl)
 				return 0;
 			auto* impl = static_cast<Dx12Device*>(device.impl);
 			uint32_t logged = 0;
@@ -15387,8 +15488,13 @@ namespace rhi {
 				std::shared_lock lock(impl->timelines.mutex);
 				for (uint32_t i = 0; i < impl->timelines.slots.size(); ++i) {
 					const auto& slot = impl->timelines.slots[i];
-					if (!slot.alive || (slot.obj.recentSignals.empty() && slot.obj.recentWaits.empty()))
+					if (!slot.alive)
 						continue;
+					{
+						const std::lock_guard historyLock(*slot.obj.historyMutex);
+						if (slot.obj.recentSignals.empty() && slot.obj.recentWaits.empty())
+							continue;
+					}
 					const uint64_t completed = slot.obj.fence ? slot.obj.fence->GetCompletedValue() : 0;
 					Dx12LogTimelineHistory("stall report", TimelineHandle{ i, slot.generation }, slot.obj, completed);
 					++logged;
@@ -15466,7 +15572,7 @@ namespace rhi {
 
 		std::string DescribeStalledQueues(Device device, bool a_kick) noexcept
 		{
-			if (!device || device.vt != &g_devvt || !device.impl)
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || !device.impl)
 				return {};
 			auto* impl = static_cast<Dx12Device*>(device.impl);
 			std::string text;
@@ -15518,7 +15624,7 @@ namespace rhi {
 
 		void EnableCaptureTables(Device device) noexcept
 		{
-			if (!device || device.vt != &g_devvt || !device.impl)
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || !device.impl)
 				return;
 			static_cast<Dx12Device*>(device.impl)->capture.enabled.store(true);
 			spdlog::info("DX12 capture tables: on; views, samplers and graphics pipelines made from now on are recorded");
@@ -15526,7 +15632,7 @@ namespace rhi {
 
 		bool CaptureTablesEnabled(Device device) noexcept
 		{
-			return device && device.vt == &g_devvt && device.impl && static_cast<Dx12Device*>(device.impl)->capture.enabled.load(std::memory_order_relaxed);
+			return device && memcheck::BackendDeviceVTable(device.vt) == &g_devvt && device.impl && static_cast<Dx12Device*>(device.impl)->capture.enabled.load(std::memory_order_relaxed);
 		}
 
 		bool DescribeDescriptorSlot(Device device, DescriptorHeapHandle heap, uint32_t slot, DescriptorSlotInfo& out) noexcept
@@ -15556,7 +15662,7 @@ namespace rhi {
 		void EnumerateBufferResources(Device device, std::vector<BufferResourceInfo>& out) noexcept
 		{
 			out.clear();
-			if (!device || device.vt != &g_devvt || !device.impl)
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || !device.impl)
 				return;
 			auto* impl = static_cast<Dx12Device*>(device.impl);
 			std::unordered_set<ID3D12Resource*> seen;
@@ -15646,7 +15752,7 @@ namespace rhi {
 			const DebugInstrumentationIssue& issue) {
 			(void)issue;
 			std::vector<InstrumentationExecutionDetailSnapshot> details;
-			if (!device || device.vt != &g_devvt || !device.impl) {
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || !device.impl) {
 				return details;
 			}
 
@@ -15662,7 +15768,7 @@ namespace rhi {
 		bool RetainInstrumentationExecutionDetail(
 			Device device,
 			uint64_t detailId) {
-			if (!device || device.vt != &g_devvt || !device.impl || !detailId) {
+			if (!device || memcheck::BackendDeviceVTable(device.vt) != &g_devvt || !device.impl || !detailId) {
 				return false;
 			}
 

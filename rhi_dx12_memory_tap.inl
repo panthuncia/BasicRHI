@@ -327,7 +327,7 @@
 		try {
 			struct Item { MemoryReadRequest* request; ID3D12Resource* source; uint64_t sourceOffset, at; };
 			std::vector<Item> items;
-			std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> held;
+			std::vector<Microsoft::WRL::ComPtr<IUnknown>> held;
 			uint64_t total = 0;
 			for (uint32_t i = 0; i < a_count; ++i) {
 				auto& request = a_requests[i];
@@ -385,6 +385,7 @@
 				for (auto& item : items) item.request->why = "the copy list did not close";
 				return false;
 			}
+			held.insert(held.end(), { readback, allocator, list });
 			ID3D12CommandList* lists[] = { list.Get() };
 			copyQueue->ExecuteCommandLists(1, lists);
 			copyQueue->Signal(fence.Get(), 1);
@@ -392,6 +393,7 @@
 			while (fence->GetCompletedValue() < 1 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			if (fence->GetCompletedValue() < 1) {
 				for (auto& item : items) item.request->why = "the copy queue did not finish in time";
+				impl->lateCopies.Keep(fence, std::move(held));
 				return false;
 			}
 			void* mapped = nullptr;

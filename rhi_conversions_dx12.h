@@ -4,6 +4,8 @@
 #include <resource_states.h>
 #include "rhi_dx12_headers.h"
 #include <cassert>
+#include <cstddef>
+#include <vector>
 
 namespace rhi {
 
@@ -436,6 +438,20 @@ namespace rhi {
 			out[2] = sd.borderColor[2]; out[3] = sd.borderColor[3]; break;
 		}
 	}
+	/** @brief A static sampler's border colour, one of three on D3D12. False when the sampler reads a border of another colour. */
+	inline static bool DxStaticBorderColor(const SamplerDesc& sd, D3D12_STATIC_BORDER_COLOR& out) noexcept {
+		out = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+		if (sd.borderPreset == BorderPreset::OpaqueBlack) { out = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK; return true; }
+		if (sd.borderPreset == BorderPreset::OpaqueWhite) { out = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE; return true; }
+		if (sd.borderPreset != BorderPreset::Custom) return true;
+		const float* c = sd.borderColor;
+		const auto is = [c](float rgb, float a) { return c[0] == rgb && c[1] == rgb && c[2] == rgb && c[3] == a; };
+		if (is(0.0f, 0.0f)) return true;
+		if (is(0.0f, 1.0f)) { out = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK; return true; }
+		if (is(1.0f, 1.0f)) { out = D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE; return true; }
+		return sd.addressU != AddressMode::Border && sd.addressV != AddressMode::Border && sd.addressW != AddressMode::Border;
+	}
+
 	inline static float EffectiveDxFixedLod(const SamplerDesc& sd) noexcept {
 		const float clampedMin = (std::max)(sd.minLod, 0.0f);
 		if (sd.maxLod < clampedMin) {
@@ -746,13 +762,19 @@ namespace rhi {
 		return d;
 	}
 
+	// The result points into outNodeInputs, which must outlive its use.
 	inline static D3D12_MULTI_NODE_CPU_INPUT ToDX(const WorkGraphMultiNodeCpuInput& input, std::vector<D3D12_NODE_CPU_INPUT>& outNodeInputs) noexcept {
-		D3D12_MULTI_NODE_CPU_INPUT d{};
-		d.NodeInputStrideInBytes = input.nodeInputByteStride;
-		d.NumNodeInputs = input.numNodeInputs;
+		const uint64_t stride = input.nodeInputByteStride ? input.nodeInputByteStride : sizeof(WorkGraphNodeCpuInput);
+		const auto* source = reinterpret_cast<const std::byte*>(input.nodeInputs);
+		outNodeInputs.clear();
+		outNodeInputs.reserve(input.numNodeInputs);
 		for (uint32_t i = 0; i < input.numNodeInputs; ++i) {
-			outNodeInputs.push_back(ToDX(input.nodeInputs[i]));
+			outNodeInputs.push_back(ToDX(*reinterpret_cast<const WorkGraphNodeCpuInput*>(source + i * stride)));
 		}
+		D3D12_MULTI_NODE_CPU_INPUT d{};
+		d.NumNodeInputs = input.numNodeInputs;
+		d.pNodeInputs = outNodeInputs.data();
+		d.NodeInputStrideInBytes = sizeof(D3D12_NODE_CPU_INPUT);
 		return d;
 	}
 }

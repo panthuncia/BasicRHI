@@ -530,8 +530,8 @@ namespace rhi {
 				return {};
 			return Place(slot);
 		}
-		// The slot's place for a new view, making its chunk. Null when the driver has no memory for it.
-		D3D12_CPU_DESCRIPTOR_HANDLE Make(ID3D12Device* device, uint32_t slot) noexcept {
+		// The slot's place for a new view, making its chunk. Null when the driver has no memory for it. Find gives the slot after Made.
+		D3D12_CPU_DESCRIPTOR_HANDLE Reserve(ID3D12Device* device, uint32_t slot) noexcept {
 			const size_t chunk = slot / kChunkSlots;
 			if (chunk < m_starts.size() && m_starts[chunk].load(std::memory_order_acquire) == 0) {
 				std::lock_guard lock(m_mutex);
@@ -542,9 +542,12 @@ namespace rhi {
 					m_starts[chunk].store(m_heaps[chunk]->GetCPUDescriptorHandleForHeapStart().ptr, std::memory_order_release);
 				}
 			}
+			return Place(slot);
+		}
+		// A view was written at the slot's place.
+		void Made(uint32_t slot) noexcept {
 			if (slot / 64 < m_made.size())
 				m_made[slot / 64].fetch_or(1ull << (slot % 64), std::memory_order_acq_rel);
-			return Place(slot);
 		}
 
 	private:
@@ -562,11 +565,20 @@ namespace rhi {
 		std::mutex m_mutex;
 	};
 
+	// The array slices a render target view covers.
+	struct Dx12RtvSlices {
+		uint32_t first = 0, count = 1;
+	};
+
 	struct Dx12DescriptorHeap {
 		Dx12DescriptorHeap() {}
 		explicit Dx12DescriptorHeap(Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> h, D3D12_DESCRIPTOR_HEAP_TYPE t, UINT incrementSize, bool sv, Dx12Device* d)
 			: heap(h), type(t), inc(incrementSize), shaderVisible(sv), dev(d) {
 			cpuStart = heap->GetCPUDescriptorHandleForHeapStart();
+			capacity = heap->GetDesc().NumDescriptors;
+			if (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) {
+				rtvSlices = std::make_shared<std::vector<Dx12RtvSlices>>(capacity);
+			}
 			if (shaderVisible) {
 				gpuStart = heap->GetGPUDescriptorHandleForHeapStart();
 			}
@@ -574,11 +586,13 @@ namespace rhi {
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 		D3D12_DESCRIPTOR_HEAP_TYPE type{};
 		UINT inc{ 0 };
+		uint32_t capacity = 0;
 		bool shaderVisible{ false };
 		D3D12_CPU_DESCRIPTOR_HANDLE cpuStart{};
 		D3D12_GPU_DESCRIPTOR_HANDLE gpuStart{};
 		Dx12Device* dev = nullptr;
 		std::shared_ptr<Dx12SrvCopies> srvCopies;  // a shader-visible CBV/SRV/UAV heap's
+		std::shared_ptr<std::vector<Dx12RtvSlices>> rtvSlices;  // an RTV heap's, by slot: what LoadOp::DontCare discards
 		std::shared_ptr<void> live;  // the live ledger's token
 #if BASICRHI_ENABLE_MEMORY_TAP
 		std::shared_ptr<MemorySlotTable> tapSlots;  // with the memory tap on: a shader-visible heap's constant buffers
@@ -626,10 +640,23 @@ namespace rhi {
 		explicit Dx12Timeline(Microsoft::WRL::ComPtr<ID3D12Fence> f, Dx12Device* d) : fence(f), dev(d) {}
 		Microsoft::WRL::ComPtr<ID3D12Fence> fence;
 		Dx12Device* dev = nullptr;
+		// The highest value a queue was given to signal, or the host signalled. Read and raised from any thread, through the functions below.
 		uint64_t lastSubmittedSignalValue = 0;
 		std::string debugName;
+		// The queues' last waits and signals. Queues used from different threads share a timeline, so both are under historyMutex, which
+		// is held only to add an entry or to copy them.
 		std::deque<SignalRecord> recentSignals;
 		std::deque<WaitRecord> recentWaits;
+		std::shared_ptr<std::mutex> historyMutex = std::make_shared<std::mutex>();
+
+		uint64_t SubmittedSignal() const noexcept {
+			return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(lastSubmittedSignalValue)).load(std::memory_order_acquire);
+		}
+		void RaiseSubmittedSignal(uint64_t value) noexcept {
+			std::atomic_ref<uint64_t> submitted(lastSubmittedSignalValue);
+			uint64_t seen = submitted.load(std::memory_order_relaxed);
+			while (seen < value && !submitted.compare_exchange_weak(seen, value, std::memory_order_release, std::memory_order_relaxed)) {}
+		}
 		// Queues that waited on or signalled it: the queue, its progress fence and the progress value after which that wait or
 		// signal is behind it, the timeline value, and whether it was a wait. Checked when the timeline is destroyed.
 		struct QueueRef {
@@ -715,9 +742,6 @@ namespace rhi {
 		Microsoft::WRL::ComPtr<ID3D12CommandQueue> pSLProxyQueue;
 		Microsoft::WRL::ComPtr<ID3D12Fence> fence;
 		UINT64 value = 0;
-#if BUILD_TYPE == BUILD_DEBUG
-		std::unordered_map<TimelineHandle, uint64_t, HandleHash<TimelineHandle>, HandleEqual<TimelineHandle>> lastSignaledValue; // track last signaled value per timeline
-#endif
 		Dx12Device* dev = nullptr;
 		void* tracyGpuContext = nullptr;
 		// A timeline every submission signals, made at the first; the last value submitted. Under progressMutex,
@@ -1048,6 +1072,40 @@ namespace rhi {
 		virtual void SetMarker(ID3D12GraphicsCommandList* list, const char* marker) = 0;
 	};
 
+	/**
+	 * @brief GPU copies a stall report gave up waiting for. What they use stays alive until their fence passes: the queue may still run
+	 * them.
+	 */
+	class Dx12LateCopies {
+	public:
+		/** @brief Keeps a_objects until a_fence reaches 1, and lets go of the copies that are done. */
+		void Keep(Microsoft::WRL::ComPtr<ID3D12Fence> a_fence, std::vector<Microsoft::WRL::ComPtr<IUnknown>> a_objects) noexcept {
+			try {
+				const std::lock_guard lock(m_mutex);
+				std::erase_if(m_copies, [](const Copy& copy) { return copy.fence->GetCompletedValue() >= 1; });
+				m_copies.reserve(m_copies.size() + 1);
+				m_copies.push_back({ std::move(a_fence), std::move(a_objects) });
+			} catch (...) {
+				// Out of memory: leaked, since releasing them is not safe.
+				(void)a_fence.Detach();
+				for (auto& object : a_objects) (void)object.Detach();
+			}
+		}
+		/** @brief For a device whose queues are idle. */
+		void Clear() noexcept {
+			const std::lock_guard lock(m_mutex);
+			m_copies.clear();
+		}
+
+	private:
+		struct Copy {
+			Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+			std::vector<Microsoft::WRL::ComPtr<IUnknown>> objects;
+		};
+		std::mutex m_mutex;
+		std::vector<Copy> m_copies;
+	};
+
 	struct Dx12Device {
 		~Dx12Device() = default;
 		void Shutdown() noexcept;
@@ -1090,7 +1148,10 @@ namespace rhi {
 		Registry<Dx12QueryPool> queryPools;
 		Registry<Dx12AccelerationStructure> accelerationStructures;
 		Registry<Dx12Swapchain> swapchains; // For uniformity, not really part of device
+		// Made at the first indirect ray dispatch, on whichever recording thread that is.
+		std::once_flag dispatchRaysIndirectOnce;
 		ComPtr<ID3D12CommandSignature> dispatchRaysIndirectSignature;
+		Dx12LateCopies lateCopies;
 
 		Registry<Dx12QueueState> queues;
 		QueueHandle gfxHandle, compHandle, copyHandle;

@@ -394,7 +394,8 @@ namespace rhi {
 		bool acquireInFlight = false;
 		// The last present left the next image's acquire to its first use (VkAcquiresAtUse); VkFinishAcquire makes it.
 		bool acquireAtUse = false;
-		// The last acquire failed: the next present returns this without presenting.
+		// Why no image is acquired: presents return this without presenting. ModeChanged has the next present make the swapchain
+		// again; any other error stays until the swapchain is resized.
 		Result acquireError = Result::Ok;
 		// The last acquire was suboptimal: the next present shows its image, then returns ModeChanged.
 		bool acquireSuboptimal = false;
