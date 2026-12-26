@@ -3564,11 +3564,14 @@ namespace rhi {
 		 * not block for latency; pace with WaitForFrameLatency (or FrameLatencyWaitableObject) before each frame.
 		 * PresentOccluded: the window shows nothing (minimized), so nothing was shown and nothing paces the caller. It is no
 		 * failure. Present again once the window has a client area.
+		 * ModeChanged: the surface changed. Vulkan has made the images again when the old ones were out of date, and then their
+		 * handles differ (Image). With the same handles they are the old ones, usable but no longer the best: resize.
 		 */
 		inline Result Present(bool vsync) noexcept;
 		inline Result Present(bool vsync, const PresentSyncDesc& sync) noexcept;
 		/// Vulkan: PresentOccluded, with the images as they were, while the window has no client area (minimized): images can only
 		/// have the window's size. Ask again once it has one. SetColorSpace and ResizeBuffersAfterFrames do the same.
+		/// Ok when the images are made, also when the window changed again meanwhile: ImageStatus is then ModeChanged. CreateSwapchain too.
 		inline Result ResizeBuffers(uint32_t bufferCount, uint32_t w, uint32_t h, Format newFmt, uint32_t flags) noexcept {
 			return vt->resizeBuffers ? vt->resizeBuffers(this, bufferCount, w, h, newFmt, flags) : Result::Unsupported;
 		}

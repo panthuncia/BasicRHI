@@ -6916,7 +6916,9 @@ namespace rhi {
 			swapchain.acquireError = acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR
 				? VkSubmitAcquiredImage(impl, swapchain, slot, imageIndex, VK_SUCCESS)
 				: ToRHI(acquired);
-			return swapchain.acquireError != Result::Ok ? swapchain.acquireError : ToRHI(acquired);
+			// The image is usable. Its present reports it.
+			if (swapchain.acquireError == Result::Ok) swapchain.acquireSuboptimal = acquired == VK_SUBOPTIMAL_KHR;
+			return swapchain.acquireError;
 		}
 
 		// The thread a swapchain's host acquires run on (VulkanSwapchain::acquireWorker). One acquire at a time: Start hands it the
@@ -7201,6 +7203,18 @@ namespace rhi {
 			return vkGetPhysicalDeviceSurfaceCapabilitiesKHR(impl->physicalDevice, surface, &capabilities) == VK_SUCCESS && VkHasNoArea(capabilities);
 		}
 
+		// Whether a suboptimal present asks the caller for a new swapchain. Some surfaces call every swapchain suboptimal, and there a new
+		// one would be as good as this one: remaking it would only stop the GPU at each present. So it counts when this swapchain was
+		// optimal before, or when the surface has another size or transform by now.
+		static bool VkReportsSuboptimal(const VulkanDevice* impl, const VulkanSwapchain& swapchain) noexcept {
+			if (swapchain.wasOptimal) return true;
+			VkSurfaceCapabilitiesKHR capabilities{};
+			if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(impl->physicalDevice, swapchain.surface, &capabilities) != VK_SUCCESS) return true;
+			if (capabilities.currentTransform != swapchain.transform) return true;
+			return capabilities.currentExtent.width != UINT32_MAX &&
+				   (capabilities.currentExtent.width != swapchain.width || capabilities.currentExtent.height != swapchain.height);
+		}
+
 		static VkExtent2D VkChooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities, uint32_t width, uint32_t height) noexcept {
 			if (capabilities.currentExtent.width != UINT32_MAX) {
 				return capabilities.currentExtent;
@@ -7257,7 +7271,8 @@ namespace rhi {
 
 		// Creates the swapchain, or replaces it (resize, colour space, present mode). A replacement must find the device
 		// idle. The first creation picks the present mode from allowTearing; later ones keep swapchain.presentMode. PresentOccluded,
-		// with the swapchain as it was, when the surface has no area.
+		// with the swapchain as it was, when the surface has no area. Ok also when the surface changed before the first acquire: the
+		// swapchain is made, and acquireError is ModeChanged.
 		static Result VkCreateOrResizeSwapchain(VulkanDevice* impl, VulkanSwapchain& swapchain, uint32_t width, uint32_t height, Format requestedFormat, uint32_t bufferCount, bool allowTearing) noexcept {
 			if (!impl || impl->device == VK_NULL_HANDLE || impl->physicalDevice == VK_NULL_HANDLE || swapchain.surface == VK_NULL_HANDLE || !impl->swapchainExtensionEnabled) {
 				RHI_FAIL(Result::Unsupported);
@@ -7408,6 +7423,7 @@ namespace rhi {
 			swapchain.sdrFormat = requestedFormat;
 			swapchain.width = extent.width;
 			swapchain.height = extent.height;
+			swapchain.transform = capabilities.currentTransform;
 			swapchain.presentMode = presentMode;
 			swapchain.switchablePresentModes = std::move(switchableModes);
 
@@ -7451,8 +7467,12 @@ namespace rhi {
 				static_cast<int>(presentMode), swapchain.switchablePresentModes.size(), swapchain.presentationLayer,
 				VkAcquiresAtUse(swapchain));
 			swapchain.acquireSuboptimal = false;
+			swapchain.wasOptimal = false;
 			swapchain.retired = false;
-			return VkAcquireNextSwapchainImage(impl, swapchain);
+			// The surface can change before the first acquire (a window that is being dragged). The swapchain exists all the same:
+			// acquireError says that it has no image, and the next present makes it again.
+			const Result acquired = VkAcquireNextSwapchainImage(impl, swapchain);
+			return acquired == Result::ModeChanged ? Result::Ok : acquired;
 		}
 
 		static void VkCopyAdapterName(char* dst, size_t dstSize, const char* src) noexcept {
@@ -12486,6 +12506,10 @@ namespace rhi {
 				return VkRemakeSwapchainAtPresent(impl, *swapchainState, "another present mode");
 			}
 
+			const bool suboptimal = presentResult == VK_SUBOPTIMAL_KHR || acquiredSuboptimal;
+			const bool reportsSuboptimal = suboptimal && VkReportsSuboptimal(impl, *swapchainState);
+			if (!suboptimal) swapchainState->wasOptimal = true;
+
 			// The next image's acquire waits for its first use, or runs on the acquire thread, so this thread goes on to submit the
 			// next frame's work while the WSI holds it. Its GPU batch reaches the queue at the first read of the image (VkFinishAcquire).
 			if (VkAcquiresAtUse(*swapchainState)) {
@@ -12493,7 +12517,7 @@ namespace rhi {
 			} else if (const Result acquireResult = VkStartAcquire(impl, *swapchainState); acquireResult != Result::Ok) {
 				return acquireResult;
 			}
-			if (presentResult == VK_SUBOPTIMAL_KHR || acquiredSuboptimal) {
+			if (reportsSuboptimal) {
 				RHI_FAIL(Result::ModeChanged);
 			}
 			return Result::Ok;

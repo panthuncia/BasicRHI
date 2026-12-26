@@ -28,6 +28,7 @@ namespace {
 		std::mutex mutex;
 		std::set<std::pair<VkSwapchainKHR, uint32_t>> acquired;  // acquired and not presented since
 		std::atomic<bool> failNextAcquire{ false };
+		std::atomic<bool> suboptimalAcquires{ false };
 		std::atomic<uint32_t> acquires{ 0 };
 		std::atomic<uint32_t> presents{ 0 };
 		std::atomic<uint32_t> invalidPresents{ 0 };
@@ -45,7 +46,7 @@ namespace {
 				const std::lock_guard lock(mutex);
 				acquired.insert({ swapchain, *index });
 			}
-			return result;
+			return result == VK_SUCCESS && suboptimalAcquires.load() ? VK_SUBOPTIMAL_KHR : result;
 		}
 
 		VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
@@ -155,6 +156,49 @@ namespace {
 			std::printf("BUG F1: expected 0 presents of an image that was not acquired, got %u\n", invalid);
 			return kBug;
 		}
+
+		// The first acquire after a resize is out of date: the window changed again. The swapchain exists, and a present remakes it.
+		(void)sc.CurrentImageIndex();  // finishes the acquire in flight, so the failure can't hit that one
+		fake::failNextAcquire.store(true);
+		const rhi::Result resized = sc.ResizeBuffers(3, width, height, desc.format, 0);
+		if (fake::failNextAcquire.load()) return Broken("the resize acquired an image");
+		if (resized != rhi::Result::Ok || sc.ImageStatus() != rhi::Result::ModeChanged) {
+			std::printf("BUG: a resize whose first acquire is out of date returned %s, image status %s\n", rhi::ResultName(resized), rhi::ResultName(sc.ImageStatus()));
+			return kBug;
+		}
+		const rhi::ResourceHandle before = sc.Image(0);
+		if (sc.Present(false) != rhi::Result::ModeChanged || sc.Image(0) == before || sc.ImageStatus() != rhi::Result::Ok) {
+			std::printf("BUG: the present after it did not make new images\n");
+			return kBug;
+		}
+		if (!Usable(sc.Present(false))) return Broken("a present after the remake");
+
+		// The same while a swapchain is made.
+		(void)device.WaitIdle();
+		swapchain.Reset();
+		fake::failNextAcquire.store(true);
+		rhi::SwapchainPtr made;
+		const rhi::Result createdAgain = device.CreateSwapchain(desc, made);
+		if (fake::failNextAcquire.load()) return Broken("the creation acquired an image");
+		if (createdAgain != rhi::Result::Ok || !made) {
+			std::printf("BUG: CreateSwapchain returned %s and %s swapchain\n", rhi::ResultName(createdAgain), made ? "a" : "no");
+			return kBug;
+		}
+		(void)made->Present(false);
+		if (!Usable(made->Present(false)) || made->ImageStatus() != rhi::Result::Ok) return Broken("presents after the creation");
+
+		// Suboptimal is the answer of a surface that changed, and of some surfaces always. Only the first asks for a new swapchain.
+		fake::suboptimalAcquires.store(true);
+		if (made->ResizeBuffers(3, width, height, desc.format, 0) != rhi::Result::Ok) return Broken("a resize with a suboptimal acquire");
+		for (int frame = 0; frame < 4; ++frame) {
+			(void)made->CurrentImageIndex();
+			if (const rhi::Result result = made->Present(false); result != rhi::Result::Ok) {
+				std::printf("BUG: present %d on an always suboptimal surface returned %s\n", frame, rhi::ResultName(result));
+				return kBug;
+			}
+			PumpMessages();
+		}
+		fake::suboptimalAcquires.store(false);
 		return kPass;
 	}
 }
