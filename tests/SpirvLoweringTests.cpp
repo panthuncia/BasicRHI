@@ -876,6 +876,15 @@ namespace {
 			cases.push_back(std::move(c));
 		}
 		{
+			Case c{ .name = "per-vertex inputs", .fixture = "corner_ids", .stage = VK_SHADER_STAGE_FRAGMENT_BIT };
+			AddAbiHeaps(c.plan);
+			c.expect = [](Checks& a_checks, const std::string& a_text) {
+				a_checks.Has(a_text, "OpCapability FragmentBarycentricKHR", "the barycentric capability is gone");
+				a_checks.Has(a_text, "OpDecorate %in_var_CORNER PerVertexKHR", "the corner input lost its per-vertex decoration");
+			};
+			cases.push_back(std::move(c));
+		}
+		{
 			Case c{ .name = "combined image sampler fails", .fixture = "combined_sampler", .stage = VK_SHADER_STAGE_FRAGMENT_BIT };
 			AddAbiHeaps(c.plan);
 			c.plan.mappings.push_back(HeapSlot(0, 0, 1));

@@ -37,6 +37,8 @@ _basicrhi_lowering_fixture(spill cs_6_6)
 _basicrhi_lowering_fixture(indirect ps_6_6)
 _basicrhi_lowering_fixture(heap_slots cs_6_6)
 _basicrhi_lowering_fixture(combined_sampler ps_6_6)
+# A pixel stage that reads its triangle's corners (GetAttributeAtVertex).
+_basicrhi_lowering_fixture(corner_ids ps_6_6)
 # Heap-indexed constant buffers (cbvAsStorageBuffer).
 _basicrhi_lowering_fixture(cbv_heap cs_6_6)
 # Constant buffers whose heap slot is push data (HeapPush).
