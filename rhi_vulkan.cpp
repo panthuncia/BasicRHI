@@ -914,6 +914,8 @@ namespace rhi {
 				return Result::StillDrawing;
 			case VK_ERROR_OUT_OF_HOST_MEMORY:
 			case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+			// The device's limit on allocations (maxMemoryAllocationCount). To a caller it is a full card: room comes back with frees.
+			case VK_ERROR_TOO_MANY_OBJECTS:
 				return Result::OutOfMemory;
 			case VK_ERROR_INITIALIZATION_FAILED:
 				return Result::Failed;
@@ -22040,6 +22042,10 @@ namespace rhi {
 		// ExecuteIndirect with a count buffer (vkCmdDraw*IndirectCount).
 		if (supportedVulkan12Features.drawIndirectCount == VK_TRUE) {
 			enabledVulkan12Features.drawIndirectCount = VK_TRUE;
+		}
+		// AddressMode::MirrorOnce.
+		if (supportedVulkan12Features.samplerMirrorClampToEdge == VK_TRUE) {
+			enabledVulkan12Features.samplerMirrorClampToEdge = VK_TRUE;
 		}
 		if (supportedVulkan12Features.hostQueryReset == VK_TRUE) {
 			enabledVulkan12Features.hostQueryReset = VK_TRUE;
