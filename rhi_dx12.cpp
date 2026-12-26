@@ -2061,6 +2061,9 @@ namespace rhi {
 			}
 			if (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) {
 				usage |= FU_UnorderedAccess;
+				if (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) {
+					usage |= FU_UnorderedLoad;
+				}
 			}
 			if (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) {
 				usage |= FU_RenderTarget;
@@ -12666,14 +12669,14 @@ namespace rhi {
 			D3D12_TEXTURE_COPY_LOCATION dxDst{};
 			dxDst.pResource = DstT->res.Get();
 			dxDst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-			dxDst.SubresourceIndex = CalcSubresourceFor(*DstT, dst.mip,
-				(DstT->dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 0u : dst.arraySlice);
+			const UINT dstSlice = (DstT->dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 0u : dst.arraySlice;
+			dxDst.SubresourceIndex = CalcSubresourceFor(*DstT, dst.mip, dstSlice);
 
 			D3D12_TEXTURE_COPY_LOCATION dxSrc{};
 			dxSrc.pResource = SrcT->res.Get();
 			dxSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-			dxSrc.SubresourceIndex = CalcSubresourceFor(*SrcT, src.mip,
-				(SrcT->dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 0u : src.arraySlice);
+			const UINT srcSlice = (SrcT->dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 0u : src.arraySlice;
+			dxSrc.SubresourceIndex = CalcSubresourceFor(*SrcT, src.mip, srcSlice);
 
 			// If width/height/depth are zero, treat them as "copy full mip slice from src starting at (src.x,src.y,src.z)"
 			UINT srcW = src.width ? src.width : MipDim(SrcT->tex.w, src.mip);
@@ -12700,12 +12703,23 @@ namespace rhi {
 			// A box of the mip's own size is not a multiple of the block there, and the copy is invalid.
 			const bool whole = !src.x && !src.y && !src.z && !src.width && !src.height &&
 				(!src.depth || (src.depth == 1 && SrcT->dim != D3D12_RESOURCE_DIMENSION_TEXTURE3D));
+			// Two depth-stencil textures copy both planes, as Vulkan copies every aspect. D3D12 copies depth and stencil only by the
+			// whole subresource, so a region of the mip's size has no box either.
+			const UINT planes = (std::min)(D3D12GetFormatPlaneCount(impl->pNativeDevice.Get(), DstT->res->GetDesc().Format),
+				D3D12GetFormatPlaneCount(impl->pNativeDevice.Get(), SrcT->res->GetDesc().Format));
+			const bool wholePlanes = planes > 1 && !src.x && !src.y && !src.z && srcW == MipDim(SrcT->tex.w, src.mip) && srcH == MipDim(SrcT->tex.h, src.mip);
 			// NOTE: Resources must already be in COPY_SOURCE / COPY_DEST layouts respectively.
-			rec->cl->CopyTextureRegion(
-				&dxDst,
-				dst.x, dst.y, dst.z,   // destination offsets
-				&dxSrc,
-				whole ? nullptr : &srcBox);
+			for (UINT plane = 0; plane < (std::max)(planes, UINT(1)); ++plane) {
+				if (plane) {
+					dxDst.SubresourceIndex = D3D12CalcSubresource(dst.mip, dstSlice, plane, DstT->tex.mips, DstT->tex.arraySize);
+					dxSrc.SubresourceIndex = D3D12CalcSubresource(src.mip, srcSlice, plane, SrcT->tex.mips, SrcT->tex.arraySize);
+				}
+				rec->cl->CopyTextureRegion(
+					&dxDst,
+					dst.x, dst.y, dst.z,   // destination offsets
+					&dxSrc,
+					whole || wholePlanes ? nullptr : &srcBox);
+			}
 		}
 
 		static void cl_copyBufferRegion(CommandList* cl,

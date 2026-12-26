@@ -14320,7 +14320,7 @@ namespace rhi {
 			}
 			// Storage and attachment views cannot swizzle (d_createUnorderedAccessView, d_createRenderTargetView).
 			if ((features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && !moved) {
-				usage |= FU_UnorderedAccess;
+				usage |= FU_UnorderedAccess | FU_UnorderedLoad;
 			}
 			if ((features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) && !moved) {
 				usage |= FU_RenderTarget;

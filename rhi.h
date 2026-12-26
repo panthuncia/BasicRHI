@@ -3231,6 +3231,7 @@ namespace rhi {
 		FU_UnorderedAccess = 1 << 1,
 		FU_RenderTarget = 1 << 2,
 		FU_DepthStencil = 1 << 3,
+		FU_UnorderedLoad = 1 << 4,  // a shader can also read its unordered access view, without the view's format in the shader
 	};
 
 	/**
