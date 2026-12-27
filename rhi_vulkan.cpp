@@ -2435,6 +2435,49 @@ namespace rhi {
 					cap >> 20, info->allocationSize / 1048576.0, budget.heapUsage[heapIndex] / 1048576.0);
 			return true;
 		}
+		static bool VkOutOfMemory(VkResult result) noexcept {
+			return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS;
+		}
+		static const char* VkOutOfMemoryName(VkResult result) noexcept {
+			return result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? "out of device memory" :
+				result == VK_ERROR_OUT_OF_HOST_MEMORY ? "out of host memory" : "too many allocations";
+		}
+		// A resource that ended without memory, with what tells the causes apart: which call and which heap refused, the types it could
+		// use, and the number of allocations against the device's limit. typeIndex is UINT32_MAX for a call that names no memory type.
+		static void VkWarnRefused(const VulkanDevice* impl, const char* call, VkResult result, const ResourceDesc* desc, const char* name,
+			uint64_t bytes, uint32_t memoryTypeBits, uint32_t typeIndex) noexcept {
+			// Someone who waits for memory asks again and again: the first ones, then one in 64.
+			static std::atomic<uint32_t> refusals{ 0 };
+			const uint32_t number = refusals.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (number > 32 && number % 64 != 0) return;
+			try {
+				std::string what;
+				if (desc && desc->type == ResourceType::Buffer) {
+					what = "a buffer";
+				} else if (desc) {
+					what = std::format("a texture of {}x{}x{}, {} mips, format {}, flags {:#x}", desc->texture.width, desc->texture.height,
+						desc->texture.depthOrLayers, desc->texture.mipLevels, static_cast<uint32_t>(desc->texture.format),
+						static_cast<uint32_t>(desc->resourceFlags));
+				} else {
+					what = "memory";
+				}
+				std::string where = "no memory type asked for";
+				if (typeIndex < impl->memoryProperties.memoryTypeCount) {
+					const auto& type = impl->memoryProperties.memoryTypes[typeIndex];
+					where = std::format("memory type {} in heap {} ({})", typeIndex, type.heapIndex,
+						kLiveKindNames[VkMemoryKind(impl->memoryProperties, typeIndex)]);
+				}
+				uint64_t allocations = 0;
+				{
+					std::scoped_lock lock(g_liveMemoryMutex);
+					allocations = g_liveMemory.size();
+				}
+				spdlog::warn("BasicRHI Vulkan: refusal {}: '{}', {}, {:.1f} MiB: {} says {}; {}, allowed types {:#x}, {} of {} allocations in use",
+					number, name ? name : "", what, bytes / 1048576.0, call, VkOutOfMemoryName(result), where, memoryTypeBits, allocations,
+					impl->physicalDeviceProperties.limits.maxMemoryAllocationCount);
+			} catch (...) {
+			}
+		}
 		static VkResult VkAllocateDeviceMemory(VulkanDevice* impl, const VkMemoryAllocateInfo* info, VkDeviceMemory* memory) noexcept {
 			const VkAllocationSite site = t_nextAllocationSite;
 			const char* name = t_nextAllocationName;
@@ -2449,8 +2492,7 @@ namespace rhi {
 			};
 			VkResult result = allocate();
 			// Out of memory or of allocations while frees wait in the queue: free them, then try once more.
-			if ((result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS) &&
-				impl->deferredFrees.FreeAll() > 0)
+			if (VkOutOfMemory(result) && impl->deferredFrees.FreeAll() > 0)
 				result = allocate();
 			if (result == VK_SUCCESS) {
 				g_memoryAllocations.fetch_add(1, std::memory_order_relaxed);
@@ -5802,21 +5844,28 @@ namespace rhi {
 		// A descriptor heap is allocated here too, as host-visible device-local memory. Without resizable BAR that is a window of 256 MB,
 		// which can be full while the card is not. There are few heaps and every shader reads them, so each one that moves is a warning.
 		static VkResult VkAllocateCommittedMemory(VulkanDevice* impl, VkMemoryAllocateInfo& info, uint32_t memoryTypeBits, HeapType heapType,
-			VkAllocationSite site, const char* name, VkDeviceMemory* memory) noexcept {
+			VkAllocationSite site, const char* name, VkDeviceMemory* memory, const ResourceDesc* desc = nullptr) noexcept {
 			VkNoteAllocationSite(site, info.allocationSize, name);
 			VkResult result = VkAllocateDeviceMemory(impl, &info, memory);
-			if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY || (heapType != HeapType::DeviceLocal && heapType != HeapType::HostVisibleDeviceLocal)) return result;
+			if (result == VK_SUCCESS) return result;
+			const auto refused = [&] {
+				if (VkOutOfMemory(result))
+					VkWarnRefused(impl, "vkAllocateMemory", result, desc, name, info.allocationSize, memoryTypeBits, info.memoryTypeIndex);
+				return result;
+			};
+			if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY || (heapType != HeapType::DeviceLocal && heapType != HeapType::HostVisibleDeviceLocal)) return refused();
 			const HeapType fallback = heapType == HeapType::DeviceLocal ? HeapType::SystemMemory : HeapType::HostVisibleCoherent;
 			uint32_t fallbackType = 0;
-			if (!VkFindMemoryTypeForHeapType(impl->memoryProperties, memoryTypeBits, fallback, fallbackType) || fallbackType == info.memoryTypeIndex) return result;
+			if (!VkFindMemoryTypeForHeapType(impl->memoryProperties, memoryTypeBits, fallback, fallbackType) || fallbackType == info.memoryTypeIndex) return refused();
 			const uint32_t wanted = info.memoryTypeIndex;
 			info.memoryTypeIndex = fallbackType;
 			VkNoteAllocationSite(site, info.allocationSize, name);
 			result = VkAllocateDeviceMemory(impl, &info, memory);
+			if (result != VK_SUCCESS) return refused();
 			const bool first = FirstSystemMemoryFallback();
 			spdlog::log(first || site == kAllocDescriptorHeap ? spdlog::level::warn : spdlog::level::debug,
-				"BasicRHI Vulkan: video memory is full; '{}' ({:.1f} MiB) takes memory type {} in system memory instead of {}: {}. {}", name ? name : "",
-				info.allocationSize / 1048576.0, fallbackType, wanted, result == VK_SUCCESS ? "made" : "refused there too", kSystemMemoryFallbackNote);
+				"BasicRHI Vulkan: video memory is full; '{}' ({:.1f} MiB) takes memory type {} in system memory instead of {}. {}", name ? name : "",
+				info.allocationSize / 1048576.0, fallbackType, wanted, kSystemMemoryFallbackNote);
 			return result;
 		}
 
@@ -18462,7 +18511,7 @@ namespace rhi {
 			}
 
 			VkDeviceMemory memory = VK_NULL_HANDLE;
-			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocBuffer, desc.debugName, &memory);
+			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocBuffer, desc.debugName, &memory, &desc);
 			if (result != VK_SUCCESS) {
 				vkDestroyBuffer(impl->device, buffer, nullptr);
 				out.Reset();
@@ -18561,6 +18610,7 @@ namespace rhi {
 			VkImage image = VK_NULL_HANDLE;
 			VkResult result = vkCreateImage(impl->device, &createInfo, nullptr, &image);
 			if (result != VK_SUCCESS) {
+				if (VkOutOfMemory(result)) VkWarnRefused(impl, "vkCreateImage", result, &desc, desc.debugName, 0, 0, UINT32_MAX);
 				out.Reset();
 				return ToRHI(result);
 			}
@@ -18580,7 +18630,7 @@ namespace rhi {
 			allocateInfo.memoryTypeIndex = memoryTypeIndex;
 
 			VkDeviceMemory memory = VK_NULL_HANDLE;
-			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocTexture, desc.debugName, &memory);
+			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocTexture, desc.debugName, &memory, &desc);
 			if (result != VK_SUCCESS) {
 				vkDestroyImage(impl->device, image, nullptr);
 				out.Reset();
@@ -18589,6 +18639,8 @@ namespace rhi {
 
 			result = VkBindImageMemorySynchronized(impl, image, memory, 0);
 			if (result != VK_SUCCESS) {
+				if (VkOutOfMemory(result))
+					VkWarnRefused(impl, "vkBindImageMemory", result, &desc, desc.debugName, memoryRequirements.size, memoryRequirements.memoryTypeBits, allocateInfo.memoryTypeIndex);
 				VkFreeDeviceMemory(impl->device, memory);
 				vkDestroyImage(impl->device, image, nullptr);
 				out.Reset();
@@ -18812,6 +18864,9 @@ namespace rhi {
 			VkNoteAllocationSite(kAllocHeap, allocateInfo.allocationSize, desc.debugName);
 			const VkResult result = VkAllocateDeviceMemory(impl, &allocateInfo, &memory);
 			if (result != VK_SUCCESS) {
+				// The allocator tries smaller blocks and then system memory when video memory refuses; system memory is the end.
+				if (VkOutOfMemory(result) && VkMemoryKind(impl->memoryProperties, memoryTypeIndex) == 2u)
+					VkWarnRefused(impl, "vkAllocateMemory", result, nullptr, desc.debugName, desc.sizeBytes, memoryTypeBits, memoryTypeIndex);
 				out.Reset();
 				return ToRHI(result);
 			}
