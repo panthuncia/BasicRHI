@@ -25,6 +25,7 @@
 #include "rhi.h"
 #include "rhi_allocator.h"
 #include "rhi_allocator_config.h"
+#include "rhi_freed_memory.h"
 
 #ifdef _WIN32
 #include <combaseapi.h>
@@ -6625,8 +6626,10 @@ Synchronized internally with a mutex.
         D3D12MA_ASSERT(block);
         BlockVector* const blockVector = block->GetBlockVector();
         D3D12MA_ASSERT(blockVector);
-        m_Budget.RemoveAllocation(HeapPropertiesToMemorySegmentGroup(block->GetHeapProperties()), allocation->GetSize());
+        const UINT64 allocSize = allocation->GetSize();
+        m_Budget.RemoveAllocation(HeapPropertiesToMemorySegmentGroup(block->GetHeapProperties()), allocSize);
         blockVector->Free(allocation);
+        rhi::NoteFreedMemory(allocSize);
     }
 
     void AllocatorPimpl::FreeHeapMemory(Allocation* allocation)

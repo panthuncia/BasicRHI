@@ -2636,6 +2636,7 @@ namespace rhi {
 			if (entry.object) static_cast<IUnknown*>(entry.object)->Release();
 			entry.object = nullptr;
 			entry.token.reset();
+			NoteFreedMemory(entry.bytes);
 		}
 		/** @brief Frees a resource. A committed one owns its memory, so its release is zoned like a heap's, or queued. */
 		static void Dx12FreeResource(Dx12Device* impl, ResourceHandle h, const char* site) noexcept
@@ -2659,8 +2660,10 @@ namespace rhi {
 			impl->deferredFrees.NoteInline();
 			ZoneScopedN("RHI.DX12.ReleaseCommitted");
 			ZoneValue(resource->committedBytes);
-			Dx12NoteMemoryEvent("free", site, resource->committedBytes, resource->committedName.c_str());
+			const uint64_t bytes = resource->committedBytes;
+			Dx12NoteMemoryEvent("free", site, bytes, resource->committedName.c_str());
 			impl->resources.free(h);
+			NoteFreedMemory(bytes);
 		}
 		static Format DxFormatOf(DXGI_FORMAT a_format) noexcept {
 			for (uint32_t i = 1; i <= static_cast<uint32_t>(kLastFormat); ++i)
@@ -6174,11 +6177,14 @@ namespace rhi {
 			}
 			impl->deferredFrees.NoteInline();
 			ZoneScopedN("RHI.DX12.ReleaseHeap");
+			uint64_t bytes = 0;
 			if (const Dx12Heap* heap = dx12_detail::Dev(d)->heaps.get(h)) {
-				ZoneValue(heap->size);
-				Dx12NoteMemoryEvent("free", "Heap", heap->size, heap->name.c_str());
+				bytes = heap->size;
+				ZoneValue(bytes);
+				Dx12NoteMemoryEvent("free", "Heap", bytes, heap->name.c_str());
 			}
 			dx12_detail::Dev(d)->heaps.free(h);
+			NoteFreedMemory(bytes);
 		}
 
 		static void d_setNameBuffer(Device* d, ResourceHandle b, const char* n) noexcept {

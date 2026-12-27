@@ -2158,9 +2158,11 @@ namespace rhi {
 		static void VkFreeDeviceMemory(VkDevice device, VkDeviceMemory memory) noexcept {
 			if (memory == VK_NULL_HANDLE) return;
 			ZoneScopedN("RHI.Vulkan.FreeMemory");
+			uint64_t bytes = 0;
 			{
 				std::scoped_lock lock(g_liveMemoryMutex);
 				if (auto it = g_liveMemory.find(memory); it != g_liveMemory.end()) {
+					bytes = it->second.bytes;
 					g_liveSiteBytes[it->second.site][it->second.kind] -= it->second.bytes;
 					g_liveSiteCount[it->second.site][it->second.kind] -= 1;
 					ZoneValue(it->second.bytes);
@@ -2171,6 +2173,7 @@ namespace rhi {
 			}
 			vkFreeMemory(device, memory, nullptr);
 			CountDriverCall(g_driverCalls.memoryFreed);
+			NoteFreedMemory(bytes);
 		}
 		// Frees memory nothing uses any more, or queues the free while the device defers frees (Device::SetDeferredFrees). The
 		// ledger keeps a queued entry until the real free: the memory still exists. Nothing else may touch the memory object

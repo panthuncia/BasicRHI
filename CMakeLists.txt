@@ -149,6 +149,7 @@ add_library(BasicRHI STATIC
     "rhi_debug.h"
     "rhi_colors.h"
     "rhi_notes.h"
+    "rhi_freed_memory.h"
     "rhi_allocator.h" 
     "rhi_allocator.cpp" "rhi_feature_info.h" "rhi_dx12_casting.h"
     "rhi_pipeline_cache.h" "rhi_pipeline_cache_files.h" "rhi_pipeline_cache_files.cpp" "rhi_deferred_free.h" "rhi_dx12_agility.h")
@@ -306,6 +307,7 @@ set(_basicrhi_public_headers
     "rhi_dx12_headers.h"
     "rhi_colors.h"
     "rhi_notes.h"
+    "rhi_freed_memory.h"
     "rhi_allocator.h"
     "rhi_helpers.h"
     "rhi_shader_abi.h"
