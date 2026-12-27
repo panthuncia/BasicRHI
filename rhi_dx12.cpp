@@ -3069,6 +3069,20 @@ namespace rhi {
 			return GetClassNameA(hwnd, name, sizeof(name)) > 0 ? std::string(name) : std::string();
 		}
 
+		// DXGI would take the swap chain into exclusive full screen on Alt+Enter, and a swap chain must be windowed when it is released.
+		// The window's owner decides about its size and mode. The setting belongs to the factory that made the swap chain, so one made on
+		// another factory for the same window does not count. The parent of the native swap chain is that factory under any proxy.
+		static void Dx12LeaveWindowAlone(IDXGISwapChain3* swapchain, HWND hwnd) noexcept {
+			ComPtr<IDXGIFactory> factory;
+			HRESULT hr = swapchain->GetParent(IID_PPV_ARGS(&factory));
+			if (SUCCEEDED(hr)) {
+				hr = factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+			}
+			if (FAILED(hr)) {
+				spdlog::warn("BasicRHI DX12: DXGI keeps its Alt+Enter handling for window {} ({:#010x})", static_cast<void*>(hwnd), static_cast<uint32_t>(hr));
+			}
+		}
+
 		static Result d_createSwapchainFromDesc(Device* d, const SwapchainDesc& scDesc, SwapchainPtr& out) noexcept {
 			auto* impl = static_cast<Dx12Device*>(d->impl);
 			void* const hwnd = scDesc.hwnd;
@@ -3125,6 +3139,7 @@ namespace rhi {
 			if (!nativeSc3) {
 				RHI_FAIL(Result::InvalidNativePointer);
 			}
+			Dx12LeaveWindowAlone(nativeSc3.Get(), static_cast<HWND>(hwnd));
 
 			std::vector<ComPtr<ID3D12Resource>> imgs(bufferCount);
 			std::vector<ResourceHandle> imgHandles(bufferCount);
