@@ -539,55 +539,12 @@ namespace rhi {
 	// the report single-writer so concurrent threads cannot interleave copies.
 	static std::atomic_uint32_t g_dredReportState{ 0 }; // 0=ready, 1=writing, 2=written
 
-	// ---- Crash markers ----
-	// DeviceCreateInfo::enableCrashMarkers: each recording of a list gets a slot pair of a system-memory buffer, and writes into it
-	// with WriteBufferImmediate the id of the marker the GPU began (top of pipe) and the last it finished (bottom of pipe), at its
-	// begin and end and at every debug label. A submission stamps the slots of the recordings it carries. The buffer stays
-	// readable after a removal, so the report names, per queue, the first submitted recording that did not finish and the label it
-	// stopped after, when DRED gives nothing (AMD's driver reports no breadcrumbs). A slot is per recording, not per list, because
-	// a list may be reset while its last submission still runs. A slot stays its recording's while the list may still submit it
-	// (kept lists are submitted again for many frames); the list's next reset or its destruction frees it, and freed slots are
-	// taken oldest first. As the Vulkan backend's crash markers.
-	struct Dx12CrashMarkers {
-		static constexpr uint32_t kSlots = 16384;       // recordings remembered at once
-		static constexpr uint32_t kSlotMarkers = 4096;  // the markers a recording remembers
-		struct Slot {
-			const char* name = nullptr;
-			std::vector<std::pair<uint32_t, const char*>> markers;
-			uint32_t endId = 0;       // its "command list end" marker; 0 while it records
-			uint64_t submitSeq = 0;   // the last submission that carried it; 0 if none did
-			uint32_t submits = 0;     // how many submissions carried it
-			uint32_t call = 0;        // the ExecuteCommandLists call of that submission it was in, and its place in the call
-			uint32_t place = 0;
-			uint32_t lastCall = 0;    // the same for the submission before
-			uint32_t lastPlace = 0;
-			std::chrono::steady_clock::time_point submitted{};  // when it was last submitted
-			std::chrono::steady_clock::time_point recorded{};   // when it began recording
-			int queueKind = -1;
-			ID3D12CommandQueue* queue = nullptr;
-			bool live = false;        // its list may still submit it
-			D3D12_COMMAND_LIST_TYPE type{};
-		};
-		std::atomic<bool> enabled{ false };
-		std::once_flag created;
-		Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
-		D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
-		volatile uint32_t* mapped = nullptr;  // kSlots pairs of { begun, finished }
-		std::mutex mutex;  // guards everything below
-		std::deque<uint32_t> freeSlots;  // oldest freed first
-		uint64_t recordings = 0;
-		uint64_t forcedReuse = 0;  // slots taken from a live recording because none was free
-		uint64_t nextSubmit = 1;
-		uint32_t nextId = 1;
-		std::unordered_set<std::string> names;  // interned, so the pointers below stay valid
-		std::vector<Slot> slots;
-	};
-	static Dx12CrashMarkers g_dx12Markers;
+	// ---- Crash markers (Dx12CrashMarkers) ----
 
-	/** @brief Makes the marker buffer once, in system memory the CPU reads back (a custom heap, write-back, L0). */
-	static bool Dx12EnsureCrashMarkers(ID3D12Device* a_device) noexcept {
-		std::call_once(g_dx12Markers.created, [&] {
-			if (!a_device) return;
+	/** @brief Makes the device's marker buffer once, in system memory the CPU reads back (a custom heap, write-back, L0). */
+	static bool Dx12EnsureCrashMarkers(Dx12Device& a_impl) noexcept {
+		auto& markers = a_impl.crashMarkers;
+		std::call_once(markers.created, [&] {
 			D3D12_HEAP_PROPERTIES heap{};
 			heap.Type = D3D12_HEAP_TYPE_CUSTOM;
 			heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
@@ -601,7 +558,7 @@ namespace rhi {
 			desc.SampleDesc.Count = 1;
 			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 			Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
-			if (FAILED(a_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)))) {
+			if (FAILED(a_impl.pNativeDevice->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)))) {
 				spdlog::warn("D3D12 crash markers: the marker buffer could not be made; markers are off");
 				return;
 			}
@@ -613,25 +570,25 @@ namespace rhi {
 			std::memset(mapped, 0, static_cast<size_t>(desc.Width));
 			buffer->SetName(L"BasicRHI crash markers");
 			try {
-				const std::lock_guard lock(g_dx12Markers.mutex);
-				g_dx12Markers.slots.resize(Dx12CrashMarkers::kSlots);
+				const std::lock_guard lock(markers.mutex);
+				markers.slots.resize(Dx12CrashMarkers::kSlots);
 				for (uint32_t slot = 0; slot < Dx12CrashMarkers::kSlots; ++slot)
-					g_dx12Markers.freeSlots.push_back(slot);
+					markers.freeSlots.push_back(slot);
 			} catch (...) {
 				spdlog::warn("D3D12 crash markers: no memory for the slots; markers are off");
 				return;
 			}
-			g_dx12Markers.buffer = buffer;
-			g_dx12Markers.gpu = buffer->GetGPUVirtualAddress();
-			g_dx12Markers.mapped = static_cast<volatile uint32_t*>(mapped);
+			markers.buffer = buffer;
+			markers.gpu = buffer->GetGPUVirtualAddress();
+			markers.mapped = static_cast<volatile uint32_t*>(mapped);
 			spdlog::info("D3D12 crash markers on: {} recording slots", Dx12CrashMarkers::kSlots);
 		});
-		return g_dx12Markers.mapped != nullptr;
+		return markers.mapped != nullptr;
 	}
 
 	/** @brief The list's recording no longer submits (caller holds the mutex): its slot goes to the back of the free slots. */
 	static void Dx12FreeCrashMarkerSlot(Dx12CommandList& a_list) {
-		auto& markers = g_dx12Markers;
+		auto& markers = a_list.dev->crashMarkers;
 		if (a_list.crashMarkerSlot == UINT32_MAX)
 			return;
 		auto& own = markers.slots[a_list.crashMarkerSlot];
@@ -644,7 +601,7 @@ namespace rhi {
 
 	/** @brief Gives the list's recording a slot of its own (caller holds the mutex): the oldest free slot, its pair zeroed. */
 	static void Dx12TakeCrashMarkerSlot(Dx12CommandList& a_list) {
-		auto& markers = g_dx12Markers;
+		auto& markers = a_list.dev->crashMarkers;
 		Dx12FreeCrashMarkerSlot(a_list);
 		uint32_t slot = 0;
 		if (!markers.freeSlots.empty()) {
@@ -673,10 +630,10 @@ namespace rhi {
 
 	/** @brief Writes a marker into the list: its recording's slot pair gets the begun (top of pipe) and finished (bottom of pipe) id. */
 	static void Dx12WriteCrashMarker(Dx12CommandList& a_list, std::string_view a_name, bool a_end = false) noexcept {
-		auto& markers = g_dx12Markers;
-		if (!markers.enabled.load(std::memory_order_relaxed) || !a_list.cl || a_list.bundle || !a_list.dev || !a_list.dev->pNativeDevice)
+		if (!a_list.dev || !a_list.dev->crashMarkers.enabled || !a_list.cl || a_list.bundle || !a_list.dev->pNativeDevice)
 			return;
-		if (!Dx12EnsureCrashMarkers(a_list.dev->pNativeDevice.Get()))
+		auto& markers = a_list.dev->crashMarkers;
+		if (!Dx12EnsureCrashMarkers(*a_list.dev))
 			return;
 		try {
 			uint32_t id = 0;
@@ -704,11 +661,10 @@ namespace rhi {
 
 	/** @brief A list begins a recording: it takes a new slot, so a submission of its last recording that still runs keeps its own. */
 	static void Dx12BeginCrashMarkerRecording(Dx12CommandList& a_list) noexcept {
-		auto& markers = g_dx12Markers;
-		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped || a_list.bundle)
+		if (!a_list.dev || !a_list.dev->crashMarkers.enabled || !a_list.dev->crashMarkers.mapped || a_list.bundle)
 			return;
 		try {
-			const std::lock_guard lock(markers.mutex);
+			const std::lock_guard lock(a_list.dev->crashMarkers.mutex);
 			Dx12TakeCrashMarkerSlot(a_list);
 		} catch (...) {
 		}
@@ -716,11 +672,10 @@ namespace rhi {
 
 	/** @brief A list is destroyed: its recording's slot is free again. */
 	static void Dx12ReleaseCrashMarkerSlot(Dx12CommandList& a_list) noexcept {
-		auto& markers = g_dx12Markers;
-		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped)
+		if (!a_list.dev || !a_list.dev->crashMarkers.enabled || !a_list.dev->crashMarkers.mapped)
 			return;
 		try {
-			const std::lock_guard lock(markers.mutex);
+			const std::lock_guard lock(a_list.dev->crashMarkers.mutex);
 			Dx12FreeCrashMarkerSlot(a_list);
 		} catch (...) {
 		}
@@ -730,10 +685,10 @@ namespace rhi {
 	 * @brief A submission to a queue of the given kind carries these recordings: their slots get its sequence number and their place.
 	 * a_callStarts: the lists that begin an ExecuteCommandLists call, without the submission's first list.
 	 */
-	static void Dx12StampCrashMarkerSubmit(Span<CommandList> a_lists, const std::vector<uint32_t>& a_callStarts, int a_queueKind,
+	static void Dx12StampCrashMarkerSubmit(Dx12Device& a_impl, Span<CommandList> a_lists, const std::vector<uint32_t>& a_callStarts, int a_queueKind,
 		ID3D12CommandQueue* a_queue) noexcept {
-		auto& markers = g_dx12Markers;
-		if (!markers.enabled.load(std::memory_order_relaxed) || !markers.mapped)
+		auto& markers = a_impl.crashMarkers;
+		if (!markers.enabled || !markers.mapped)
 			return;
 		try {
 			const std::lock_guard lock(markers.mutex);
@@ -789,8 +744,8 @@ namespace rhi {
 	 * submission order, with their markers. A value in a slot older than its recording's first marker was written by another
 	 * recording that once held the slot (counted, not printed).
 	 */
-	static void Dx12DumpCrashMarkers(Dx12TapStuckLists& a_stuck) noexcept {
-		auto& markers = g_dx12Markers;
+	static void Dx12DumpCrashMarkers(Dx12Device& a_impl, Dx12TapStuckLists& a_stuck) noexcept {
+		auto& markers = a_impl.crashMarkers;
 		if (!markers.mapped)
 			return;
 		try {
@@ -1197,7 +1152,7 @@ namespace rhi {
 		spdlog::error("======== DEVICE REMOVED (reason 0x{:08X}) – DRED Report ========", static_cast<unsigned>(reason));
 		{
 			Dx12TapStuckLists stuck;
-			Dx12DumpCrashMarkers(stuck);
+			if (g_dredImpl) Dx12DumpCrashMarkers(*g_dredImpl, stuck);
 			Dx12TapReport(nullptr, "device lost", true, stuck);
 		}
 		// The host's loss callback once the report is logged, however it ends.
@@ -1360,10 +1315,15 @@ namespace rhi {
 		{
 			if (!q.pNativeQueue || !q.fence) return;
 
-			const UINT64 v = ++q.value;
 			const D3D12_COMMAND_QUEUE_DESC queueDesc = q.pNativeQueue->GetDesc();
 			const char* queueType = Dx12CommandQueueTypeName(queueDesc.Type);
-			const HRESULT signalHr = q.pNativeQueue->Signal(q.fence.Get(), v);
+			UINT64 v = 0;
+			HRESULT signalHr = S_OK;
+			{
+				const std::lock_guard lock(*q.progressMutex);
+				v = ++*q.value;
+				signalHr = q.pNativeQueue->Signal(q.fence.Get(), v);
+			}
 			if (FAILED(signalHr)) {
 				spdlog::warn(
 					"DX12 WaitQueueIdle failed to signal queue type={} target={} hr=0x{:08X} completed={}",
@@ -3013,7 +2973,6 @@ namespace rhi {
 			qs.dev = impl;
 			hr = impl->pNativeDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&qs.fence));
 			if (FAILED(hr)) { RHI_FAIL(ToRHI(hr)); }
-			qs.value = 0;
 
 			if (name) {
 				const int wLen = MultiByteToWideChar(CP_UTF8, 0, name, -1, nullptr, 0);
@@ -3046,9 +3005,15 @@ namespace rhi {
 		}
 
 		static void Dx12WaitDeviceIdle(Dx12Device* impl) noexcept {
-			for (auto& slot : impl->queues.slots) {
-				if (slot.alive) Dx12WaitQueueIdle(slot.obj);
+			// Copies, which keep the queues alive: other threads may make and destroy queues during the wait, which holds no lock.
+			std::vector<Dx12QueueState> queues;
+			{
+				const std::shared_lock lock(impl->queues.mutex);
+				for (const auto& slot : impl->queues.slots) {
+					if (slot.alive) queues.push_back(slot.obj);
+				}
 			}
+			for (auto& queue : queues) Dx12WaitQueueIdle(queue);
 		}
 
 		static Result d_waitIdle(Device* d) noexcept {
@@ -3204,6 +3169,21 @@ namespace rhi {
 			return d_createSwapchainFromDesc(d, desc, out);
 		}
 
+		/**
+		 * @brief Drops the capture tables' references to a swapchain's images. The tables hold every viewed resource, and DXGI neither
+		 * resizes nor destroys a swapchain while a reference to one of its images is left. Called before the swapchain lets go of them.
+		 */
+		static void Dx12ForgetCapturedImages(Dx12Device* impl, const Dx12Swapchain& a_swapchain) noexcept {
+			auto& tables = impl->capture;
+			if (!tables.enabled.load(std::memory_order_relaxed))
+				return;
+			std::lock_guard lock(tables.mutex);
+			std::erase_if(tables.slots, [&](const auto& entry) {
+				const ID3D12Resource* const resource = entry.second.resource.Get();
+				return resource && std::ranges::any_of(a_swapchain.images, [&](const auto& image) { return image.Get() == resource; });
+			});
+		}
+
 		static void d_destroySwapchain(DeviceDeletionContext*, Swapchain* sc) noexcept {
 			auto* s = dx12_detail::SC(sc);
 			if (!s) { sc->impl = nullptr; sc->vt = nullptr; return; }
@@ -3219,6 +3199,7 @@ namespace rhi {
 
 			if (s->dev)
 			{
+				Dx12ForgetCapturedImages(s->dev, *s);
 				// Release references held by the resource registry and free the handles.
 				for (auto h : s->imageHandles)
 				{
@@ -6225,7 +6206,9 @@ namespace rhi {
 			auto* impl = static_cast<Dx12Device*>(d->impl);
 			if (auto* P = impl->pipelines.get(p)) {
 				std::wstring w(n, n + ::strlen(n));
-				P->pso->SetName(w.c_str());
+				// A ray tracing pipeline is a state object and has no pipeline state.
+				if (P->stateObject) P->stateObject->SetName(w.c_str());
+				else if (P->pso) P->pso->SetName(w.c_str());
 			}
 		}
 
@@ -7405,7 +7388,7 @@ namespace rhi {
 		/** @brief Hang mode: the queue waits on or signals the timeline in its next submission, noted for the check at its destruction. */
 		static void Dx12NoteTimelineQueueRef(Dx12Device* dev, Dx12QueueState* qs, Dx12Timeline& timeline, uint64_t value, bool wait) noexcept {
 			// Hang mode only (with the crash markers): it takes a lock at every wait and signal.
-			if (!dev || !qs || !qs->hasProgress || !g_dx12Markers.enabled.load(std::memory_order_relaxed))
+			if (!dev || !qs || !qs->hasProgress || !dev->crashMarkers.enabled)
 				return;
 			auto* progress = dev->timelines.get(qs->progress);
 			if (!progress || !progress->fence)
@@ -8155,7 +8138,7 @@ namespace rhi {
 						behind = list.recording;
 					}
 				}
-				Dx12StampCrashMarkerSubmit(lists, callStarts, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
+				Dx12StampCrashMarkerSubmit(*dev, lists, callStarts, static_cast<int>(q->GetKind()), qs->pNativeQueue.Get());
 				Dx12TapSubmit(dev, lists, q->GetKind(), *qs);
 				// A captured pass is submitted in pieces of its own.
 				if (!Dx12SubmitPieces(dev, *qs, lists)) {
@@ -8369,6 +8352,10 @@ namespace rhi {
 			DebugInstrumentationDiagnosticSeverity severity,
 			const char* message,
 			bool mirrorToSpdlog = true) noexcept;
+		static void Dx12StoreInstrumentationDiagnosticUnlocked(
+			Dx12DebugInstrumentationSession& session,
+			DebugInstrumentationDiagnosticSeverity severity,
+			const char* message);
 
 		static constexpr uint32_t kDx12InvalidShaderSourceFileUid = 0xFFFFu;
 		static constexpr uint32_t kDx12InvalidShaderSguid = (1u << 20u) - 1u;
@@ -8651,14 +8638,14 @@ namespace rhi {
 			return resolution.resolved;
 		}
 
-		static void Dx12AppendShaderFileResolutionTelemetry(
-			Dx12Device* impl,
+		/** @brief Notes a source mapping that does not fit its file. The caller holds the session's mutex. */
+		static void Dx12StoreShaderFileResolutionTelemetryUnlocked(
 			Dx12DebugInstrumentationSession& session,
 			uint64_t sguid,
 			uint64_t shaderUid,
 			const Dx12ShaderSourceMappingMetadata& mapping,
 			const Dx12MappedShaderFileResolution& resolution) {
-			if (!impl || sguid == 0 || !resolution.resolved) {
+			if (sguid == 0 || !resolution.resolved) {
 				return;
 			}
 
@@ -8694,7 +8681,7 @@ namespace rhi {
 				resolution.resolvedPath.data(),
 				static_cast<int>((std::min)(normalizedSourceLine.size(), static_cast<size_t>(120))),
 				normalizedSourceLine.data());
-			Dx12AppendInstrumentationDiagnostic(impl, DebugInstrumentationDiagnosticSeverity::Warning, message, false);
+			Dx12StoreInstrumentationDiagnosticUnlocked(session, DebugInstrumentationDiagnosticSeverity::Warning, message);
 		}
 
 		static std::string Dx12NormalizeIssueMessageForDeduplication(std::string_view input) {
@@ -9090,7 +9077,7 @@ namespace rhi {
 				});
 		}
 
-		static void Dx12RebuildInstrumentationIssuesUnlocked(Dx12Device* impl, Dx12DebugInstrumentationSession& session) {
+		static void Dx12RebuildInstrumentationIssuesUnlocked(Dx12DebugInstrumentationSession& session) {
 			if (!session.issuesDirty) {
 				return;
 			}
@@ -9162,8 +9149,7 @@ namespace rhi {
 							resolvedShaderUid,
 							*resolvedMapping);
 						resolvedFilePath = resolution.resolvedPath;
-						Dx12AppendShaderFileResolutionTelemetry(
-							impl,
+						Dx12StoreShaderFileResolutionTelemetryUnlocked(
 							session,
 							pendingIssue.sguid,
 							resolvedShaderUid,
@@ -9236,6 +9222,29 @@ namespace rhi {
 			session.issuesDirty = false;
 		}
 
+		/** @brief Keeps a diagnostic, once per message. The caller holds the session's mutex. */
+		static void Dx12StoreInstrumentationDiagnosticUnlocked(
+			Dx12DebugInstrumentationSession& session,
+			DebugInstrumentationDiagnosticSeverity severity,
+			const char* message) {
+			auto& diagnostics = session.diagnostics;
+			const std::string normalizedMessage = Dx12NormalizeIssueMessageForDeduplication(message);
+			for (const DebugInstrumentationDiagnostic& existing : diagnostics) {
+				if (existing.severity == severity && Dx12NormalizeIssueMessageForDeduplication(existing.message) == normalizedMessage) {
+					return;
+				}
+			}
+
+			if (diagnostics.size() >= kDx12MaxRetainedInstrumentationDiagnostics) {
+				diagnostics.pop_front();
+			}
+
+			DebugInstrumentationDiagnostic diagnostic{};
+			diagnostic.severity = severity;
+			Dx12CopyDebugString(diagnostic.message, sizeof(diagnostic.message), message);
+			diagnostics.push_back(diagnostic);
+		}
+
 		static void Dx12AppendInstrumentationDiagnostic(
 			Dx12Device* impl,
 			DebugInstrumentationDiagnosticSeverity severity,
@@ -9262,24 +9271,7 @@ namespace rhi {
 			}
 
 			std::lock_guard guard(impl->debugInstrumentation.mutex);
-			auto& diagnostics = impl->debugInstrumentation.diagnostics;
-
-			const std::string normalizedMessage = Dx12NormalizeIssueMessageForDeduplication(safeMessage);
-			for (const DebugInstrumentationDiagnostic& existing : diagnostics) {
-				if (existing.severity == severity && Dx12NormalizeIssueMessageForDeduplication(existing.message) == normalizedMessage) {
-					Dx12MarkIssueFromMessageUnlocked(impl->debugInstrumentation, severity, safeMessage);
-					return;
-				}
-			}
-
-			if (diagnostics.size() >= kDx12MaxRetainedInstrumentationDiagnostics) {
-				diagnostics.pop_front();
-			}
-
-			DebugInstrumentationDiagnostic diagnostic{};
-			diagnostic.severity = severity;
-			Dx12CopyDebugString(diagnostic.message, sizeof(diagnostic.message), message);
-			diagnostics.push_back(diagnostic);
+			Dx12StoreInstrumentationDiagnosticUnlocked(impl->debugInstrumentation, severity, safeMessage);
 			Dx12MarkIssueFromMessageUnlocked(impl->debugInstrumentation, severity, safeMessage);
 		}
 
@@ -9965,7 +9957,7 @@ namespace rhi {
 
 				{
 					std::lock_guard guard(impl->debugInstrumentation.mutex);
-					Dx12RebuildInstrumentationIssuesUnlocked(impl, impl->debugInstrumentation);
+					Dx12RebuildInstrumentationIssuesUnlocked(impl->debugInstrumentation);
 				}
 
 				{
@@ -10569,7 +10561,7 @@ namespace rhi {
 
 			Dx12PollReShapeMessages(impl);
 			std::lock_guard guard(impl->debugInstrumentation.mutex);
-			Dx12RebuildInstrumentationIssuesUnlocked(impl, impl->debugInstrumentation);
+			Dx12RebuildInstrumentationIssuesUnlocked(impl->debugInstrumentation);
 			return static_cast<uint32_t>(impl->debugInstrumentation.issues.size());
 		}
 
@@ -10593,7 +10585,7 @@ namespace rhi {
 
 			Dx12PollReShapeMessages(impl);
 			std::lock_guard guard(impl->debugInstrumentation.mutex);
-			Dx12RebuildInstrumentationIssuesUnlocked(impl, impl->debugInstrumentation);
+			Dx12RebuildInstrumentationIssuesUnlocked(impl->debugInstrumentation);
 			const auto& issues = impl->debugInstrumentation.issues;
 			if (first >= issues.size() || capacity == 0 || !outIssues) {
 				return Result::Ok;
@@ -11177,7 +11169,7 @@ namespace rhi {
 				dev->amdMarkers->PopMarker(l->cl.Get());
 			if (!l->openLabels.empty()) {
 				const uint32_t open = l->openLabels.back();
-				if (g_dx12Markers.enabled.load(std::memory_order_relaxed))
+				if (l->dev && l->dev->crashMarkers.enabled)
 					Dx12WriteCrashMarker(*l, std::string("end: ") + (open < l->labels.size() ? l->labels[open] : std::string()));
 				l->openLabels.pop_back();
 			}
@@ -13423,6 +13415,7 @@ namespace rhi {
 			if (waitForDevice) Dx12WaitDeviceIdle(dev);
 
 			// Release all refs to old backbuffers.
+			Dx12ForgetCapturedImages(dev, *s);
 			for (uint32_t i = 0; i < oldCount; ++i)
 			{
 				if (i < s->images.size())
@@ -14674,6 +14667,13 @@ namespace rhi {
 		samplers.clear();
 		accelerationStructures.clear();
 		resources.clear();
+		{
+			// A resource holds its device.
+			const std::lock_guard lock(crashMarkers.mutex);
+			crashMarkers.mapped = nullptr;
+			crashMarkers.gpu = 0;
+			crashMarkers.buffer.Reset();
+		}
 
 		queues.clear();
 		gfxHandle = {}; compHandle = {}; copyHandle = {};
@@ -15147,7 +15147,6 @@ namespace rhi {
 		// native driver path without changing the system-wide d3dconfig state.
 		// The debug layer and crash markers both ask for DRED.
 		bool enableDred = ci.enableDebug || ci.enableCrashMarkers;
-		g_dx12Markers.enabled.store(ci.enableCrashMarkers, std::memory_order_relaxed);
 		char* dredEnvironment = nullptr;
 		size_t dredEnvironmentLength = 0;
 		if (_dupenv_s(&dredEnvironment, &dredEnvironmentLength, "SARP_D3D12_DRED") == 0 && dredEnvironment) {
@@ -15172,6 +15171,7 @@ namespace rhi {
 		impl->selfWeak = impl;
 		impl->deferredFrees.Bind(impl.get(), &Dx12FreeDeferred);
 		impl->deviceFactory = deviceFactory;
+		impl->crashMarkers.enabled = ci.enableCrashMarkers;
 		Dx12Device* pImpl = impl.get();
 		Dx12InitializeDebugInstrumentation(pImpl, ci);
 
@@ -15444,7 +15444,6 @@ namespace rhi {
 				}
 				out.dev = impl.get();
 				impl->pNativeDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&out.fence));
-				out.value = 0;
 
 				if (out.pNativeQueue) {
 					out.pNativeQueue->SetName(debugName);
@@ -15667,7 +15666,7 @@ namespace rhi {
 			Dx12LogQueueIndirects(impl, true);
 			// The GPU still runs the stuck work, so the crash markers name the list and the label it stopped after.
 			Dx12TapStuckLists stuck;
-			Dx12DumpCrashMarkers(stuck);
+			Dx12DumpCrashMarkers(*impl, stuck);
 			Dx12TapReport(impl, "stall", false, stuck);
 			return logged;
 		}

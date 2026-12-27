@@ -209,6 +209,7 @@ struct Guard {
 	uint32_t owner = 0, seed = 0;
 	uint8_t side = 1;  // 0 before, 1 after
 	bool filled = false;
+	bool fillPlanned = false;  // a check being prepared fills it: fillValue is not known yet
 	uint64_t fillValue = 0;  // the checker submission that fills it
 	uint64_t expected = 0;
 	uint32_t generation = 0;
@@ -289,7 +290,7 @@ struct Deferred {
 	enum class Kind : uint8_t { Buffer, Texture, Heap } kind = Kind::Buffer;
 	DeviceDeletionContext context;
 	uint64_t handle = 0;
-	uint64_t after = 0;
+	uint64_t after = 0;  // the checker submission that may still read it (Layer::Destroy)
 	// A heap's guard view, destroyed just before the heap.
 	std::shared_ptr<ResourcePtr> hold;
 };
@@ -384,6 +385,10 @@ public:
 	std::unordered_map<uint64_t, Timeline> timelines;
 	DescriptorHeapHandle clientHeap{};
 	std::vector<Deferred> deferred;
+	// The value of the checker submission being prepared, from when it picks the resources it reads until it is submitted or
+	// given up; 0 without one. Nothing it picked may go before then, though `submitted` does not count it yet.
+	uint64_t planned = 0;
+	std::condition_variable planSettled;
 	std::mt19937 random{0x6D656D63u};
 
 	// Command logs, by ListKey. A backend may give all its lists one impl (Vulkan: the device), so the handle names the list.
@@ -564,11 +569,13 @@ public:
 	void Freed(HeapHandle heap, uint64_t offset) {
 		uint64_t waitFor = 0;
 		{
-			std::scoped_lock lock(mutex);
+			std::unique_lock lock(mutex);
 			const auto found = guardByAllocation.find({KeyOf(heap), offset});
 			if (found == guardByAllocation.end()) return;
 			if (const auto guard = guards.find(found->second); guard != guards.end()) {
-				// A fill still on its way would write the pad after a new allocation took the bytes: wait for it.
+				// A fill still on its way would write the pad after a new allocation took the bytes: wait for it, first for its
+				// submission when that is being prepared. Only this call removes the guard, so it outlives the wait.
+				planSettled.wait(lock, [&] { return !guard->second.fillPlanned; });
 				if (guard->second.fillValue > 0) waitFor = guard->second.fillValue;
 				if (const auto owner = guardByOwner.find(guard->second.owner); owner != guardByOwner.end() && owner->second == guard->second.id)
 					guardByOwner.erase(owner);
@@ -603,14 +610,25 @@ public:
 
 	uint64_t CompletedValue() { return timeline ? timeline->GetCompletedValue() : UINT64_MAX; }
 
+	// The caller has taken the object out of the registry, so no later check picks it.
 	void Destroy(Deferred item) {
-		const uint64_t done = CompletedValue();
-		if (item.after <= done) {
-			Forward(item);
-			return;
+		{
+			std::scoped_lock lock(mutex);
+			item.after = std::max(submitted.load(), planned);
+			if (item.after > CompletedValue()) {
+				deferred.push_back(std::move(item));
+				return;
+			}
 		}
-		std::scoped_lock lock(mutex);
-		deferred.push_back(item);
+		Forward(item);
+	}
+
+	// Ends what set `planned`, whether it was submitted or given up. Under `mutex`. A value given up is signaled only by some
+	// later submission, if any, so what was destroyed meanwhile waits for the last one made instead.
+	void SettlePlanned() {
+		planned = 0;
+		for (auto& item : deferred) item.after = std::min(item.after, submitted.load());
+		planSettled.notify_all();
 	}
 
 	void Forward(const Deferred& item) {
@@ -1008,6 +1026,7 @@ public:
 			}
 			if (!guard.filled) {
 				fills.push_back({guard.id, heap->second.guardBuffer->GetHandle(), guard.padOffset, guard.padBytes, 0, guard.owner, guard.seed, guard.side});
+				guard.fillPlanned = true;
 				continue;
 			}
 			tiles.push_back({heap->second.viewSlot, static_cast<uint32_t>(guard.padOffset), static_cast<uint32_t>(guard.padBytes / 4), 0});
@@ -1050,8 +1069,28 @@ public:
 	bool SubmitCheck(bool content) {
 		if (!EnsureChecker()) return false;
 		std::vector<Fill> fills;
+		const uint64_t value = submitted.load() + 1;
+		bool made = false;
+		// Every way out of here ends the plan: frees and destructions wait for it.
+		const auto settle = [&] {
+			std::scoped_lock lock(mutex);
+			for (const auto& fill : fills)
+				if (auto guard = guards.find(fill.guard); guard != guards.end()) {
+					guard->second.fillPlanned = false;
+					if (!made) continue;
+					guard->second.filled = true;
+					guard->second.fillValue = value;
+				}
+			SettlePlanned();
+		};
+		struct AtExit {
+			const decltype(settle)& run;
+			~AtExit() { run(); }
+		};
+		const AtExit atExit{settle};
 		{
 			std::scoped_lock lock(mutex);
+			planned = value;
 			Plan(content, fills);
 		}
 		if (tiles.empty() && fills.empty()) return false;
@@ -1075,7 +1114,6 @@ public:
 			auto* words = reinterpret_cast<uint32_t*>(bytes + fill.uploadOffset);
 			for (uint32_t word = 0; word < fill.bytes / 4; ++word) words[word] = PatternWord(fill.owner, fill.seed, fill.side, word);
 		}
-		const uint64_t value = submitted.load() + 1;
 		allocator->Recycle();
 		auto& commands = list.Get();
 		commands.Recycle(allocator.Get());
@@ -1111,14 +1149,7 @@ public:
 			return false;
 		}
 		submitted.store(value);
-		{
-			std::scoped_lock lock(mutex);
-			for (const auto& fill : fills)
-				if (auto guard = guards.find(fill.guard); guard != guards.end()) {
-					guard->second.filled = true;
-					guard->second.fillValue = value;
-				}
-		}
+		made = true;
 		inFlight = true;
 		inFlightValue = value;
 		inFlightRefs = refs;
@@ -1287,6 +1318,7 @@ public:
 				const auto heap = heaps.find(guard.heap);
 				if (heap == heaps.end() || !heap->second.guardBuffer) continue;
 				buffer = heap->second.guardBuffer->GetHandle();
+				planned = submitted.load() + 1;  // GuardDetail reads the buffer in the next submission
 				if (const auto at = heap->second.placed.find(guard.allocOffset); at != heap->second.placed.end()) ownerKey = at->second;
 				if (const auto above = heap->second.placed.lower_bound(guard.padOffset + guard.padBytes); above != heap->second.placed.end())
 					nextKey = above->second;
@@ -1302,6 +1334,7 @@ public:
 			finding.detail = GuardDetail(guard, buffer);
 			{
 				std::scoped_lock lock(mutex);
+				SettlePlanned();
 				finding.resource = ownerKey ? NameOf(ownerKey) : std::string("<allocation without a placed resource>");
 				finding.detail += fmt::format("; suspects: '{}' (overrun from below), '{}' (underrun from above)", finding.resource,
 					nextKey ? NameOf(nextKey) : std::string("<none>"));
@@ -2119,12 +2152,12 @@ Result d_createHeap(const Device* device, const HeapDesc& desc, HeapPtr& out) no
 
 void d_destroyBuffer(DeviceDeletionContext* context, ResourceHandle handle) noexcept {
 	g_layer->Unregister(handle);
-	g_layer->Destroy({Deferred::Kind::Buffer, *context, KeyOf(handle), g_layer->submitted.load()});
+	g_layer->Destroy({Deferred::Kind::Buffer, *context, KeyOf(handle)});
 }
 
 void d_destroyTexture(DeviceDeletionContext* context, ResourceHandle handle) noexcept {
 	g_layer->Unregister(handle);
-	g_layer->Destroy({Deferred::Kind::Texture, *context, KeyOf(handle), g_layer->submitted.load()});
+	g_layer->Destroy({Deferred::Kind::Texture, *context, KeyOf(handle)});
 }
 
 void d_destroyHeap(DeviceDeletionContext* context, HeapHandle handle) noexcept {
@@ -2138,7 +2171,7 @@ void d_destroyHeap(DeviceDeletionContext* context, HeapHandle handle) noexcept {
 			++g_layer->generation;
 		}
 	}
-	Deferred item{Deferred::Kind::Heap, *context, KeyOf(handle), g_layer->submitted.load()};
+	Deferred item{Deferred::Kind::Heap, *context, KeyOf(handle)};
 	if (*guardBuffer) item.hold = std::move(guardBuffer);
 	g_layer->Destroy(std::move(item));
 }

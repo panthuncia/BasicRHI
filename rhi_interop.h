@@ -98,7 +98,6 @@ namespace rhi {
 	constexpr uint32_t RHI_IID_D3D12_COMMAND_SIGNATURE = 0x100A;
 	constexpr uint32_t RHI_IID_D3D12_DESCRIPTOR_HEAP = 0x100B;
 	constexpr uint32_t RHI_IID_D3D12_TIMELINE = 0x100C;
-	constexpr uint32_t RHI_IID_D3D12_WORK_GRAPH = 0x100D;
 	// Streamline manual-hooking proxy. Engine and other native interop callers must
 	// continue to request RHI_IID_D3D12_CMD_LIST.
 	constexpr uint32_t RHI_IID_D3D12_STREAMLINE_CMD_LIST = 0x100E;
@@ -118,7 +117,6 @@ namespace rhi {
 	constexpr uint32_t RHI_IID_VK_COMMAND_SIGNATURE = 0x200A;
 	constexpr uint32_t RHI_IID_VK_DESCRIPTOR_HEAP = 0x200B;
 	constexpr uint32_t RHI_IID_VK_TIMELINE = 0x200C;
-	constexpr uint32_t RHI_IID_VK_WORK_GRAPH = 0x200D;
 	constexpr uint32_t RHI_IID_VK_DESCRIPTOR_SLOT = 0x200E;
 
 	// --- Narrow, typed query surface (no native types)
@@ -136,7 +134,6 @@ namespace rhi {
 	struct D3D12CommandSignatureInfo { void* cmdSig; uint32_t version; };
 	struct D3D12DescriptorHeapInfo { void* descHeap; uint32_t version; };
 	struct D3D12TimelineInfo { void* timeline; uint32_t version; };
-	struct D3D12WorkGraphInfo { void* workGraph; uint32_t version; };
 
 	struct VulkanDeviceInfo { void* instance; void* physicalDevice; void* device; uint32_t version; uint32_t apiVersion; uint32_t deviceApiVersion; };
 	struct VulkanQueueInfo { void* queue; uint32_t familyIndex; uint32_t version; };
@@ -172,7 +169,6 @@ namespace rhi {
 	struct VulkanCommandSignatureInfo { void* cmdSig; uint32_t version; };
 	struct VulkanDescriptorHeapInfo { void* descHeap; uint32_t version; };
 	struct VulkanTimelineInfo { void* timeline; uint32_t version; };
-	struct VulkanWorkGraphInfo { void* workGraph; uint32_t version; };
 
 	// --- Query interface entry points (implemented by each backend)
 	bool QueryNativeDevice(Device, uint32_t iid /*RHI_IID_...*/, void* outStruct /*typed*/, uint32_t outSize) noexcept;
@@ -187,7 +183,6 @@ namespace rhi {
 	bool QueryNativeCommandSignature(CommandSignature, uint32_t iid, void* outStruct, uint32_t outSize) noexcept;
 	bool QueryNativeDescriptorHeap(DescriptorHeap, uint32_t iid, void* outStruct, uint32_t outSize) noexcept;
 	bool QueryNativeTimeline(Timeline, uint32_t iid, void* outStruct, uint32_t outSize) noexcept;
-	bool QueryNativeWorkGraph(WorkGraph, uint32_t iid, void* outStruct, uint32_t outSize) noexcept;
 	bool QueryNativeDescriptorSlot(Device, DescriptorSlot, uint32_t iid, void* outStruct, uint32_t outSize) noexcept;
 } // namespace rhi
 

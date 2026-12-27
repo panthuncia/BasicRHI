@@ -232,7 +232,7 @@ namespace rhi {
 
 	// One VkQueue's lock. Vulkan wants the calls on a queue (submits, presents, idling it) made one at a time, but not those on
 	// different queues: a present can take the driver a long time, and the other queues keep submitting meanwhile. It also
-	// keeps the queue's progress values in submission order. Taken before the host's queue hooks and before timelinesMutex.
+	// keeps the queue's progress values in submission order. VulkanDevice::queueLocks has its place in the lock order.
 	// Handles that share a VkQueue share its lock (VulkanDevice::queueLocks).
 	struct VulkanQueueLock {
 		VkQueue queue = VK_NULL_HANDLE;
@@ -1114,7 +1114,8 @@ namespace rhi {
 		// and AMD's driver lays out a pipeline's push constants and descriptor buffer addresses differently for each, so a
 		// pipeline built by one misreads its bindings on the other.
 		uint64_t deviceConfigurationHash = 0;
-		// VK_EXT_shader_module_identifier's shaderModuleIdentifier: the module identifier store (loweredModules.identifiers).
+		// VK_EXT_shader_module_identifier's shaderModuleIdentifier, with pipelineCreationCacheControl: the module identifier store
+		// (loweredModules.identifiers).
 		bool shaderModuleIdentifierEnabled = false;
 		// VK_EXT_pipeline_robustness's pipelineRobustness. When chainPipelineRobustness is set, every graphics and compute
 		// pipeline gets pipelineRobustness chained in (VkConfigurePipelineRobustness, BASICRHI_VK_PIPELINE_ROBUSTNESS).
@@ -1270,6 +1271,10 @@ namespace rhi {
 		// wait, which Vulkan wants every queue still for, takes them all, and it never waits for one while it holds another
 		// (VkIdleQueues). queueLocksMutex guards the list itself, and may be taken with a queue's lock held, never before one.
 		//
+		// The order of the locks around a queue call: the VkQueue's lock here, then the host's (the queue hooks), then timelinesMutex.
+		// The hooks, lock and submit both, are never called with timelinesMutex held: a host or guest thread that holds the host's
+		// lock may read a timeline, which takes timelinesMutex.
+		//
 		// The queue calls run without timelinesMutex: a capture layer (RenderDoc) can block inside vkQueueSubmit until the GPU
 		// finishes, and that work may wait on a value another thread signals after it polls a timeline.
 		std::mutex queueLocksMutex;
@@ -1281,7 +1286,9 @@ namespace rhi {
 		mutable std::mutex queryResetMutex;
 		VulkanRegistry<VulkanAccelerationStructure> accelerationStructures;
 		VulkanRegistry<VulkanCommandList> commandLists;
+		// Changed under timelinesMutex once the device is made: whoever walks the slots holds that.
 		VulkanRegistry<VulkanQueueState> queues;
+		// The queue indices CreateQueue has not handed out, and those DestroyQueue gave back. Under spareQueuesMutex.
 		std::vector<uint32_t> queueFamilyNextQueueIndex;
 		std::vector<std::vector<uint32_t>> queueFamilyFreeQueueIndices;
 #if BASICRHI_ENABLE_RESHAPE
