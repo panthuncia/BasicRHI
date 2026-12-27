@@ -10,6 +10,7 @@
 #else
 #include <directx/dxgiformat.h> // DirectX-Headers' portable DXGI_FORMAT
 #endif
+#include <numeric>     // std::lcm
 #include <string>
 #include <stdexcept>
 
@@ -702,6 +703,7 @@ namespace rhi {
 
         struct TextureUploadPlan {
             uint64_t totalSize = 0;
+            uint64_t placementAlignment = 512; // of the allocation's start in its buffer; not always a power of two
             std::vector<TextureUploadFootprint> footprints;
         };
 
@@ -724,9 +726,11 @@ namespace rhi {
             const uint32_t blockH = bc ? 4u : 1u;
             const uint32_t bytesPerBlock = BytesPerBlock(fmt);
 
-            // Safe cross-API alignment (matches D3D12 requirements; Vulkan is OK with these too)
-            constexpr uint32_t RowPitchAlign = 256;  // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
-            constexpr uint64_t PlacementAlign = 512; // D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT
+            // D3D12's alignments, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT and D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, in whole texels:
+            // Vulkan counts the pitch in texels, and 12-byte formats need more than the powers of two.
+            const uint32_t RowPitchAlign = std::lcm(256u, (std::max)(1u, bytesPerBlock));
+            const uint64_t PlacementAlign = std::lcm(512u, (std::max)(1u, bytesPerBlock));
+            plan.placementAlignment = PlacementAlign;
 
             const uint32_t depthSlices = (arraySize > 1) ? 1u : (std::max)(1u, depthOrLayers);
 
@@ -748,7 +752,7 @@ namespace rhi {
                     const uint32_t rowSize = bc ? (bw * bytesPerBlock) : (mipW * bytesPerBlock);
                     const uint32_t rows = bc ? bh : mipH;
 
-                    const uint32_t rowPitch = AlignUp(rowSize, RowPitchAlign);
+                    const uint32_t rowPitch = (rowSize + RowPitchAlign - 1) / RowPitchAlign * RowPitchAlign;
                     const uint32_t slicePitch = rowPitch * rows;
 
                     for (uint32_t z = 0; z < depthSlices; ++z) {
@@ -761,7 +765,7 @@ namespace rhi {
                         if (!src.pData) continue;
 
                         TextureUploadFootprint fp{};
-                        fp.offset = AlignUp64(total, PlacementAlign);
+                        fp.offset = (total + PlacementAlign - 1) / PlacementAlign * PlacementAlign;
                         fp.rowPitch = rowPitch;
                         fp.rowSize = rowSize;
                         fp.rows = rows;
