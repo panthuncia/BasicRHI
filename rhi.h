@@ -4662,7 +4662,8 @@ namespace rhi {
 		// uploader) and let the primary copy kind alias the graphics queue, as an adopted device does without a spare queue. The
 		// transfer family stays in Concurrent resources' sharing. Without a transfer-only family, a compute family's queue beyond the
 		// primary one is kept the same way, or the primary one itself when no queue is free (the compute kind then aliases the
-		// graphics queue). False: the primary copy kind takes the transfer queue, and CreateQueue finds no other.
+		// graphics queue). On a device with one queue in all, it shares that queue, and BasicRHI holds a batch back on the CPU until
+		// the signals it waits for were submitted. False: the primary copy kind takes the transfer queue, and CreateQueue finds no other.
 		bool vulkanSpareSingleCopyQueue = false;
 	};
 

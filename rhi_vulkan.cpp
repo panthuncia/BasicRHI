@@ -6706,6 +6706,104 @@ namespace rhi {
 			VkQueueAccessGuard& operator=(const VkQueueAccessGuard&) = delete;
 		};
 
+		// Notes that a signal was given to the driver, or made by the CPU. timelinesMutex must be held.
+		static void VkNoteDriverSignal(VulkanDevice* impl, VulkanTimeline* timeline, uint64_t value) noexcept {
+			if (!impl->orderedQueue || !timeline) return;
+			timeline->driverSignalValue = (std::max)(timeline->driverSignalValue, value);
+			impl->orderedProgress.fetch_add(1, std::memory_order_release);
+			impl->orderedProgress.notify_all();
+		}
+
+		// Whether a batch that waits for this point can go to the driver on an ordered queue. A timeline destroyed since has
+		// nothing left to wait for, and an imported fence is signalled where BasicRHI does not see it. timelinesMutex must be held.
+		static bool VkWaitIsReleased(VulkanDevice* impl, const TimelinePoint& wait) noexcept {
+			const VulkanTimeline* timeline = VkTimelineState(impl, wait.t);
+			if (!timeline || timeline->semaphore == VK_NULL_HANDLE || timeline->importedD3D12Fence || timeline->driverSignalValue >= wait.value) return true;
+			uint64_t reached = 0;
+			return vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &reached) == VK_SUCCESS && reached >= wait.value;
+		}
+
+		// Gives the driver every held batch whose waits are released, each queue's in its order. The queue's lock and timelinesMutex
+		// must be held; timelinesMutex is open during the queue calls. Returns the first failure.
+		static Result VkReleaseHeldBatches(VulkanDevice* impl, VulkanQueueLock& lock, std::unique_lock<std::mutex>& timelineLock) noexcept {
+			Result result = Result::Ok;
+			for (;;) {
+				std::array<QueueHandle, 2> blocked{};
+				size_t blockedCount = 0;
+				auto next = lock.held.begin();
+				for (; next != lock.held.end(); ++next) {
+					const auto same = [&](const QueueHandle& other) { return other.index == next->queue.index && other.generation == next->queue.generation; };
+					if (std::any_of(blocked.begin(), blocked.begin() + blockedCount, same)) continue;
+					if (std::all_of(next->waits.begin(), next->waits.end(), [&](const TimelinePoint& wait) { return VkWaitIsReleased(impl, wait); })) break;
+					blocked[blockedCount++] = next->queue;
+					if (blockedCount == blocked.size()) return result;
+				}
+				if (next == lock.held.end()) return result;
+				const VulkanHeldBatch batch = std::move(*next);
+				lock.held.erase(next);
+				--impl->heldBatches;
+
+				VkTimelineSemaphoreSubmitInfo timelineInfo{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+				timelineInfo.waitSemaphoreValueCount = static_cast<uint32_t>(batch.waitValues.size());
+				timelineInfo.pWaitSemaphoreValues = batch.waitValues.data();
+				timelineInfo.signalSemaphoreValueCount = static_cast<uint32_t>(batch.signalValues.size());
+				timelineInfo.pSignalSemaphoreValues = batch.signalValues.data();
+				const std::vector<VkPipelineStageFlags> stages(batch.waitSemaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+				VkSubmitInfo submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+				submitInfo.pNext = &timelineInfo;
+				submitInfo.waitSemaphoreCount = static_cast<uint32_t>(batch.waitSemaphores.size());
+				submitInfo.pWaitSemaphores = batch.waitSemaphores.data();
+				submitInfo.pWaitDstStageMask = stages.data();
+				submitInfo.commandBufferCount = static_cast<uint32_t>(batch.commandBuffers.size());
+				submitInfo.pCommandBuffers = batch.commandBuffers.data();
+				submitInfo.signalSemaphoreCount = static_cast<uint32_t>(batch.signalSemaphores.size());
+				submitInfo.pSignalSemaphores = batch.signalSemaphores.data();
+				VkResult submitted = VK_SUCCESS;
+				{
+					ZoneScopedN("RHI.Vulkan.QueueSubmit");
+					const VkQueueAccessGuard queueAccess(impl, lock.queue, timelineLock);
+					submitted = VkCheckDeviceLost(impl, vkQueueSubmit(lock.queue, 1, &submitInfo, VK_NULL_HANDLE), "Queue::Submit");
+				}
+				if (submitted != VK_SUCCESS) {
+					spdlog::critical("Vulkan queue submit: the driver refused a batch of the shared queue ({})", static_cast<int>(submitted));
+					if (result == Result::Ok) result = ToRHI(submitted);
+				}
+				// Also after a failure, which only a lost device or no memory gives: whoever waits for the order must go on.
+				for (const TimelinePoint& signal : batch.signals) VkNoteDriverSignal(impl, VkTimelineState(impl, signal.t), signal.value);
+			}
+		}
+
+		// Releases what a CPU signal lets go. The caller holds no lock.
+		static void VkReleaseHeldBatches(VulkanDevice* impl) noexcept {
+			const std::lock_guard submitLock(impl->orderedQueue->mutex);
+			std::unique_lock timelineLock(impl->timelinesMutex);
+			(void)VkReleaseHeldBatches(impl, *impl->orderedQueue, timelineLock);
+		}
+
+		// Locks a queue for a call that goes to the driver now: a present, or a batch with a binary semaphore. On an ordered queue
+		// it first waits, without the lock, until the queue holds no earlier batch and the call's own wait and the carried ones
+		// are released.
+		static std::unique_lock<std::mutex> VkLockQueueInOrder(VulkanDevice* impl, VulkanQueueState& queueState, QueueHandle handle, const TimelinePoint* wait) noexcept {
+			std::unique_lock submitLock(queueState.lock->mutex);
+			while (queueState.lock->ordered) {
+				const uint64_t seen = impl->orderedProgress.load(std::memory_order_acquire);
+				{
+					std::unique_lock timelineLock(impl->timelinesMutex);
+					(void)VkReleaseHeldBatches(impl, *queueState.lock, timelineLock);
+					const auto& held = queueState.lock->held;
+					if (std::none_of(held.begin(), held.end(), [&](const VulkanHeldBatch& batch) { return batch.queue.index == handle.index && batch.queue.generation == handle.generation; }) &&
+						(!wait || VkWaitIsReleased(impl, *wait)) &&
+						std::all_of(queueState.carriedWaits.begin(), queueState.carriedWaits.end(), [&](const TimelinePoint& carried) { return VkWaitIsReleased(impl, carried); }))
+						break;
+				}
+				submitLock.unlock();
+				ZoneScopedN("RHI.Vulkan.WaitQueueOrder");
+				impl->orderedProgress.wait(seen, std::memory_order_acquire);
+				submitLock.lock();
+			}
+			return submitLock;
+		}
+
 #include "rhi_vulkan_memory_tap.inl"
 
 		// Waits for every acquire slot's batch, so their semaphores and command buffers are free.
@@ -6952,7 +7050,11 @@ namespace rhi {
 				timelineLock.lock();
 				if (submitResult == VK_SUCCESS && signalsAcquire) {
 					swapchain.acquireValue = acquireSignalValue;
-					if (VulkanTimeline* signalled = VkTimelineState(impl, swapchain.acquireTimeline)) signalled->lastSubmittedSignalValue = acquireSignalValue;
+					if (VulkanTimeline* signalled = VkTimelineState(impl, swapchain.acquireTimeline)) {
+						signalled->lastSubmittedSignalValue = acquireSignalValue;
+						VkNoteDriverSignal(impl, signalled, acquireSignalValue);
+					}
+					if (queueState->lock->ordered) (void)VkReleaseHeldBatches(impl, *queueState->lock, timelineLock);
 				}
 			}
 			if (submitResult != VK_SUCCESS) {
@@ -7818,16 +7920,20 @@ namespace rhi {
 			signal.value = value;
 			const VkResult result = vkSignalSemaphore(impl->device, &signal);
 			bool notify = false;
+			bool releases = false;
 			{
 				const std::lock_guard lock(impl->timelinesMutex);
 				VulkanTimeline* timelineState = VkUnpinTimelineLocked(impl, handle, notify);
 				if (result == VK_SUCCESS && timelineState) {
 					timelineState->lastSubmittedSignalValue = (std::max)(timelineState->lastSubmittedSignalValue, value);
+					VkNoteDriverSignal(impl, timelineState, value);
+					releases = impl->heldBatches != 0;
 				}
 			}
 			if (notify) {
 				impl->timelinesCondition.notify_all();
 			}
+			if (releases) VkReleaseHeldBatches(impl);
 			if (result != VK_SUCCESS) {
 				RHI_FAIL(ToRHI(result));
 			}
@@ -8564,6 +8670,21 @@ namespace rhi {
 				submitResult = ToRHI(hooks->submit(hooks->user, queueState->queue, submitInfo2));
 				timelineLock.lock();
 			}
+			else if (queueState->lock->ordered) {
+				VulkanHeldBatch batch;
+				batch.queue = queue->GetQueueHandle();
+				batch.waits.assign(submit.waits.begin(), submit.waits.end());
+				batch.signals.assign(submit.signals.begin(), submit.signals.end());
+				if (signalProgress) batch.signals.push_back({ queueState->progress, queueState->progressSubmitted + 1 });
+				batch.waitSemaphores = std::move(waitSemaphores);
+				batch.waitValues = std::move(waitValues);
+				batch.signalSemaphores = std::move(signalSemaphores);
+				batch.signalValues = std::move(signalValues);
+				batch.commandBuffers = std::move(commandBuffers);
+				queueState->lock->held.push_back(std::move(batch));
+				++impl->heldBatches;
+				submitResult = VkReleaseHeldBatches(impl, *queueState->lock, timelineLock);
+			}
 			else {
 				ZoneScopedN("RHI.Vulkan.QueueSubmit");
 				const VkSubmitDiagnostics& diagnostics = VkReadSubmitDiagnostics();
@@ -8690,7 +8811,7 @@ namespace rhi {
 			auto* impl = queue ? static_cast<VulkanDevice*>(queue->impl) : nullptr;
 			VulkanQueueState* queueState = VkQueueStateForHandle(impl, queue ? queue->GetQueueHandle() : QueueHandle{});
 			// Adopted queues belong to the host; renaming them would mislabel the host's own submissions.
-			if (queueState && !queueState->external) {
+			if (queueState && !queueState->external && !queueState->lock->ordered) {
 				VkSetObjectName(impl, reinterpret_cast<uint64_t>(queueState->queue), VK_OBJECT_TYPE_QUEUE, name);
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 				if (queueState->tracyGpuContext && name) {
@@ -12423,7 +12544,8 @@ namespace rhi {
 				}
 				// As q_submit: the queue's lock orders the queue, and timelinesMutex is released around the queue calls. The present
 				// can take the driver long, and holds this queue's lock only.
-				const std::lock_guard submitLock(signalQueueState->lock->mutex);
+				const auto submitLock = VkLockQueueInOrder(impl, *signalQueueState,
+					waitOnGraph ? sync->queue.GetQueueHandle() : VkPrimaryQueueHandleForKind(impl, QueueKind::Graphics), waitOnGraph ? &sync->wait : nullptr);
 				std::unique_lock timelineLock(impl->timelinesMutex);
 				if (swapchainState->currentImageIndex >= swapchainState->presentWaitSemaphores.size()) {
 					RHI_FAIL(Result::InvalidArgument);
@@ -12506,8 +12628,10 @@ namespace rhi {
 				signalQueueState->carriedWaits.clear();
 				if (hasProgress) {
 					signalQueueState->progressSubmitted = progressValue;
-					if (VulkanTimeline* progress = VkTimelineState(impl, signalQueueState->progress))
+					if (VulkanTimeline* progress = VkTimelineState(impl, signalQueueState->progress)) {
 						progress->lastSubmittedSignalValue = progressValue;
+						VkNoteDriverSignal(impl, progress, progressValue);
+					}
 					TimelinePoint relayWait = waitTimeline ? sync->wait : TimelinePoint{};
 					signalQueueState->submitLog.Note("present relay", progressValue, static_cast<uint32_t>(GetCurrentThreadId()), 0,
 						{ &relayWait, waitTimeline ? 1u : 0u }, {});
@@ -18768,7 +18892,7 @@ namespace rhi {
 			TimelineHandle handle{};
 			{
 				const std::lock_guard lock(impl->timelinesMutex);
-				handle = impl->timelines.alloc(VulkanTimeline{ semaphore, initialValue });
+				handle = impl->timelines.alloc(VulkanTimeline{ semaphore, initialValue, initialValue });
 			}
 			std::scoped_lock memoryLifetimeLock(impl->deviceMemoryMutex);
 			Timeline timeline{ handle };
@@ -21770,10 +21894,14 @@ namespace rhi {
 #endif
 		// BASICRHI_VK_SPARE_COPY_QUEUE tests the kept copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue) on any device.
 		// 1: queue 0 of a larger transfer family is kept too. compute: the device is taken to have no transfer-only family. compute1:
-		// and one queue in each of the graphics and compute families.
+		// and one queue in each of the graphics and compute families. single: the device is taken to have one queue in all.
 		const char* const spareCopyQueueTest = std::getenv("BASICRHI_VK_SPARE_COPY_QUEUE");
 		if (ci.vulkanSpareSingleCopyQueue && spareCopyQueueTest) {
 			const bool oneComputeQueue = std::strcmp(spareCopyQueueTest, "compute1") == 0;
+			if (std::strcmp(spareCopyQueueTest, "single") == 0) {
+				selectedQueueFamilies.fill(selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Graphics)]);
+				queueFamilyProperties[selectedQueueFamilies[0]].queueCount = 1;
+			}
 			if (oneComputeQueue || std::strcmp(spareCopyQueueTest, "compute") == 0)
 				selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Copy)] = selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Graphics)];
 			if (oneComputeQueue) {
@@ -22886,6 +23014,19 @@ namespace rhi {
 							 "CreateQueue(Copy), and the primary compute and copy kinds use the graphics family",
 					selectedComputeFamily);
 			}
+		}
+		// One queue in all (Apple's GPUs under KosmicKrisp): CreateQueue(Copy) gives a second queue of ours on the same VkQueue, and
+		// BasicRHI orders what the two submit (VulkanQueueLock::ordered).
+		if (ci.vulkanSpareSingleCopyQueue && selectedCopyFamily == selectedGraphicsFamily && selectedComputeFamily == selectedGraphicsFamily &&
+			impl->queueFamilyNextQueueIndex[selectedGraphicsFamily] >= requestedQueueCounts[selectedGraphicsFamily] && impl->compHandle.index == impl->gfxHandle.index) {
+			const VulkanQueueState* graphics = impl->queues.get(impl->gfxHandle);
+			VulkanQueueState spare = VkMakeQueueState(impl.get(), graphics->queue, graphics->familyIndex, graphics->queueIndex);
+			spare.spare = true;
+			spare.lock->ordered = true;
+			impl->orderedQueue = spare.lock;
+			impl->spareQueues.push_back(spare);
+			spdlog::info("CreateVulkanDevice: the device has one queue: CreateQueue(Copy) shares it, and a batch waits on the CPU until the signals it "
+						 "waits for were submitted");
 		}
 		for (uint32_t familyIndex = 0; familyIndex < impl->queueFamilyNextQueueIndex.size(); ++familyIndex) {
 			const uint32_t requestedQueueCount = familyIndex < requestedQueueCounts.size() ? requestedQueueCounts[familyIndex] : 0u;
@@ -24199,7 +24340,7 @@ namespace rhi {
 			if (!queueState || queueState->queue == VK_NULL_HANDLE) return Result::InvalidArgument;
 			const VkQueue vkQueue = queueState->queue;
 			// As q_submit: the queue's lock orders the queue.
-			const std::lock_guard submitLock(queueState->lock->mutex);
+			const auto submitLock = VkLockQueueInOrder(impl, *queueState, queue.GetQueueHandle(), nullptr);
 			const VulkanDevice::SubmissionHooks* hooks = impl->submissionHooks.load(std::memory_order_acquire);
 			if (hooks && hooks->submit) return Result::Unsupported;  // The host orders its own stream.
 			std::vector<VkSemaphore> waitSemaphores;

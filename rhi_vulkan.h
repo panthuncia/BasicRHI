@@ -230,6 +230,18 @@ namespace rhi {
 		}
 	};
 
+	// A submission that waits in its queue's order, not yet given to the driver (VulkanQueueLock::ordered).
+	struct VulkanHeldBatch {
+		QueueHandle queue{};
+		std::vector<TimelinePoint> waits;
+		std::vector<TimelinePoint> signals;
+		std::vector<VkSemaphore> waitSemaphores;
+		std::vector<uint64_t> waitValues;
+		std::vector<VkSemaphore> signalSemaphores;
+		std::vector<uint64_t> signalValues;
+		std::vector<VkCommandBuffer> commandBuffers;
+	};
+
 	// One VkQueue's lock. Vulkan wants the calls on a queue (submits, presents, idling it) made one at a time, but not those on
 	// different queues: a present can take the driver a long time, and the other queues keep submitting meanwhile. It also
 	// keeps the queue's progress values in submission order. VulkanDevice::queueLocks has its place in the lock order.
@@ -237,6 +249,12 @@ namespace rhi {
 	struct VulkanQueueLock {
 		VkQueue queue = VK_NULL_HANDLE;
 		std::mutex mutex;
+		// Two of our queues share this VkQueue because the device has no other. A VkQueue starts its batches in order, so one that
+		// waits for a signal submitted after it would block that signal for good. A batch therefore goes to the driver only once
+		// every signal it waits for was given to the driver or made by the CPU. Until then it stays in held, and the later batches
+		// of the same queue stay behind it, while the other queue's go ahead. Set when the device is made; held is under the mutex.
+		bool ordered = false;
+		std::deque<VulkanHeldBatch> held;
 	};
 
 	struct VulkanQueueState {
@@ -542,6 +560,9 @@ namespace rhi {
 	struct VulkanTimeline {
 		VkSemaphore semaphore = VK_NULL_HANDLE;
 		uint64_t lastSubmittedSignalValue = 0;
+		// The last value the driver was given or the CPU signalled. Kept only on a device with an ordered queue
+		// (VulkanQueueLock::ordered), where a batch counts as submitted while it is still held.
+		uint64_t driverSignalValue = 0;
 		uint64_t integrityCookie = 0x564B54494D454C4Eull;
 		bool importedD3D12Fence = false;
 		bool poisonReported = false;  // the UINT64_MAX read is logged once per timeline (a lost device reads it on every poll)
@@ -1279,6 +1300,12 @@ namespace rhi {
 		// finishes, and that work may wait on a value another thread signals after it polls a timeline.
 		std::mutex queueLocksMutex;
 		std::deque<VulkanQueueLock> queueLocks;
+		// The lock of the ordered queue (VulkanQueueLock::ordered), or null: then every one of our queues has its own VkQueue.
+		VulkanQueueLock* orderedQueue = nullptr;
+		// The batches the ordered queue holds. Changed under timelinesMutex, so a CPU signal sees every batch held before it.
+		uint32_t heldBatches = 0;
+		// Rises with every signal that can release a held batch. VkLockQueueInOrder waits on it.
+		std::atomic<uint64_t> orderedProgress{ 0 };
 		VulkanRegistry<VulkanHeap> heaps;
 		VulkanRegistry<VulkanQueryPool> queryPools;
 		// Host query-pool reset is externally synchronized by Vulkan, and graph
