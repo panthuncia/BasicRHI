@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include "rhi.h"
 #include "rhi_pipeline_cache.h"
+#include "rhi_pipeline_cache_files.h"
 #include "rhi_deferred_free.h"
 #include "rhi_reshape_shared.h"
 #include "rhi_dx12_headers.h"
@@ -1213,12 +1214,17 @@ namespace rhi {
 		// file after dropping it.
 		struct PipelineCacheState {
 			mutable std::shared_mutex mutex;
-			std::mutex saveMutex; // one save at a time; taken before `mutex`
+			std::mutex saveMutex; // one save, open or close at a time; taken before `mutex`
 			ComPtr<ID3D12PipelineLibrary1> library;
 			// The file's payload: the stored keys, then the serialized library. The library reads its part in place, so the
 			// bytes live as long as the library.
 			std::vector<uint8_t> blob;
+			// The bytes of libraries closed while the device lives: D3D12 does not say that pipelines loaded from one never read them.
+			std::vector<std::vector<uint8_t>> closedBlobs;
 			std::string path;
+			detail::PipelineCacheUse use;  // other processes leave the file alone while it is open
+			// The file was over its size cap and not read: the next save replaces it, even with nothing added.
+			bool rewritePending = false;
 			detail::PipelineCacheIdentity identity{};
 			// The keys in the library. A pipeline not stored is not looked up: the debug layer warns about every failed load.
 			std::mutex keysMutex;

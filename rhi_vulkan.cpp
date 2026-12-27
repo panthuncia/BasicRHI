@@ -914,6 +914,8 @@ namespace rhi {
 				return Result::StillDrawing;
 			case VK_ERROR_OUT_OF_HOST_MEMORY:
 			case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+			// The device's limit on allocations (maxMemoryAllocationCount). To a caller it is a full card: room comes back with frees.
+			case VK_ERROR_TOO_MANY_OBJECTS:
 				return Result::OutOfMemory;
 			case VK_ERROR_INITIALIZATION_FAILED:
 				return Result::Failed;
@@ -6925,7 +6927,9 @@ namespace rhi {
 			swapchain.acquireError = acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR
 				? VkSubmitAcquiredImage(impl, swapchain, slot, imageIndex, VK_SUCCESS)
 				: ToRHI(acquired);
-			return swapchain.acquireError != Result::Ok ? swapchain.acquireError : ToRHI(acquired);
+			// The image is usable. Its present reports it.
+			if (swapchain.acquireError == Result::Ok) swapchain.acquireSuboptimal = acquired == VK_SUBOPTIMAL_KHR;
+			return swapchain.acquireError;
 		}
 
 		// The thread a swapchain's host acquires run on (VulkanSwapchain::acquireWorker). One acquire at a time: Start hands it the
@@ -7210,6 +7214,18 @@ namespace rhi {
 			return vkGetPhysicalDeviceSurfaceCapabilitiesKHR(impl->physicalDevice, surface, &capabilities) == VK_SUCCESS && VkHasNoArea(capabilities);
 		}
 
+		// Whether a suboptimal present asks the caller for a new swapchain. Some surfaces call every swapchain suboptimal, and there a new
+		// one would be as good as this one: remaking it would only stop the GPU at each present. So it counts when this swapchain was
+		// optimal before, or when the surface has another size or transform by now.
+		static bool VkReportsSuboptimal(const VulkanDevice* impl, const VulkanSwapchain& swapchain) noexcept {
+			if (swapchain.wasOptimal) return true;
+			VkSurfaceCapabilitiesKHR capabilities{};
+			if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(impl->physicalDevice, swapchain.surface, &capabilities) != VK_SUCCESS) return true;
+			if (capabilities.currentTransform != swapchain.transform) return true;
+			return capabilities.currentExtent.width != UINT32_MAX &&
+				   (capabilities.currentExtent.width != swapchain.width || capabilities.currentExtent.height != swapchain.height);
+		}
+
 		static VkExtent2D VkChooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities, uint32_t width, uint32_t height) noexcept {
 			if (capabilities.currentExtent.width != UINT32_MAX) {
 				return capabilities.currentExtent;
@@ -7266,7 +7282,8 @@ namespace rhi {
 
 		// Creates the swapchain, or replaces it (resize, colour space, present mode). A replacement must find the device
 		// idle. The first creation picks the present mode from allowTearing; later ones keep swapchain.presentMode. PresentOccluded,
-		// with the swapchain as it was, when the surface has no area.
+		// with the swapchain as it was, when the surface has no area. Ok also when the surface changed before the first acquire: the
+		// swapchain is made, and acquireError is ModeChanged.
 		static Result VkCreateOrResizeSwapchain(VulkanDevice* impl, VulkanSwapchain& swapchain, uint32_t width, uint32_t height, Format requestedFormat, uint32_t bufferCount, bool allowTearing) noexcept {
 			if (!impl || impl->device == VK_NULL_HANDLE || impl->physicalDevice == VK_NULL_HANDLE || swapchain.surface == VK_NULL_HANDLE || !impl->swapchainExtensionEnabled) {
 				RHI_FAIL(Result::Unsupported);
@@ -7417,6 +7434,7 @@ namespace rhi {
 			swapchain.sdrFormat = requestedFormat;
 			swapchain.width = extent.width;
 			swapchain.height = extent.height;
+			swapchain.transform = capabilities.currentTransform;
 			swapchain.presentMode = presentMode;
 			swapchain.switchablePresentModes = std::move(switchableModes);
 
@@ -7460,8 +7478,12 @@ namespace rhi {
 				static_cast<int>(presentMode), swapchain.switchablePresentModes.size(), swapchain.presentationLayer,
 				VkAcquiresAtUse(swapchain));
 			swapchain.acquireSuboptimal = false;
+			swapchain.wasOptimal = false;
 			swapchain.retired = false;
-			return VkAcquireNextSwapchainImage(impl, swapchain);
+			// The surface can change before the first acquire (a window that is being dragged). The swapchain exists all the same:
+			// acquireError says that it has no image, and the next present makes it again.
+			const Result acquired = VkAcquireNextSwapchainImage(impl, swapchain);
+			return acquired == Result::ModeChanged ? Result::Ok : acquired;
 		}
 
 		static void VkCopyAdapterName(char* dst, size_t dstSize, const char* src) noexcept {
@@ -12498,6 +12520,10 @@ namespace rhi {
 				return VkRemakeSwapchainAtPresent(impl, *swapchainState, "another present mode");
 			}
 
+			const bool suboptimal = presentResult == VK_SUBOPTIMAL_KHR || acquiredSuboptimal;
+			const bool reportsSuboptimal = suboptimal && VkReportsSuboptimal(impl, *swapchainState);
+			if (!suboptimal) swapchainState->wasOptimal = true;
+
 			// The next image's acquire waits for its first use, or runs on the acquire thread, so this thread goes on to submit the
 			// next frame's work while the WSI holds it. Its GPU batch reaches the queue at the first read of the image (VkFinishAcquire).
 			if (VkAcquiresAtUse(*swapchainState)) {
@@ -12505,7 +12531,7 @@ namespace rhi {
 			} else if (const Result acquireResult = VkStartAcquire(impl, *swapchainState); acquireResult != Result::Ok) {
 				return acquireResult;
 			}
-			if (presentResult == VK_SUBOPTIMAL_KHR || acquiredSuboptimal) {
+			if (reportsSuboptimal) {
 				RHI_FAIL(Result::ModeChanged);
 			}
 			return Result::Ok;
@@ -14165,6 +14191,7 @@ namespace rhi {
 			}
 			state.cache = VK_NULL_HANDLE;
 			state.path.clear();
+			state.use.Close();
 			state.rewritePending = false;
 			state.counters.Reset(PipelineCacheLoadResult::Off, 0);
 			VkClosePipelineBinaryStore(impl);
@@ -14215,6 +14242,11 @@ namespace rhi {
 				const std::string devicePath = VkDeviceCachePath(impl, a_path);
 				const char* const path = devicePath.c_str();
 				VkRemoveSharedCacheFiles(a_path);
+				if (const auto trimmed = detail::TrimPipelineCacheFiles(a_path, path); trimmed.removed.files) {
+					spdlog::info("Vulkan pipeline cache: removed {} files ({} MB) of device configurations not used for long", trimmed.removed.files,
+						trimmed.removed.bytes >> 20);
+				}
+				(void)state.use.Open(path);
 				state.identity = VkPipelineCacheIdentity(impl);
 				std::vector<uint8_t> payload;
 				// A VkPipelineCache cannot drop entries, so its file keeps every pipeline made on this driver, by every build and
@@ -14228,25 +14260,10 @@ namespace rhi {
 				constexpr uint64_t kDefaultCacheMegabytes = 1024;
 				const bool binaryStoreOpen = VkOpenPipelineBinaryStore(impl, path);
 				if (!binaryStoreOpen) VkOpenModuleIdentifierStore(impl, path);
-				uint64_t capBytes = binaryStoreOpen ? kStoreEraCacheBytes : kDefaultCacheMegabytes << 20;
-				if (!binaryStoreOpen) {
-					if (const char* text = std::getenv("BASICRHI_VK_PIPELINE_CACHE_MAX_MB"); text && *text) {
-						char* end = nullptr;
-						const unsigned long long megabytes = std::strtoull(text, &end, 10);
-						if (end && *end == '\0') capBytes = megabytes == 0 ? UINT64_MAX : megabytes << 20;
-					}
-				}
+				const uint64_t capBytes = binaryStoreOpen ? kStoreEraCacheBytes : detail::PipelineCacheCapBytes("BASICRHI_VK_PIPELINE_CACHE_MAX_MB", kDefaultCacheMegabytes);
 				PipelineCacheLoadResult load = PipelineCacheLoadResult::Empty;
-				uint64_t fileBytes = 0;
-				{
-					std::error_code error;
-					const auto filePath = detail::PipelineCachePath(path);
-					if (std::filesystem::exists(filePath, error)) {
-						fileBytes = static_cast<uint64_t>(std::filesystem::file_size(filePath, error));
-						if (error) fileBytes = 0;
-					}
-					state.rewritePending = fileBytes > capBytes;
-				}
+				const uint64_t fileBytes = detail::PipelineCacheFileBytes(path);
+				state.rewritePending = fileBytes > capBytes;
 				if (!state.rewritePending) {
 					load = detail::ReadPipelineCacheFile(path, state.identity, payload, &state.fileHash);
 				}
@@ -14422,7 +14439,7 @@ namespace rhi {
 			}
 			// Storage and attachment views cannot swizzle (d_createUnorderedAccessView, d_createRenderTargetView).
 			if ((features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && !moved) {
-				usage |= FU_UnorderedAccess;
+				usage |= FU_UnorderedAccess | FU_UnorderedLoad;
 			}
 			if ((features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) && !moved) {
 				usage |= FU_RenderTarget;
@@ -16075,10 +16092,8 @@ namespace rhi {
 					VkDestroySurfaceKHRHooked(impl->instance, swapchainState.surface, nullptr);
 				}
 				out.Reset();
-				// PresentOccluded counts as success, and there is no swapchain here.
 				if (createResult == Result::PresentOccluded) {
-					spdlog::error("Vulkan swapchain: a window without a client area (minimized) can have none");
-					return Result::Failed;
+					spdlog::info("Vulkan swapchain: a window without a client area (minimized) can have none");
 				}
 				return createResult;
 			}
@@ -22051,6 +22066,10 @@ namespace rhi {
 		// ExecuteIndirect with a count buffer (vkCmdDraw*IndirectCount).
 		if (supportedVulkan12Features.drawIndirectCount == VK_TRUE) {
 			enabledVulkan12Features.drawIndirectCount = VK_TRUE;
+		}
+		// AddressMode::MirrorOnce.
+		if (supportedVulkan12Features.samplerMirrorClampToEdge == VK_TRUE) {
+			enabledVulkan12Features.samplerMirrorClampToEdge = VK_TRUE;
 		}
 		if (supportedVulkan12Features.hostQueryReset == VK_TRUE) {
 			enabledVulkan12Features.hostQueryReset = VK_TRUE;

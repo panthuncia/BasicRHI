@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -187,6 +188,34 @@ namespace rhi::detail {
 	inline std::string PathText(const std::filesystem::path& path) {
 		const std::u8string text = path.u8string();
 		return std::string(text.begin(), text.end());
+	}
+
+	/** @brief A cache file's size, 0 when there is none. */
+	inline uint64_t PipelineCacheFileBytes(const char* utf8Path) noexcept {
+		try {
+			std::error_code error;
+			const uintmax_t bytes = std::filesystem::file_size(PipelineCachePath(utf8Path), error);
+			return error ? 0 : static_cast<uint64_t>(bytes);
+		}
+		catch (...) {
+			return 0;
+		}
+	}
+
+	/**
+	 * @brief The size over which a cache file is not read: `variable`'s value in megabytes (0 for no cap), else `defaultMegabytes`. A
+	 * driver's cache cannot drop entries, so a file only grows, with every build and shader change. Past the cap the cache starts
+	 * empty and the next save replaces the file with that session's pipelines.
+	 */
+	inline uint64_t PipelineCacheCapBytes(const char* variable, uint64_t defaultMegabytes) noexcept {
+		if (const char* text = std::getenv(variable); text && *text) {
+			char* end = nullptr;
+			const unsigned long long megabytes = std::strtoull(text, &end, 10);
+			if (end && *end == '\0') {
+				return megabytes == 0 ? UINT64_MAX : static_cast<uint64_t>(megabytes) << 20;
+			}
+		}
+		return defaultMegabytes << 20;
 	}
 
 	/**

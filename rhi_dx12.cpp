@@ -1888,12 +1888,21 @@ namespace rhi {
 		static void Dx12ClosePipelineCacheLocked(Dx12Device* impl) noexcept {
 			auto& state = impl->pipelineCache;
 			state.library.Reset();
+			if (!state.blob.empty()) {
+				try {
+					state.closedBlobs.push_back(std::move(state.blob));
+				} catch (...) {
+					// Out of memory: the bytes stay in place, and a new library replaces them.
+				}
+			}
 			state.blob.clear();
 			{
 				const std::lock_guard keysLock(state.keysMutex);
 				state.keys.clear();
 			}
 			state.path.clear();
+			state.use.Close();
+			state.rewritePending = false;
 			state.counters.Reset(PipelineCacheLoadResult::Off, 0);
 		}
 
@@ -1902,6 +1911,8 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			auto& state = impl->pipelineCache;
+			// A running save writes its file before the cache changes, so a caller that closes the cache can then delete the file.
+			const std::lock_guard saveLock(state.saveMutex);
 			const std::unique_lock lock(state.mutex);
 			Dx12ClosePipelineCacheLocked(impl);
 			if (!path || !*path) {
@@ -1909,7 +1920,14 @@ namespace rhi {
 			}
 			try {
 				state.identity = Dx12PipelineCacheIdentity(impl);
-				PipelineCacheLoadResult load = detail::ReadPipelineCacheFile(path, state.identity, state.blob);
+				(void)state.use.Open(path);
+				// A library cannot drop entries, and the whole file stays in memory while it is open. So a file past a cap is not read
+				// (BASICRHI_DX12_PIPELINE_CACHE_MAX_MB, 0 for none). The driver's own disk cache helps that start's builds.
+				constexpr uint64_t kDefaultCacheMegabytes = 512;
+				const uint64_t capBytes = detail::PipelineCacheCapBytes("BASICRHI_DX12_PIPELINE_CACHE_MAX_MB", kDefaultCacheMegabytes);
+				const uint64_t fileBytes = detail::PipelineCacheFileBytes(path);
+				const bool overCap = fileBytes > capBytes;
+				PipelineCacheLoadResult load = overCap ? PipelineCacheLoadResult::Empty : detail::ReadPipelineCacheFile(path, state.identity, state.blob);
 				// The payload: a key count, the keys, then the serialized library.
 				size_t libraryOffset = 0;
 				if (load == PipelineCacheLoadResult::Loaded) {
@@ -1949,7 +1967,14 @@ namespace rhi {
 				}
 				state.path = path;
 				state.counters.Reset(load, state.blob.size());
-				spdlog::info("DX12 pipeline cache '{}': {} ({} bytes)", path, detail::PipelineCacheLoadName(load), state.blob.size());
+				state.rewritePending = overCap;
+				if (overCap) {
+					state.counters.skippedBytes = fileBytes;
+					spdlog::info("DX12 pipeline cache '{}': not read ({} MB, over its {} MB cap): it starts empty and the next save rewrites it with "
+						"this session's pipelines (BASICRHI_DX12_PIPELINE_CACHE_MAX_MB)", path, fileBytes >> 20, capBytes >> 20);
+				} else {
+					spdlog::info("DX12 pipeline cache '{}': {} ({} bytes)", path, detail::PipelineCacheLoadName(load), state.blob.size());
+				}
 				return Result::Ok;
 			} catch (...) {
 				Dx12ClosePipelineCacheLocked(impl);
@@ -1975,7 +2000,7 @@ namespace rhi {
 					return Result::Ok;
 				}
 				added = state.counters.added.exchange(0);
-				if (added == 0) {
+				if (added == 0 && !state.rewritePending) {
 					return Result::Ok;
 				}
 				// Stores take the shared lock, so the keys and the library are consistent here.
@@ -2004,6 +2029,7 @@ namespace rhi {
 				spdlog::warn("DX12 pipeline cache '{}': save failed", path);
 				return written;
 			}
+			state.rewritePending = false;
 			state.counters.savedBytes = data.size();
 			++state.counters.saves;
 			return Result::Ok;
@@ -2046,6 +2072,9 @@ namespace rhi {
 			}
 			if (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) {
 				usage |= FU_UnorderedAccess;
+				if (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) {
+					usage |= FU_UnorderedLoad;
+				}
 			}
 			if (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) {
 				usage |= FU_RenderTarget;
@@ -12762,14 +12791,14 @@ namespace rhi {
 			D3D12_TEXTURE_COPY_LOCATION dxDst{};
 			dxDst.pResource = DstT->res.Get();
 			dxDst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-			dxDst.SubresourceIndex = CalcSubresourceFor(*DstT, dst.mip,
-				(DstT->dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 0u : dst.arraySlice);
+			const UINT dstSlice = (DstT->dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 0u : dst.arraySlice;
+			dxDst.SubresourceIndex = CalcSubresourceFor(*DstT, dst.mip, dstSlice);
 
 			D3D12_TEXTURE_COPY_LOCATION dxSrc{};
 			dxSrc.pResource = SrcT->res.Get();
 			dxSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-			dxSrc.SubresourceIndex = CalcSubresourceFor(*SrcT, src.mip,
-				(SrcT->dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 0u : src.arraySlice);
+			const UINT srcSlice = (SrcT->dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 0u : src.arraySlice;
+			dxSrc.SubresourceIndex = CalcSubresourceFor(*SrcT, src.mip, srcSlice);
 
 			// If width/height/depth are zero, treat them as "copy full mip slice from src starting at (src.x,src.y,src.z)"
 			UINT srcW = src.width ? src.width : MipDim(SrcT->tex.w, src.mip);
@@ -12796,12 +12825,23 @@ namespace rhi {
 			// A box of the mip's own size is not a multiple of the block there, and the copy is invalid.
 			const bool whole = !src.x && !src.y && !src.z && !src.width && !src.height &&
 				(!src.depth || (src.depth == 1 && SrcT->dim != D3D12_RESOURCE_DIMENSION_TEXTURE3D));
+			// Two depth-stencil textures copy both planes, as Vulkan copies every aspect. D3D12 copies depth and stencil only by the
+			// whole subresource, so a region of the mip's size has no box either.
+			const UINT planes = (std::min)(D3D12GetFormatPlaneCount(impl->pNativeDevice.Get(), DstT->res->GetDesc().Format),
+				D3D12GetFormatPlaneCount(impl->pNativeDevice.Get(), SrcT->res->GetDesc().Format));
+			const bool wholePlanes = planes > 1 && !src.x && !src.y && !src.z && srcW == MipDim(SrcT->tex.w, src.mip) && srcH == MipDim(SrcT->tex.h, src.mip);
 			// NOTE: Resources must already be in COPY_SOURCE / COPY_DEST layouts respectively.
-			rec->cl->CopyTextureRegion(
-				&dxDst,
-				dst.x, dst.y, dst.z,   // destination offsets
-				&dxSrc,
-				whole ? nullptr : &srcBox);
+			for (UINT plane = 0; plane < (std::max)(planes, UINT(1)); ++plane) {
+				if (plane) {
+					dxDst.SubresourceIndex = D3D12CalcSubresource(dst.mip, dstSlice, plane, DstT->tex.mips, DstT->tex.arraySize);
+					dxSrc.SubresourceIndex = D3D12CalcSubresource(src.mip, srcSlice, plane, SrcT->tex.mips, SrcT->tex.arraySize);
+				}
+				rec->cl->CopyTextureRegion(
+					&dxDst,
+					dst.x, dst.y, dst.z,   // destination offsets
+					&dxSrc,
+					whole || wholePlanes ? nullptr : &srcBox);
+			}
 		}
 
 		static void cl_copyBufferRegion(CommandList* cl,
@@ -13564,18 +13604,32 @@ namespace rhi {
 			return caps;
 		}
 
+		// Whether the monitor that holds the window is in HDR mode now (Windows HDR on). A factory keeps the outputs as they were when it
+		// was made, and a swapchain's GetContainingOutput answers from its factory, so a change since then needs a new factory.
+		static bool Dx12WindowOutputIsHdr10(HWND window) noexcept {
+			const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+			ComPtr<IDXGIFactory1> factory;
+			if (!monitor || FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return false;
+			ComPtr<IDXGIAdapter1> adapter;
+			for (UINT a = 0; SUCCEEDED(factory->EnumAdapters1(a, adapter.ReleaseAndGetAddressOf())); ++a) {
+				ComPtr<IDXGIOutput> output;
+				for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(o, output.ReleaseAndGetAddressOf())); ++o) {
+					ComPtr<IDXGIOutput6> output6;
+					DXGI_OUTPUT_DESC1 desc{};
+					if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc)) && desc.Monitor == monitor)
+						return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+				}
+			}
+			return false;
+		}
+
 		static bool sc_isColorSpaceSupported(Swapchain* sc, SwapchainColorSpace colorSpace) noexcept {
 			auto* s = dx12_detail::SC(sc);
 			if (!s) return false;
 			if (colorSpace != SwapchainColorSpace::SrgbNonlinear) {
-				// HDR needs the output itself in HDR mode (Windows HDR on), not only a swapchain that accepts the colour space.
-				ComPtr<IDXGIOutput> output;
-				ComPtr<IDXGIOutput6> output6;
-				DXGI_OUTPUT_DESC1 outputDesc{};
-				if (FAILED(s->pSlProxySC->GetContainingOutput(&output)) || FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&outputDesc)) ||
-					outputDesc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-					return false;
-				}
+				// HDR needs the output itself in HDR mode, not only a swapchain that accepts the colour space.
+				HWND window = nullptr;
+				if (FAILED(s->pSlProxySC->GetHwnd(&window)) || !Dx12WindowOutputIsHdr10(window)) return false;
 			}
 			UINT support = 0;
 			return SUCCEEDED(s->pSlProxySC->CheckColorSpaceSupport(Dx12ColorSpace(colorSpace), &support)) &&

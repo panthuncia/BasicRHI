@@ -2,6 +2,7 @@
 
 #include "rhi.h"
 #include "rhi_pipeline_cache.h"
+#include "rhi_pipeline_cache_files.h"
 #include "rhi_deferred_free.h"
 
 #include "volk.h"
@@ -385,6 +386,8 @@ namespace rhi {
 		SwapchainColorSpace colorSpace = SwapchainColorSpace::SrgbNonlinear;
 		uint32_t width = 0;
 		uint32_t height = 0;
+		// The surface's transform when the swapchain was made.
+		VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 		uint32_t imageCount = 0;
 		uint32_t currentImageIndex = 0;
 		// The thread a present hands the next image's host acquire to (VkStartAcquire); made at the first present. Shared because
@@ -399,8 +402,10 @@ namespace rhi {
 		Result acquireError = Result::Ok;
 		// A create call that failed named `swapchain` as the old one, which retires it all the same: no later one may name it.
 		bool retired = false;
-		// The last acquire was suboptimal: the next present shows its image, then returns ModeChanged.
+		// The last acquire was suboptimal: the next present shows its image, then returns ModeChanged (VkReportsSuboptimal).
 		bool acquireSuboptimal = false;
+		// A present of this swapchain was not suboptimal.
+		bool wasOptimal = false;
 		bool allowTearing = false;
 		// SwapchainDesc::presentationLayer: no pNext chains, no present mode switch, destroy before create.
 		bool presentationLayer = false;
@@ -1298,6 +1303,7 @@ namespace rhi {
 			mutable std::shared_mutex mutex;
 			VkPipelineCache cache = VK_NULL_HANDLE;
 			std::string path;
+			detail::PipelineCacheUse use;  // other processes leave this configuration's files alone while it is open
 			detail::PipelineCacheIdentity identity{};
 			// VK_EXT_pipeline_creation_feedback (core in 1.3) tells hits from misses.
 			bool creationFeedback = false;

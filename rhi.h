@@ -3244,6 +3244,7 @@ namespace rhi {
 		FU_UnorderedAccess = 1 << 1,
 		FU_RenderTarget = 1 << 2,
 		FU_DepthStencil = 1 << 3,
+		FU_UnorderedLoad = 1 << 4,  // a shader can also read its unordered access view, without the view's format in the shader
 	};
 
 	/**
@@ -3565,11 +3566,14 @@ namespace rhi {
 		 * not block for latency; pace with WaitForFrameLatency (or FrameLatencyWaitableObject) before each frame.
 		 * PresentOccluded: the window shows nothing (minimized), so nothing was shown and nothing paces the caller. It is no
 		 * failure. Present again once the window has a client area.
+		 * ModeChanged: the surface changed. Vulkan has made the images again when the old ones were out of date, and then their
+		 * handles differ (Image). With the same handles they are the old ones, usable but no longer the best: resize.
 		 */
 		inline Result Present(bool vsync) noexcept;
 		inline Result Present(bool vsync, const PresentSyncDesc& sync) noexcept;
 		/// Vulkan: PresentOccluded, with the images as they were, while the window has no client area (minimized): images can only
 		/// have the window's size. Ask again once it has one. SetColorSpace and ResizeBuffersAfterFrames do the same.
+		/// Ok when the images are made, also when the window changed again meanwhile: ImageStatus is then ModeChanged. CreateSwapchain too.
 		inline Result ResizeBuffers(uint32_t bufferCount, uint32_t w, uint32_t h, Format newFmt, uint32_t flags) noexcept {
 			return vt->resizeBuffers ? vt->resizeBuffers(this, bufferCount, w, h, newFmt, flags) : Result::Unsupported;
 		}
@@ -3954,6 +3958,8 @@ namespace rhi {
 		Result CreateSwapchain(void* hwnd, const uint32_t w, const uint32_t h, const Format fmt, const uint32_t buffers, const bool allowTearing, SwapchainPtr& out) noexcept { return vt->createSwapchain(this, hwnd, w, h, fmt, buffers, allowTearing, out); }
 		/// Creates a swapchain from a desc (SwapchainDesc: the colour space, a presentation layer). A backend without it
 		/// takes only an SDR desc without a presentation layer, through the older overload.
+		/// Vulkan: PresentOccluded, with no swapchain in out, while the window has no client area (minimized). Failed() does not
+		/// count it as a failure, so check out too. Ask again once the window has one.
 		Result CreateSwapchain(const SwapchainDesc& desc, SwapchainPtr& out) noexcept {
 			if (vt->abi_version >= 17 && vt->createSwapchainFromDesc) return vt->createSwapchainFromDesc(this, desc, out);
 			if (desc.presentationLayer || desc.colorSpace != SwapchainColorSpace::SrgbNonlinear) return Result::Unsupported;
@@ -4147,9 +4153,10 @@ namespace rhi {
 		 * @brief Opens the on-disk pipeline cache at `path` (null closes it), replacing any open one without saving it.
 		 * Every pipeline created afterwards goes through it. A file for another device or driver, or a damaged one, is
 		 * ignored and replaced on the next save. DeviceCreateInfo::pipelineCachePath opens one at creation; an adopted
-		 * device opens it here. Call it before creating pipelines, not while other threads create them. Vulkan keeps one
-		 * set of files per device configuration (its enabled extensions and features): `path` gets `.dev<hash>` before
-		 * its extension, so DXVK's device and BasicRHI's own never load each other's pipelines.
+		 * device opens it here. Other threads may create pipelines meanwhile: this waits for the ones in the driver, and new ones wait for
+		 * it, so call it where neither matters. Vulkan keeps one set of files per device configuration (its enabled extensions and
+		 * features): `path` gets `.dev<hash>` before its extension, so DXVK's device and BasicRHI's own never load each other's pipelines.
+		 * Opening deletes the sets no device used for long (rhi_pipeline_cache_files.h, which can also count and remove them all).
 		 */
 		Result OpenPipelineCache(const char* path) noexcept {
 			return vt->abi_version >= 15 && vt->openPipelineCache ? vt->openPipelineCache(this, path) : Result::Unsupported;

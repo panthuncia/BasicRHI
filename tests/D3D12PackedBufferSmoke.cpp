@@ -230,6 +230,67 @@ int main() {
 		rhi::ResourceLayout::CopySource);
 	copy.buffer = readback->GetHandle();
 	list->CopyTextureToBuffer(copy);
+
+	// Stencil bytes through two depth-stencil textures: a copy between them takes both planes. The region has the mip's size, as the
+	// render graph's copies have.
+	constexpr uint32_t kSide = 16;
+	rhi::ResourcePtr stencilUpload, stencilReadback, stencils[2];
+	const auto depthStencil = rhi::helpers::ResourceDesc::Tex2D(rhi::ContentLifetime::Transient, rhi::Format::D32_Float_S8X24_UInt, rhi::HeapType::DeviceLocal, kSide, kSide, 1, 1, 1,
+		rhi::ResourceLayout::Undefined, nullptr, rhi::RF_AllowDepthStencil, "packed smoke depth-stencil");
+	if (!Check(device->CreateCommittedResource(depthStencil, stencils[0]), "CreateCommittedResource depth-stencil source") ||
+		!Check(device->CreateCommittedResource(depthStencil, stencils[1]), "CreateCommittedResource depth-stencil target"))
+		return 1;
+	rhi::CopyableFootprint planes[2]{};
+	const auto planeFootprints = device->GetCopyableFootprints({ .texture = stencils[0]->GetHandle(), .planeCount = 2 }, planes, 2);
+	Expect(planeFootprints.count == 2, "a depth-stencil texture has two planes");
+	if (!Check(device->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, planeFootprints.totalBytes, rhi::HeapType::Upload, {}, "stencil upload"), stencilUpload), "CreateCommittedResource stencil upload") ||
+		!Check(device->CreateCommittedResource(rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, planeFootprints.totalBytes, rhi::HeapType::Readback, {}, "stencil readback"), stencilReadback), "CreateCommittedResource stencil readback"))
+		return 1;
+	void* stencilBytes = nullptr;
+	stencilUpload->Map(&stencilBytes);
+	Expect(stencilBytes != nullptr, "the stencil upload buffer maps");
+	if (!stencilBytes)
+		return 1;
+	std::memset(stencilBytes, 0, planeFootprints.totalBytes);
+	for (uint32_t y = 0; y < kSide; ++y)
+		for (uint32_t x = 0; x < kSide; ++x) {
+			static_cast<uint8_t*>(stencilBytes)[planes[1].offset + y * planes[1].rowPitch + x] = Pattern(3, y * kSide + x);
+			const float depth = static_cast<float>(y * kSide + x) / 256.0f;
+			std::memcpy(static_cast<uint8_t*>(stencilBytes) + planes[0].offset + y * planes[0].rowPitch + x * 4, &depth, 4);
+		}
+	stencilUpload->Unmap(0, planeFootprints.totalBytes);
+	const auto planesBarrier = [&](rhi::ResourceHandle a_texture, bool a_first) {
+		rhi::TextureBarrier barrier{ .texture = a_texture, .range = { 0, 1, 0, 1, 0, 2 } };
+		barrier.beforeSync = barrier.afterSync = rhi::ResourceSyncState::All;
+		barrier.beforeAccess = a_first ? rhi::ResourceAccessType::None : rhi::ResourceAccessType::CopyDest;
+		barrier.afterAccess = a_first ? rhi::ResourceAccessType::CopyDest : rhi::ResourceAccessType::CopySource;
+		barrier.beforeLayout = a_first ? rhi::ResourceLayout::Undefined : rhi::ResourceLayout::CopyDest;
+		barrier.afterLayout = a_first ? rhi::ResourceLayout::CopyDest : rhi::ResourceLayout::CopySource;
+		barrier.discard = a_first;
+		list->Barriers(rhi::BarrierBatch{ .textures = { &barrier, 1 } });
+	};
+	const auto copyPlanes = [&](rhi::ResourceHandle a_texture, rhi::ResourceHandle a_buffer, bool a_upload) {
+		for (uint32_t plane = 0; plane < 2; ++plane) {
+			rhi::BufferTextureCopyFootprint region{};
+			region.texture = a_texture;
+			region.buffer = a_buffer;
+			region.footprint = planes[plane];
+			region.plane = plane;
+			a_upload ? list->CopyBufferToTexture(region) : list->CopyTextureToBuffer(region);
+		}
+	};
+	planesBarrier(stencils[0]->GetHandle(), true);
+	planesBarrier(stencils[1]->GetHandle(), true);
+	copyPlanes(stencils[0]->GetHandle(), stencilUpload->GetHandle(), true);
+	planesBarrier(stencils[0]->GetHandle(), false);
+	rhi::TextureCopyRegion to{}, from{};
+	to.texture = stencils[1]->GetHandle();
+	from.texture = stencils[0]->GetHandle();
+	to.width = from.width = to.height = from.height = kSide;
+	to.depth = from.depth = 1;
+	list->CopyTextureRegion(to, from);
+	planesBarrier(stencils[1]->GetHandle(), false);
+	copyPlanes(stencils[1]->GetHandle(), stencilReadback->GetHandle(), false);
 	list->End();
 	const rhi::CommandList lists[] = { list.Get() };
 	if (!Check(queue.Submit(lists, {}), "Submit") || !Check(device->WaitIdle(), "WaitIdle"))
@@ -250,6 +311,23 @@ int main() {
 				sameTexture = sameTexture && read[kBytes + row * footprint.rowPitch + i] == Pattern(1, kBytes + row * footprint.rowPitch + i);
 		Expect(sameTexture, "the bytes came back through the texture");
 		readback->Unmap(0, 0);
+	}
+
+	void* planesBack = nullptr;
+	stencilReadback->Map(&planesBack, 0, planeFootprints.totalBytes);
+	Expect(planesBack != nullptr, "the stencil readback buffer maps");
+	if (planesBack) {
+		bool sameDepth = true, sameStencil = true;
+		for (uint32_t y = 0; y < kSide; ++y)
+			for (uint32_t x = 0; x < kSide; ++x) {
+				float depth = -1.0f;
+				std::memcpy(&depth, static_cast<const uint8_t*>(planesBack) + planes[0].offset + y * planes[0].rowPitch + x * 4, 4);
+				sameDepth = sameDepth && depth == static_cast<float>(y * kSide + x) / 256.0f;
+				sameStencil = sameStencil && static_cast<const uint8_t*>(planesBack)[planes[1].offset + y * planes[1].rowPitch + x] == Pattern(3, y * kSide + x);
+			}
+		Expect(sameDepth, "a depth-stencil copy keeps the depth");
+		Expect(sameStencil, "a depth-stencil copy keeps the stencil");
+		stencilReadback->Unmap(0, 0);
 	}
 
 	Expect(!HasDebugLayerErrors(native, firstMessage), "no debug layer errors");
