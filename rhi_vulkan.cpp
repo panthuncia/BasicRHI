@@ -5796,6 +5796,8 @@ namespace rhi {
 		// Allocates a committed resource's memory. Vulkan drivers (NVIDIA's on Windows) refuse device-local memory once the card is
 		// full rather than demote it, so a device-local resource that is refused takes a type in system RAM instead (a GPU upload
 		// buffer the upload heap's): slower to reach, but the resource exists, as the allocator's system-memory pool does for placed ones.
+		// A descriptor heap is allocated here too, as host-visible device-local memory. Without resizable BAR that is a window of 256 MB,
+		// which can be full while the card is not. There are few heaps and every shader reads them, so each one that moves is a warning.
 		static VkResult VkAllocateCommittedMemory(VulkanDevice* impl, VkMemoryAllocateInfo& info, uint32_t memoryTypeBits, HeapType heapType,
 			VkAllocationSite site, const char* name, VkDeviceMemory* memory) noexcept {
 			VkNoteAllocationSite(site, info.allocationSize, name);
@@ -5808,7 +5810,8 @@ namespace rhi {
 			info.memoryTypeIndex = fallbackType;
 			VkNoteAllocationSite(site, info.allocationSize, name);
 			result = VkAllocateDeviceMemory(impl, &info, memory);
-			spdlog::log(FirstSystemMemoryFallback() ? spdlog::level::warn : spdlog::level::debug,
+			const bool first = FirstSystemMemoryFallback();
+			spdlog::log(first || site == kAllocDescriptorHeap ? spdlog::level::warn : spdlog::level::debug,
 				"BasicRHI Vulkan: video memory is full; '{}' ({:.1f} MiB) takes memory type {} in system memory instead of {}: {}. {}", name ? name : "",
 				info.allocationSize / 1048576.0, fallbackType, wanted, result == VK_SUCCESS ? "made" : "refused there too", kSystemMemoryFallbackNote);
 			return result;
@@ -17402,8 +17405,8 @@ namespace rhi {
 			allocateInfo.pNext = &allocateFlagsInfo;
 			allocateInfo.allocationSize = memoryRequirements.size;
 			allocateInfo.memoryTypeIndex = memoryTypeIndex;
-			VkNoteAllocationSite(kAllocDescriptorHeap, allocateInfo.allocationSize);
-			VkResult result = VkAllocateDeviceMemory(impl, &allocateInfo, &heap.memory);
+			VkResult result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, HeapType::HostVisibleDeviceLocal, kAllocDescriptorHeap,
+				samplerHeap ? "sampler descriptor heap" : "resource descriptor heap", &heap.memory);
 			if (result == VK_SUCCESS) {
 				result = VkBindBufferMemorySynchronized(impl, heap.buffer, heap.memory, 0);
 			}
@@ -17521,8 +17524,8 @@ namespace rhi {
 				allocateInfo.allocationSize = memoryRequirements.size;
 				allocateInfo.memoryTypeIndex = memoryTypeIndex;
 
-				VkNoteAllocationSite(kAllocDescriptorHeap, allocateInfo.allocationSize);
-				const VkResult allocateResult = VkAllocateDeviceMemory(impl, &allocateInfo, &heap.memory);
+				const VkResult allocateResult = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, HeapType::HostVisibleDeviceLocal, kAllocDescriptorHeap,
+					desc.type == DescriptorHeapType::Sampler ? "sampler descriptor heap" : "resource descriptor heap", &heap.memory);
 				if (allocateResult != VK_SUCCESS) {
 					vkDestroyBuffer(impl->device, heap.buffer, nullptr);
 					out.Reset();
