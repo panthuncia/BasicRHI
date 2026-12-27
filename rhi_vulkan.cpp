@@ -2483,7 +2483,6 @@ namespace rhi {
 
 		static VkBufferCreateFlags VkBufferDeviceAddressCreateFlags(const VulkanDevice* impl) noexcept;
 		static VkMemoryAllocateFlags VkMemoryDeviceAddressAllocateFlags(const VulkanDevice* impl) noexcept;
-		static VkImageCreateFlags VkDescriptorHeapCaptureReplayImageFlags(const VulkanDevice* impl) noexcept;
 
 		static void VkDestroyEmulatedRootConstantScratchPage(VulkanDevice* impl, VulkanCommandList::EmulatedRootConstantScratchPage& page) noexcept {
 			if (!impl) {
@@ -2749,12 +2748,6 @@ namespace rhi {
 				flags |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
 			}
 			return flags;
-		}
-
-		static VkImageCreateFlags VkDescriptorHeapCaptureReplayImageFlags(const VulkanDevice* impl) noexcept {
-			return impl && impl->descriptorHeapCaptureReplayEnabled && !VkUniversalLayoutModel(impl)
-				? VK_IMAGE_CREATE_DESCRIPTOR_HEAP_CAPTURE_REPLAY_BIT_EXT
-				: 0;
 		}
 
 		static void* VkDescriptorHeapSlotAddress(VulkanDescriptorHeap* heap, uint32_t index) noexcept {
@@ -3621,7 +3614,7 @@ namespace rhi {
 		}
 
 
-		// The binding plan of the layout's bindings visible to `stages` (LayoutBindingRange::visibility), so that stages can map the
+		// The binding plan of the layout's bindings, push constant ranges and static samplers visible to `stages`, so that stages can map the
 		// same binding differently, as D3D12 root parameter visibility allows (rhi_vulkan_binding_plan.h). Both binding models start
 		// from it: the heap model translates it into VkDescriptorSetAndBindingMappingEXT (VkAppendDescriptorHeapMappings), the
 		// descriptor-buffer model lowers the stage's shader to it.
@@ -3699,6 +3692,9 @@ namespace rhi {
 			}
 
 			for (const VulkanPushConstantRange& range : layout.pushConstantRanges) {
+				if ((VkShaderStageFlagsForRHI(range.desc.visibility) & stages) == 0) {
+					continue;
+				}
 				BindingMapping mapping{ .set = range.desc.set, .firstBinding = range.desc.binding,
 					.resourceMask = VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT, .pushOffset = range.byteOffset };
 				if (range.desc.type == PushConstantRangeType::EmulatedRootConstants) {
@@ -3713,6 +3709,9 @@ namespace rhi {
 
 			for (uint32_t s = 0; s < layout.staticSamplers.size(); ++s) {
 				const StaticSamplerDesc& sampler = layout.staticSamplers[s];
+				if ((VkShaderStageFlagsForRHI(sampler.visibility) & stages) == 0) {
+					continue;
+				}
 				plan.mappings.push_back(BindingMapping{ .set = sampler.set, .firstBinding = sampler.binding, .bindingCount = (std::max)(1u, sampler.arrayCount),
 					.resourceMask = kSamplerDescriptorHeapMask, .source = BindingSource::StaticSampler, .staticSampler = s });
 			}
@@ -5325,16 +5324,17 @@ namespace rhi {
 				range.baseLayer = desc.tex1DArray.firstArraySlice;
 				range.layerCount = desc.tex1DArray.arraySize != 0 ? desc.tex1DArray.arraySize : static_cast<uint32_t>(VkTextureLayerCount(resource) - desc.tex1DArray.firstArraySlice);
 				break;
+			// A multisampled view's fields name no mip (the image has one), and share their bytes with the other views' fields.
 			case SrvDim::Texture2D:
 			case SrvDim::Texture2DMS:
-				range.baseMip = desc.tex2D.mostDetailedMip;
+				range.baseMip = desc.dimension == SrvDim::Texture2DMS ? 0u : desc.tex2D.mostDetailedMip;
 				range.mipCount = desc.dimension == SrvDim::Texture2DMS ? 1u : (desc.tex2D.mipLevels != 0 ? desc.tex2D.mipLevels : static_cast<uint32_t>(resource.mipLevels - desc.tex2D.mostDetailedMip));
 				range.baseLayer = 0;
 				range.layerCount = 1;
 				break;
 			case SrvDim::Texture2DArray:
 			case SrvDim::Texture2DMSArray:
-				range.baseMip = desc.tex2DArray.mostDetailedMip;
+				range.baseMip = desc.dimension == SrvDim::Texture2DMSArray ? 0u : desc.tex2DArray.mostDetailedMip;
 				range.mipCount = desc.dimension == SrvDim::Texture2DMSArray ? 1u : (desc.tex2DArray.mipLevels != 0 ? desc.tex2DArray.mipLevels : static_cast<uint32_t>(resource.mipLevels - desc.tex2DArray.mostDetailedMip));
 				range.baseLayer = desc.dimension == SrvDim::Texture2DMSArray ? desc.tex2DMSArray.firstArraySlice : desc.tex2DArray.firstArraySlice;
 				range.layerCount = desc.dimension == SrvDim::Texture2DMSArray
@@ -6613,17 +6613,26 @@ namespace rhi {
 			}
 		}
 
-		// Holds the queue hooks' lock. The hooks are read once, so the unlock always matches the lock even when
-		// ShareVulkanDevice publishes new hooks in between.
+		// Holds the queue hooks' lock, the host's, around calls on a VkQueue; does nothing without hooks. The hooks are read once,
+		// so the unlock always matches the lock even when ShareVulkanDevice publishes new hooks in between. Never made with
+		// timelinesMutex held (VulkanDevice::queueLocks has the order): a caller that holds it passes its lock, which is open for
+		// the guard's life.
 		struct VkQueueAccessGuard {
 			const VulkanDevice::SubmissionHooks* hooks;
 			VkQueue queue;
+			std::unique_lock<std::mutex>* timelines = nullptr;
 			VkQueueAccessGuard(VulkanDevice* device, VkQueue vkQueue) noexcept
 				: hooks(device ? device->submissionHooks.load(std::memory_order_acquire) : nullptr), queue(vkQueue) {
 				if (hooks && hooks->lock) hooks->lock(hooks->user, queue);
 			}
+			VkQueueAccessGuard(VulkanDevice* device, VkQueue vkQueue, std::unique_lock<std::mutex>& timelineLock) noexcept
+				: hooks(device ? device->submissionHooks.load(std::memory_order_acquire) : nullptr), queue(vkQueue), timelines(&timelineLock) {
+				timelines->unlock();
+				if (hooks && hooks->lock) hooks->lock(hooks->user, queue);
+			}
 			~VkQueueAccessGuard() {
 				if (hooks && hooks->unlock) hooks->unlock(hooks->user, queue);
+				if (timelines) timelines->lock();
 			}
 			VkQueueAccessGuard(const VkQueueAccessGuard&) = delete;
 			VkQueueAccessGuard& operator=(const VkQueueAccessGuard&) = delete;
@@ -8048,8 +8057,6 @@ namespace rhi {
 		}
 #endif
 
-		// Brackets host access to a VkQueue with the adopting host's submission lock
-		// (AdoptVulkanDevice). A no-op for devices BasicRHI created itself.
 		// Host-waits for everything BasicRHI submitted (its timelines' last signalled
 		// values). Used instead of vkDeviceWaitIdle on adopted devices, whose queues
 		// the host keeps submitting to and whose whole-device wait would need every
@@ -8471,7 +8478,6 @@ namespace rhi {
 			}
 			else {
 				ZoneScopedN("RHI.Vulkan.QueueSubmit");
-				const VkQueueAccessGuard queueAccess(impl, queueState->queue);
 				const VkSubmitDiagnostics& diagnostics = VkReadSubmitDiagnostics();
 				const VkCommandBuffer empty = diagnostics.padLists ? VkEmptyCommandBuffer(impl, queueState->familyIndex) : VK_NULL_HANDLE;
 				if (empty != VK_NULL_HANDLE && !commandBuffers.empty()) {
@@ -8485,7 +8491,7 @@ namespace rhi {
 					submitInfo.commandBufferCount = static_cast<uint32_t>(commandBuffers.size());
 					submitInfo.pCommandBuffers = commandBuffers.data();
 				}
-				timelineLock.unlock();
+				const VkQueueAccessGuard queueAccess(impl, queueState->queue, timelineLock);
 				if (diagnostics.splitSubmits && commandBuffers.size() > 1) {
 					// The first part waits, the last part signals, and queue order keeps the rest in order between them.
 					VkResult result = VK_SUCCESS;
@@ -8509,7 +8515,6 @@ namespace rhi {
 				} else {
 					submitResult = ToRHI(VkCheckDeviceLost(impl, vkQueueSubmit(queueState->queue, 1, &submitInfo, VK_NULL_HANDLE), "Queue::Submit"));
 				}
-				timelineLock.lock();
 			}
 			queueState->progressUnderWay = false;
 			if (submitResult == Result::Ok) queueState->carriedWaits.clear();
@@ -12384,16 +12389,16 @@ namespace rhi {
 				relayInfo.signalSemaphoreCount = progressTimeline ? 2u : 1u;
 				relayInfo.pSignalSemaphores = signalSemaphores;
 
-				const VkQueueAccessGuard queueAccess(impl, signalQueueState->queue);
 				VkResult relayResult;
 				{
 					ZoneScopedN("RHI.Vulkan.PresentRelaySubmit");
 					const int64_t tracedBegin = submittrace::Enabled() ? VkTraceNow() : 0;
 					signalQueueState->progressUnderWay = hasProgress;
-					timelineLock.unlock();
 					notes::NativeSubmit(QueueKind::Graphics, "present relay");
-					relayResult = vkQueueSubmit(signalQueueState->queue, 1, &relayInfo, VK_NULL_HANDLE);
-					timelineLock.lock();
+					{
+						const VkQueueAccessGuard queueAccess(impl, signalQueueState->queue, timelineLock);
+						relayResult = vkQueueSubmit(signalQueueState->queue, 1, &relayInfo, VK_NULL_HANDLE);
+					}
 					signalQueueState->progressUnderWay = false;
 					if (tracedBegin && relayResult == VK_SUCCESS) {
 						submittrace::Record record;
@@ -12446,9 +12451,10 @@ namespace rhi {
 				// a different logical wrapper for the same family hides the chain from synchronization validation, and is unsafe
 				// when the implementation returned distinct native queues for those wrappers.
 				const int64_t tracedPresent = submittrace::Enabled() ? VkTraceNow() : 0;
-				timelineLock.unlock();
-				presentResult = VkQueuePresentKHRHooked(signalQueueState->queue, &presentInfo);
-				timelineLock.lock();
+				{
+					const VkQueueAccessGuard queueAccess(impl, signalQueueState->queue, timelineLock);
+					presentResult = VkQueuePresentKHRHooked(signalQueueState->queue, &presentInfo);
+				}
 				if (tracedPresent) {
 					submittrace::Record record;
 					record.cpuBegin = tracedPresent;
@@ -15964,11 +15970,11 @@ namespace rhi {
 				// Host-owned queue: BasicRHI's work on it is covered by its timelines. A spare one is offered again.
 				if (auto* mutableQueueState = impl->queues.get(handle)) VkDestroyQueueProgress(impl, *mutableQueueState);
 				if (queueState->spare) {
+					// A new state: nothing of this queue's use (its log, its progress) belongs to the next one.
+					VulkanQueueState state = VkMakeQueueState(impl, queueState->queue, queueState->familyIndex, queueState->queueIndex);
+					state.external = true;
+					state.spare = true;
 					std::lock_guard lock(impl->spareQueuesMutex);
-					VulkanQueueState state = *queueState;
-					state.tracyGpuContext = nullptr;
-					state.progressSubmitted = 0;
-					state.carriedWaits.clear();
 					impl->spareQueues.push_back(state);
 				}
 				const std::lock_guard lock(impl->timelinesMutex);
@@ -18538,7 +18544,7 @@ namespace rhi {
 				out.Reset();
 				RHI_FAIL(Result::Unsupported);
 			}
-			VkImageCreateFlags imageCreateFlags = VkDescriptorHeapCaptureReplayImageFlags(impl);
+			VkImageCreateFlags imageCreateFlags = 0;
 			if (!VkImageCreateFlagsForDesc(desc, imageCreateFlags)) {
 				out.Reset();
 				RHI_FAIL(Result::InvalidArgument);
@@ -18928,7 +18934,7 @@ namespace rhi {
 				out.Reset();
 				RHI_FAIL(Result::Unsupported);
 			}
-			VkImageCreateFlags imageCreateFlags = VkDescriptorHeapCaptureReplayImageFlags(impl);
+			VkImageCreateFlags imageCreateFlags = 0;
 			if (!VkImageCreateFlagsForDesc(desc, imageCreateFlags)) {
 				out.Reset();
 				RHI_FAIL(Result::InvalidArgument);
@@ -19450,7 +19456,7 @@ namespace rhi {
 					if (format == VK_FORMAT_UNDEFINED || imageType == VK_IMAGE_TYPE_MAX_ENUM || samples == VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM) {
 						RHI_FAIL(Result::Unsupported);
 					}
-					VkImageCreateFlags imageCreateFlags = VkDescriptorHeapCaptureReplayImageFlags(impl);
+					VkImageCreateFlags imageCreateFlags = 0;
 					if (!VkImageCreateFlagsForDesc(desc, imageCreateFlags)) {
 						RHI_FAIL(Result::InvalidArgument);
 					}

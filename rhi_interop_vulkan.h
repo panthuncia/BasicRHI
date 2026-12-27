@@ -117,6 +117,9 @@ namespace rhi::vulkan {
     // On a device BasicRHI owns and shares (ShareVulkanDevice), a null queue means
     // every queue: BasicRHI holds it around vkDeviceWaitIdle. BasicRHI keeps its own calls on a queue apart itself, so there
     // the hooks may do nothing for a queue the guest never uses.
+    // A thread that holds this lock may read and signal timelines. It must not call BasicRHI's queue functions, the swapchain's
+    // acquire or present, or a device wait, which take BasicRHI's lock of the queue before this one, nor wait on a value whose
+    // submission this lock holds back.
     struct QueueSubmissionHooks {
         void* user = nullptr;
         void (*lock)(void* user, VkQueue queue) = nullptr;

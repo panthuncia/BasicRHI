@@ -231,7 +231,7 @@ namespace rhi {
 
 	// One VkQueue's lock. Vulkan wants the calls on a queue (submits, presents, idling it) made one at a time, but not those on
 	// different queues: a present can take the driver a long time, and the other queues keep submitting meanwhile. It also
-	// keeps the queue's progress values in submission order. Taken before the host's queue hooks and before timelinesMutex.
+	// keeps the queue's progress values in submission order. VulkanDevice::queueLocks has its place in the lock order.
 	// Handles that share a VkQueue share its lock (VulkanDevice::queueLocks).
 	struct VulkanQueueLock {
 		VkQueue queue = VK_NULL_HANDLE;
@@ -1265,6 +1265,10 @@ namespace rhi {
 		// The lock of every VkQueue BasicRHI uses, in elements that never move. A thread takes at most one of them. Only a whole-device
 		// wait, which Vulkan wants every queue still for, takes them all, and it never waits for one while it holds another
 		// (VkIdleQueues). queueLocksMutex guards the list itself, and may be taken with a queue's lock held, never before one.
+		//
+		// The order of the locks around a queue call: the VkQueue's lock here, then the host's (the queue hooks), then timelinesMutex.
+		// The hooks, lock and submit both, are never called with timelinesMutex held: a host or guest thread that holds the host's
+		// lock may read a timeline, which takes timelinesMutex.
 		//
 		// The queue calls run without timelinesMutex: a capture layer (RenderDoc) can block inside vkQueueSubmit until the GPU
 		// finishes, and that work may wait on a value another thread signals after it polls a timeline.
