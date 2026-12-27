@@ -14173,6 +14173,7 @@ namespace rhi {
 			}
 			state.cache = VK_NULL_HANDLE;
 			state.path.clear();
+			state.use.Close();
 			state.rewritePending = false;
 			state.counters.Reset(PipelineCacheLoadResult::Off, 0);
 			VkClosePipelineBinaryStore(impl);
@@ -14223,6 +14224,11 @@ namespace rhi {
 				const std::string devicePath = VkDeviceCachePath(impl, a_path);
 				const char* const path = devicePath.c_str();
 				VkRemoveSharedCacheFiles(a_path);
+				if (const auto trimmed = detail::TrimPipelineCacheFiles(a_path, path); trimmed.removed.files) {
+					spdlog::info("Vulkan pipeline cache: removed {} files ({} MB) of device configurations not used for long", trimmed.removed.files,
+						trimmed.removed.bytes >> 20);
+				}
+				(void)state.use.Open(path);
 				state.identity = VkPipelineCacheIdentity(impl);
 				std::vector<uint8_t> payload;
 				// A VkPipelineCache cannot drop entries, so its file keeps every pipeline made on this driver, by every build and

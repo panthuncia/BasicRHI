@@ -151,7 +151,7 @@ add_library(BasicRHI STATIC
     "rhi_notes.h"
     "rhi_allocator.h" 
     "rhi_allocator.cpp" "rhi_feature_info.h" "rhi_dx12_casting.h"
-    "rhi_pipeline_cache.h" "rhi_deferred_free.h" "rhi_dx12_agility.h")
+    "rhi_pipeline_cache.h" "rhi_pipeline_cache_files.h" "rhi_pipeline_cache_files.cpp" "rhi_deferred_free.h" "rhi_dx12_agility.h")
 
 target_compile_options(BasicRHI PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/WX>)
 target_compile_options(BasicRHI PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
@@ -311,6 +311,7 @@ set(_basicrhi_public_headers
     "rhi_shader_abi.h"
     "rhi_memcheck.h"
     "rhi_memory_tap.h"
+    "rhi_pipeline_cache_files.h"
     "rhi_c.h")
 if(BASICRHI_ENABLE_IMGUI)
     list(APPEND _basicrhi_public_headers "rhi_imgui_widgets.h")
@@ -646,6 +647,11 @@ if(BASICRHI_BUILD_TESTS)
         add_test(NAME BasicRHIWin32SharedHeapAliasSmoke COMMAND BasicRHIWin32SharedHeapAliasSmoke)
         set_tests_properties(BasicRHIWin32SharedHeapAliasSmoke PROPERTIES SKIP_RETURN_CODE 77)
     endif()
+    # Which pipeline cache files are kept and removed, on a temporary folder. No GPU needed.
+    add_executable(BasicRHIPipelineCacheFilesTests tests/PipelineCacheFilesTests.cpp)
+    target_link_libraries(BasicRHIPipelineCacheFilesTests PRIVATE BasicRHI::BasicRHI)
+    basicrhi_link_test_host(BasicRHIPipelineCacheFilesTests)
+    add_test(NAME BasicRHIPipelineCacheFilesTests COMMAND BasicRHIPipelineCacheFilesTests)
     if(WIN32 AND (BASICRHI_ENABLE_VULKAN OR BASICRHI_ENABLE_D3D12))
         # The on-disk pipeline cache, and the allocator's owner labels and spillable placement; the backend is the argument.
         set(_basicrhi_pc_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/pipeline_cache/PipelineCacheSmoke.hlsl")

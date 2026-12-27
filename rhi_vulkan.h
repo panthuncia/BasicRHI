@@ -2,6 +2,7 @@
 
 #include "rhi.h"
 #include "rhi_pipeline_cache.h"
+#include "rhi_pipeline_cache_files.h"
 #include "rhi_deferred_free.h"
 
 #include "volk.h"
@@ -1295,6 +1296,7 @@ namespace rhi {
 			mutable std::shared_mutex mutex;
 			VkPipelineCache cache = VK_NULL_HANDLE;
 			std::string path;
+			detail::PipelineCacheUse use;  // other processes leave this configuration's files alone while it is open
 			detail::PipelineCacheIdentity identity{};
 			// VK_EXT_pipeline_creation_feedback (core in 1.3) tells hits from misses.
 			bool creationFeedback = false;
