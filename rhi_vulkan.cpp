@@ -2408,6 +2408,15 @@ namespace rhi {
 			}();
 			return bytes;
 		}
+		// For tests: with BASICRHI_LOCAL_BUDGET_ONLY=1, nothing refused by the test cap finds a place in system memory, as when that is
+		// full too. Staging and readback memory is not refused.
+		static bool VkTestNoSystemMemory() noexcept {
+			static const bool on = [] {
+				char value[8]{};
+				return VkTestLocalBudgetBytes() != 0 && GetEnvironmentVariableA("BASICRHI_LOCAL_BUDGET_ONLY", value, sizeof(value)) > 0 && value[0] == '1';
+			}();
+			return on;
+		}
 		static uint32_t VkLargestLocalHeap(const VkPhysicalDeviceMemoryProperties& memory) noexcept {
 			uint32_t largest = UINT32_MAX;
 			for (uint32_t heapIndex = 0; heapIndex < (std::min)(memory.memoryHeapCount, static_cast<uint32_t>(VK_MAX_MEMORY_HEAPS)); ++heapIndex) {
@@ -5846,7 +5855,8 @@ namespace rhi {
 		static VkResult VkAllocateCommittedMemory(VulkanDevice* impl, VkMemoryAllocateInfo& info, uint32_t memoryTypeBits, HeapType heapType,
 			VkAllocationSite site, const char* name, VkDeviceMemory* memory, const ResourceDesc* desc = nullptr) noexcept {
 			VkNoteAllocationSite(site, info.allocationSize, name);
-			VkResult result = VkAllocateDeviceMemory(impl, &info, memory);
+			VkResult result = heapType == HeapType::SystemMemory && VkTestNoSystemMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY :
+				VkAllocateDeviceMemory(impl, &info, memory);
 			if (result == VK_SUCCESS) return result;
 			const auto refused = [&] {
 				if (VkOutOfMemory(result))
@@ -5856,6 +5866,7 @@ namespace rhi {
 			if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY || (heapType != HeapType::DeviceLocal && heapType != HeapType::HostVisibleDeviceLocal)) return refused();
 			const HeapType fallback = heapType == HeapType::DeviceLocal ? HeapType::SystemMemory : HeapType::HostVisibleCoherent;
 			uint32_t fallbackType = 0;
+			if (fallback == HeapType::SystemMemory && VkTestNoSystemMemory()) return refused();
 			if (!VkFindMemoryTypeForHeapType(impl->memoryProperties, memoryTypeBits, fallback, fallbackType) || fallbackType == info.memoryTypeIndex) return refused();
 			const uint32_t wanted = info.memoryTypeIndex;
 			info.memoryTypeIndex = fallbackType;
@@ -18839,6 +18850,10 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 
+			if (desc.memory == HeapType::SystemMemory && VkTestNoSystemMemory()) {
+				out.Reset();
+				return Result::OutOfMemory;
+			}
 			// A heap has no resource yet to ask for its memory types, so one in system memory is told them.
 			uint32_t memoryTypeBits = 0;
 			for (uint32_t index = 0; index < impl->memoryProperties.memoryTypeCount; ++index) {
