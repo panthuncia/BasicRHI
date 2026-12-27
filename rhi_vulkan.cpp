@@ -14242,25 +14242,10 @@ namespace rhi {
 				constexpr uint64_t kDefaultCacheMegabytes = 1024;
 				const bool binaryStoreOpen = VkOpenPipelineBinaryStore(impl, path);
 				if (!binaryStoreOpen) VkOpenModuleIdentifierStore(impl, path);
-				uint64_t capBytes = binaryStoreOpen ? kStoreEraCacheBytes : kDefaultCacheMegabytes << 20;
-				if (!binaryStoreOpen) {
-					if (const char* text = std::getenv("BASICRHI_VK_PIPELINE_CACHE_MAX_MB"); text && *text) {
-						char* end = nullptr;
-						const unsigned long long megabytes = std::strtoull(text, &end, 10);
-						if (end && *end == '\0') capBytes = megabytes == 0 ? UINT64_MAX : megabytes << 20;
-					}
-				}
+				const uint64_t capBytes = binaryStoreOpen ? kStoreEraCacheBytes : detail::PipelineCacheCapBytes("BASICRHI_VK_PIPELINE_CACHE_MAX_MB", kDefaultCacheMegabytes);
 				PipelineCacheLoadResult load = PipelineCacheLoadResult::Empty;
-				uint64_t fileBytes = 0;
-				{
-					std::error_code error;
-					const auto filePath = detail::PipelineCachePath(path);
-					if (std::filesystem::exists(filePath, error)) {
-						fileBytes = static_cast<uint64_t>(std::filesystem::file_size(filePath, error));
-						if (error) fileBytes = 0;
-					}
-					state.rewritePending = fileBytes > capBytes;
-				}
+				const uint64_t fileBytes = detail::PipelineCacheFileBytes(path);
+				state.rewritePending = fileBytes > capBytes;
 				if (!state.rewritePending) {
 					load = detail::ReadPipelineCacheFile(path, state.identity, payload, &state.fileHash);
 				}

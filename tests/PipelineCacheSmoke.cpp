@@ -6,6 +6,7 @@
 #include "rhi_pipeline_cache.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -257,6 +258,25 @@ int main(int argc, char** argv) {
 		std::ofstream(DeviceFile(truncatedFile, cacheBase), std::ios::binary).write(reinterpret_cast<const char*>(good.data()), static_cast<std::streamsize>(good.size() / 2));
 		if (!Check(device->OpenPipelineCache(truncatedFile.string().c_str()), "OpenPipelineCache (truncated)")) return 1;
 		if (!ExpectStats(device.Get(), "truncated file", rhi::PipelineCacheLoadResult::Corrupt, 0, 0)) return 1;
+
+		// A file over the cap: not read, and the next save replaces it with this session's pipelines, even with none built.
+		const std::filesystem::path largeFile = folder / "large.bin";
+		const std::filesystem::path largeDeviceFile = DeviceFile(largeFile, cacheBase);
+		std::ofstream(largeDeviceFile, std::ios::binary).write(reinterpret_cast<const char*>(good.data()), static_cast<std::streamsize>(good.size()));
+		constexpr uint64_t kLargeBytes = uint64_t(65) << 20;  // over the cap set here, and over the fixed one beside Vulkan's binary store
+		std::filesystem::resize_file(largeDeviceFile, kLargeBytes);
+		_putenv_s("BASICRHI_VK_PIPELINE_CACHE_MAX_MB", "1");
+		_putenv_s("BASICRHI_DX12_PIPELINE_CACHE_MAX_MB", "1");
+		if (!Check(device->OpenPipelineCache(largeFile.string().c_str()), "OpenPipelineCache (over the cap)")) return 1;
+		if (!ExpectStats(device.Get(), "file over the cap", rhi::PipelineCacheLoadResult::Empty, 0, 0)) return 1;
+		device->GetPipelineCacheStats(stats);
+		if (!Check(device->SavePipelineCache(), "SavePipelineCache (over the cap)")) return 1;
+		if (stats.skippedBytes != kLargeBytes || std::filesystem::file_size(largeDeviceFile) >= kLargeBytes) {
+			std::fprintf(stderr, "file over the cap: not skipped, or not replaced by the save\n");
+			return 1;
+		}
+		if (!Check(device->OpenPipelineCache(largeFile.string().c_str()), "OpenPipelineCache (replaced)")) return 1;
+		if (!ExpectStats(device.Get(), "replaced file", rhi::PipelineCacheLoadResult::Loaded, 0, 0)) return 1;
 
 		// Closing the cache turns it off.
 		if (!Check(device->OpenPipelineCache(nullptr), "OpenPipelineCache (off)")) return 1;

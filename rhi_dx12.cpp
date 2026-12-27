@@ -1928,12 +1928,21 @@ namespace rhi {
 		static void Dx12ClosePipelineCacheLocked(Dx12Device* impl) noexcept {
 			auto& state = impl->pipelineCache;
 			state.library.Reset();
+			if (!state.blob.empty()) {
+				try {
+					state.closedBlobs.push_back(std::move(state.blob));
+				} catch (...) {
+					// Out of memory: the bytes stay in place, and a new library replaces them.
+				}
+			}
 			state.blob.clear();
 			{
 				const std::lock_guard keysLock(state.keysMutex);
 				state.keys.clear();
 			}
 			state.path.clear();
+			state.use.Close();
+			state.rewritePending = false;
 			state.counters.Reset(PipelineCacheLoadResult::Off, 0);
 		}
 
@@ -1942,6 +1951,8 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 			auto& state = impl->pipelineCache;
+			// A running save writes its file before the cache changes, so a caller that closes the cache can then delete the file.
+			const std::lock_guard saveLock(state.saveMutex);
 			const std::unique_lock lock(state.mutex);
 			Dx12ClosePipelineCacheLocked(impl);
 			if (!path || !*path) {
@@ -1949,7 +1960,14 @@ namespace rhi {
 			}
 			try {
 				state.identity = Dx12PipelineCacheIdentity(impl);
-				PipelineCacheLoadResult load = detail::ReadPipelineCacheFile(path, state.identity, state.blob);
+				(void)state.use.Open(path);
+				// A library cannot drop entries, and the whole file stays in memory while it is open. So a file past a cap is not read
+				// (BASICRHI_DX12_PIPELINE_CACHE_MAX_MB, 0 for none). The driver's own disk cache helps that start's builds.
+				constexpr uint64_t kDefaultCacheMegabytes = 512;
+				const uint64_t capBytes = detail::PipelineCacheCapBytes("BASICRHI_DX12_PIPELINE_CACHE_MAX_MB", kDefaultCacheMegabytes);
+				const uint64_t fileBytes = detail::PipelineCacheFileBytes(path);
+				const bool overCap = fileBytes > capBytes;
+				PipelineCacheLoadResult load = overCap ? PipelineCacheLoadResult::Empty : detail::ReadPipelineCacheFile(path, state.identity, state.blob);
 				// The payload: a key count, the keys, then the serialized library.
 				size_t libraryOffset = 0;
 				if (load == PipelineCacheLoadResult::Loaded) {
@@ -1989,7 +2007,14 @@ namespace rhi {
 				}
 				state.path = path;
 				state.counters.Reset(load, state.blob.size());
-				spdlog::info("DX12 pipeline cache '{}': {} ({} bytes)", path, detail::PipelineCacheLoadName(load), state.blob.size());
+				state.rewritePending = overCap;
+				if (overCap) {
+					state.counters.skippedBytes = fileBytes;
+					spdlog::info("DX12 pipeline cache '{}': not read ({} MB, over its {} MB cap): it starts empty and the next save rewrites it with "
+						"this session's pipelines (BASICRHI_DX12_PIPELINE_CACHE_MAX_MB)", path, fileBytes >> 20, capBytes >> 20);
+				} else {
+					spdlog::info("DX12 pipeline cache '{}': {} ({} bytes)", path, detail::PipelineCacheLoadName(load), state.blob.size());
+				}
 				return Result::Ok;
 			} catch (...) {
 				Dx12ClosePipelineCacheLocked(impl);
@@ -2015,7 +2040,7 @@ namespace rhi {
 					return Result::Ok;
 				}
 				added = state.counters.added.exchange(0);
-				if (added == 0) {
+				if (added == 0 && !state.rewritePending) {
 					return Result::Ok;
 				}
 				// Stores take the shared lock, so the keys and the library are consistent here.
@@ -2044,6 +2069,7 @@ namespace rhi {
 				spdlog::warn("DX12 pipeline cache '{}': save failed", path);
 				return written;
 			}
+			state.rewritePending = false;
 			state.counters.savedBytes = data.size();
 			++state.counters.saves;
 			return Result::Ok;
