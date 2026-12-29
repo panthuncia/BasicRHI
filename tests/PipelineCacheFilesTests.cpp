@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -141,6 +142,44 @@ namespace {
 		std::ifstream(folder.root / "outside.bin") >> text;
 		Expect(text == "keep" && folder.Has(Device('a')), "a link and what it names stay");
 	}
+
+#ifdef _WIN32
+	// A mapped cache file can be replaced and deleted, and its view keeps the old bytes.
+	void MappedFileIsReplaceable() {
+		const Folder folder("mapped");
+		const std::string path = folder.Path();
+		rhi::detail::PipelineCacheIdentity identity{};
+		identity.vendorId = 7;
+		const std::string first(300000, 'a'), second(200000, 'b');
+		rhi::detail::PipelineCacheFileView view;
+		Expect(view.Open(path.c_str(), identity) == rhi::PipelineCacheLoadResult::Empty && view.empty(), "no file gives an empty view");
+		const auto save = [&](const std::string& bytes) {
+			return rhi::detail::WritePipelineCacheFile(path.c_str(), identity, bytes.data(), bytes.size()) == rhi::Result::Ok;
+		};
+		const auto holds = [](const rhi::detail::PipelineCacheFileView& a, const std::string& bytes) {
+			return a.size() == bytes.size() && std::memcmp(a.data(), bytes.data(), bytes.size()) == 0;
+		};
+		Expect(save(first) && view.Open(path.c_str(), identity) == rhi::PipelineCacheLoadResult::Loaded && holds(view, first), "the view has the payload");
+		Expect(save(second) && save(second), "a mapped file can be replaced, more than once");
+		Expect(holds(view, first), "the view keeps the bytes it was opened on");
+		rhi::detail::PipelineCacheFileView newer;
+		Expect(newer.Open(path.c_str(), identity) == rhi::PipelineCacheLoadResult::Loaded && holds(newer, second), "a new view has the new bytes");
+		rhi::detail::PipelineCacheFileView moved = std::move(newer);
+		Expect(newer.empty() && holds(moved, second), "a moved view takes the bytes along");
+		const auto removed = rhi::RemovePipelineCacheFiles(path.c_str());
+		Expect(removed.left.files == 0 && !fs::exists(path) && holds(moved, second), "a mapped file can be deleted");
+		Expect(save(first), "and written again");
+		auto other = identity;
+		other.driverVersion = 1;
+		Expect(view.Open(path.c_str(), other) == rhi::PipelineCacheLoadResult::Stale && view.empty(), "another driver's file is stale");
+		{
+			std::fstream file(folder.At("pipelines.bin"), std::ios::in | std::ios::out | std::ios::binary);
+			file.seekp(-1, std::ios::end);
+			file.put('x');
+		}
+		Expect(view.Open(path.c_str(), identity) == rhi::PipelineCacheLoadResult::Corrupt && view.empty(), "a damaged file is refused");
+	}
+#endif
 
 	void ToleratesNoFolder() {
 		Expect(rhi::MeasurePipelineCacheFiles(nullptr).files == 0 && rhi::MeasurePipelineCacheFiles("").files == 0, "no path has no files");

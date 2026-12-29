@@ -51,7 +51,7 @@ namespace rhi {
 		/** The cache file's name in `name`, which may be one of its side files. Empty when the name is not ours. */
 		std::u8string_view CacheNameOf(std::u8string_view name, std::u8string_view stem, std::u8string_view extension) {
 			if (!name.ends_with(kUsedSuffix)) {
-				if (name.ends_with(u8".tmp")) name.remove_suffix(4);
+				if (name.ends_with(u8".tmp") || name.ends_with(u8".old")) name.remove_suffix(4);
 				for (const std::u8string_view store : { std::u8string_view(u8".binaries"), std::u8string_view(u8".identifiers") }) {
 					if (name.ends_with(store)) {
 						name.remove_suffix(store.size());
@@ -234,6 +234,74 @@ namespace rhi {
 #endif
 			handle_ = -1;
 		}
+
+#ifdef _WIN32
+		PipelineCacheFileView& PipelineCacheFileView::operator=(PipelineCacheFileView&& other) noexcept {
+			if (this != &other) {
+				Close();
+				view_ = std::exchange(other.view_, nullptr);
+				payload_ = std::exchange(other.payload_, nullptr);
+				bytes_ = std::exchange(other.bytes_, 0);
+			}
+			return *this;
+		}
+
+		PipelineCacheLoadResult PipelineCacheFileView::Open(const char* utf8Path, const PipelineCacheIdentity& identity) noexcept {
+			Close();
+			// The view keeps the file's bytes on its own, so both handles close here.
+			struct Handle {
+				HANDLE value = nullptr;
+				~Handle() {
+					if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+				}
+			};
+			try {
+				const std::filesystem::path path = PipelineCachePath(utf8Path);
+				const Handle file{ CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+					FILE_ATTRIBUTE_NORMAL, nullptr) };
+				if (file.value == INVALID_HANDLE_VALUE) {
+					const DWORD error = GetLastError();
+					return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? PipelineCacheLoadResult::Empty : PipelineCacheLoadResult::Corrupt;
+				}
+				LARGE_INTEGER size{};
+				if (!GetFileSizeEx(file.value, &size) || size.QuadPart < static_cast<LONGLONG>(sizeof(PipelineCacheFileHeader))) {
+					return PipelineCacheLoadResult::Corrupt;
+				}
+				const Handle section{ CreateFileMappingW(file.value, nullptr, PAGE_READONLY, 0, 0, nullptr) };
+				view_ = section.value ? MapViewOfFile(section.value, FILE_MAP_READ, 0, 0, 0) : nullptr;
+				if (!view_) {
+					return PipelineCacheLoadResult::Corrupt;
+				}
+				PipelineCacheFileHeader header{};
+				std::memcpy(&header, view_, sizeof(header));
+				PipelineCacheLoadResult result = CheckPipelineCacheHeader(header, static_cast<uint64_t>(size.QuadPart), identity);
+				if (result == PipelineCacheLoadResult::Loaded) {
+					payload_ = static_cast<const uint8_t*>(view_) + sizeof(header);
+					bytes_ = static_cast<size_t>(header.payloadBytes);
+					if (PipelineCachePayloadHash(payload_, bytes_) != header.payloadHash) {
+						result = PipelineCacheLoadResult::Corrupt;
+					}
+				}
+				if (result != PipelineCacheLoadResult::Loaded) {
+					Close();
+				}
+				return result;
+			}
+			catch (...) {
+				Close();
+				return PipelineCacheLoadResult::Corrupt;
+			}
+		}
+
+		void PipelineCacheFileView::Close() noexcept {
+			if (view_) {
+				UnmapViewOfFile(view_);
+			}
+			view_ = nullptr;
+			payload_ = nullptr;
+			bytes_ = 0;
+		}
+#endif
 
 		PipelineCacheFileRemoval TrimPipelineCacheFiles(const char* path, const char* openFile, const PipelineCacheKeep& keep) noexcept {
 			PipelineCacheFileRemoval result;

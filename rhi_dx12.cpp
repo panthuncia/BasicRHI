@@ -1892,10 +1892,10 @@ namespace rhi {
 				try {
 					state.closedBlobs.push_back(std::move(state.blob));
 				} catch (...) {
-					// Out of memory: the bytes stay in place, and a new library replaces them.
+					// Out of memory: the view stays in place, and a new library replaces it.
 				}
 			}
-			state.blob.clear();
+			state.blob.Close();
 			{
 				const std::lock_guard keysLock(state.keysMutex);
 				state.keys.clear();
@@ -1921,13 +1921,13 @@ namespace rhi {
 			try {
 				state.identity = Dx12PipelineCacheIdentity(impl);
 				(void)state.use.Open(path);
-				// A library cannot drop entries, and the whole file stays in memory while it is open. So a file past a cap is not read
+				// A library cannot drop entries, and the whole file stays mapped while it is open. So a file past a cap is not read
 				// (BASICRHI_DX12_PIPELINE_CACHE_MAX_MB, 0 for none). The driver's own disk cache helps that start's builds.
 				constexpr uint64_t kDefaultCacheMegabytes = 512;
 				const uint64_t capBytes = detail::PipelineCacheCapBytes("BASICRHI_DX12_PIPELINE_CACHE_MAX_MB", kDefaultCacheMegabytes);
 				const uint64_t fileBytes = detail::PipelineCacheFileBytes(path);
 				const bool overCap = fileBytes > capBytes;
-				PipelineCacheLoadResult load = overCap ? PipelineCacheLoadResult::Empty : detail::ReadPipelineCacheFile(path, state.identity, state.blob);
+				PipelineCacheLoadResult load = overCap ? PipelineCacheLoadResult::Empty : state.blob.Open(path, state.identity);
 				// The payload: a key count, the keys, then the serialized library.
 				size_t libraryOffset = 0;
 				if (load == PipelineCacheLoadResult::Loaded) {
@@ -1937,7 +1937,7 @@ namespace rhi {
 					}
 					if (state.blob.size() < sizeof(keyCount) || keyCount > (state.blob.size() - sizeof(keyCount)) / sizeof(uint64_t)) {
 						load = PipelineCacheLoadResult::Corrupt;
-						state.blob.clear();
+						state.blob.Close();
 					} else {
 						libraryOffset = sizeof(keyCount) + static_cast<size_t>(keyCount) * sizeof(uint64_t);
 						std::vector<uint64_t> keys(static_cast<size_t>(keyCount));
@@ -1952,7 +1952,7 @@ namespace rhi {
 				if (FAILED(hr) && libraryBytes) {
 					// The runtime checks the driver and adapter too.
 					load = (hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH || hr == D3D12_ERROR_ADAPTER_NOT_FOUND) ? PipelineCacheLoadResult::Stale : PipelineCacheLoadResult::Corrupt;
-					state.blob.clear();
+					state.blob.Close();
 					{
 						const std::lock_guard keysLock(state.keysMutex);
 						state.keys.clear();
