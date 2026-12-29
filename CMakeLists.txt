@@ -640,7 +640,7 @@ if(BASICRHI_BUILD_TESTS)
             add_custom_command(TARGET BasicRHID3D12ReservedBufferSmoke POST_BUILD
                 COMMAND "${CMAKE_COMMAND}" -E copy_directory "${_basicrhi_rt_tools}/D3D" "$<TARGET_FILE_DIR:BasicRHID3D12ReservedBufferSmoke>/D3D" VERBATIM)
             add_test(NAME BasicRHID3D12ReservedBufferSmoke COMMAND BasicRHID3D12ReservedBufferSmoke)
-            set_tests_properties(BasicRHID3D12ReservedBufferSmoke PROPERTIES SKIP_RETURN_CODE 77)
+            set_tests_properties(BasicRHID3D12ReservedBufferSmoke PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
         endif()
     endif()
     if(WIN32 AND (BASICRHI_ENABLE_D3D12 OR BASICRHI_ENABLE_VULKAN))
