@@ -200,7 +200,7 @@ struct EnhancedBarriersFeatureInfo {
 };
 
 struct ResourceAllocationFeatureInfo {
-    FeatureInfoHeader header{ FeatureInfoStructType::ResourceAllocation, nullptr, sizeof(ResourceAllocationFeatureInfo), 1 };
+    FeatureInfoHeader header{ FeatureInfoStructType::ResourceAllocation, nullptr, sizeof(ResourceAllocationFeatureInfo), 2 };
 
     bool gpuUploadHeapSupported = false;     // D3D12_OPTIONS16
     // The size of the memory heap that HeapType::GPUUpload allocations come from, 0 when there is none. With resizable BAR
@@ -216,6 +216,11 @@ struct ResourceAllocationFeatureInfo {
     // A committed D3D12 buffer is an implicit heap of 64 KiB or more; the D3D12 backend packs small placed buffers itself, as
     // ranges of a buffer over their heap, so on both the allocator places small buffers in its blocks.
     bool committedSmallBuffersPacked = false;
+
+    // (structVersion 2) Device::CreateReservedBuffer and Queue::UpdateBufferTiles work, and a read of a tile without memory gives
+    // zero while a write to it is dropped (D3D12: tiled resources tier 2 and up). Acceleration structures are the exception: they
+    // must have memory wherever they are read or built. False on Vulkan, which has no backend for it yet.
+    bool reservedBuffers = false;
 };
 
 struct WorkGraphFeatureInfo {

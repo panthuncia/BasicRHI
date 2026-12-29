@@ -2927,6 +2927,19 @@ namespace rhi {
 		HeapHandle handle;
 	};
 
+	/**
+	 * @brief A run of a reserved buffer's tiles, and the memory it gets: one heap, from heapOffset on. An invalid heap takes the
+	 * memory away. All three byte values are multiples of kBufferTileBytes.
+	 */
+	struct BufferTileRun {
+		ResourceHandle buffer{};
+		uint64_t offset = 0;
+		uint64_t sizeBytes = 0;
+		HeapHandle heap{};
+		uint64_t heapOffset = 0;
+	};
+	inline constexpr uint64_t kBufferTileBytes = 64ull * 1024;
+
 	struct QueueVTable {
 		Result(*submit)(Queue*, Span<CommandList>, const SubmitDesc&) noexcept;
 		Result(*signal)(Queue*, const TimelinePoint&) noexcept;
@@ -2939,6 +2952,8 @@ namespace rhi {
 		uint32_t abi_version = 3;
 		// abi_version 4. After abi_version, so tables written for version 3 still initialize.
 		QueueProgress(*progress)(const Queue*) noexcept = nullptr;
+		// abi_version 5: tiles of reserved buffers.
+		Result(*updateBufferTiles)(Queue*, const BufferTileRun&) noexcept = nullptr;
 	};
 
 	class Queue {
@@ -2977,6 +2992,14 @@ namespace rhi {
 		// no timelines). It doesn't wait for a submission another thread is making.
 		QueueProgress Progress() const noexcept {
 			return vt->abi_version >= 4 && vt->progress ? vt->progress(this) : QueueProgress{};
+		}
+		// Gives a run of a reserved buffer's tiles memory, or takes it away, in this queue's order: work submitted here later sees the
+		// new tiles, work submitted here before the old ones. Other queues need a wait on a signal made after it. Taking memory away
+		// needs every queue to be done with the tiles, and the heap may be freed only once this queue passed the update.
+		// Memory that holds an acceleration structure must not be in another buffer's tiles at the same time, and its contents
+		// end when its tiles are updated.
+		Result UpdateBufferTiles(const BufferTileRun& run) noexcept {
+			return vt->abi_version >= 5 && vt->updateBufferTiles ? vt->updateBufferTiles(this, run) : Result::Unsupported;
 		}
 		QueueKind GetKind() const noexcept { return kind; }
 		QueueHandle GetQueueHandle() const noexcept { return queueHandle; }
@@ -3853,6 +3876,8 @@ namespace rhi {
 		DeferredFreeStats (*deferredFrees)(const Device*) noexcept = nullptr;
 		// abi_version 23: shader resource views copied into a table's slots.
 		Result(*copyShaderResourceViews)(Device*, DescriptorSlot, Span<uint32_t>) noexcept = nullptr;
+		// abi_version 24: buffers that are address space until their tiles get memory.
+		Result(*createReservedBuffer)(Device*, const ResourceDesc&, ResourcePtr&) noexcept = nullptr;
 	};
 
 
@@ -4030,6 +4055,9 @@ namespace rhi {
 		Result CreateHeap(const HeapDesc& h, HeapPtr& out) const noexcept { return vt->createHeap(this, h, out); }
 		void DestroyHeap(HeapHandle h) noexcept { deletionContext.DestroyHeap(h); }
 		Result CreatePlacedResource(const HeapHandle heap, const uint64_t offset, const ResourceDesc& rd, ResourcePtr& out) noexcept;
+		// A device-local buffer that is address space only. Queue::UpdateBufferTiles gives its 64 KiB tiles memory and takes it away.
+		// Unsupported where ResourceAllocationFeatureInfo::reservedBuffers is false.
+		Result CreateReservedBuffer(const ResourceDesc& rd, ResourcePtr& out) noexcept;
 		Result CreateQueryPool(const QueryPoolDesc& d, QueryPoolPtr& out) noexcept { return vt->createQueryPool(this, d, out); }
 		void DestroyQueryPool(QueryPoolHandle h) noexcept { deletionContext.DestroyQueryPool(h); }
 		Result GetAccelerationStructurePrebuildInfo(const AccelerationStructureBuildInputs& inputs, AccelerationStructurePrebuildInfo& out) noexcept { return vt->getAccelerationStructurePrebuildInfo(this, inputs, &out); }
@@ -4312,6 +4340,12 @@ namespace rhi {
 	inline Result Device::CreatePlacedResource(const HeapHandle heap, const uint64_t offset, const ResourceDesc& rd, ResourcePtr& out) noexcept {
 		const Result result = vt->createPlacedResource(this, heap, offset, rd, out);
 		if (result == Result::Ok && out) notes::NoteResource(out->GetHandle(), rd, heap, offset);
+		return result;
+	}
+	inline Result Device::CreateReservedBuffer(const ResourceDesc& rd, ResourcePtr& out) noexcept {
+		if (vt->abi_version < 24 || !vt->createReservedBuffer) return Result::Unsupported;
+		const Result result = vt->createReservedBuffer(this, rd, out);
+		if (result == Result::Ok && out) notes::NoteResource(out->GetHandle(), rd);
 		return result;
 	}
 	inline Result Device::CreateCommandSignature(const CommandSignatureDesc& d, const PipelineLayoutHandle layout, CommandSignaturePtr& out) noexcept {

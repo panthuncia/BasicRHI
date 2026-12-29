@@ -609,6 +609,38 @@ if(BASICRHI_BUILD_TESTS)
                 COMMAND "${CMAKE_COMMAND}" -E copy_directory "${_basicrhi_rt_tools}/D3D" "$<TARGET_FILE_DIR:BasicRHID3D12RaytracingSmoke>/D3D" VERBATIM)
             add_test(NAME BasicRHID3D12RaytracingSmoke COMMAND BasicRHID3D12RaytracingSmoke)
             set_tests_properties(BasicRHID3D12RaytracingSmoke PROPERTIES SKIP_RETURN_CODE 77)
+
+            # Reserved buffers (Queue::UpdateBufferTiles): tiles without memory, clusters and DirectStorage in reserved memory. Run by
+            # hand with `timing` it measures what mapping costs; ctest runs the checks only, with the debug layer.
+            set(_basicrhi_reserved_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/D3D12ReservedBufferSmoke.hlsl")
+            set(_basicrhi_reserved_headers)
+            foreach(_entry CSFill CSReadRandom CSReadBlocks CSReadLinear CSTrace)
+                # The debug layer warns about every shader of the preview model, so only the one that needs it uses it.
+                set(_model cs_6_6)
+                if(_entry STREQUAL "CSTrace")
+                    set(_model cs_6_10)
+                endif()
+                add_custom_command(
+                    OUTPUT "${_basicrhi_rt_generated}/D3D12ReservedBufferSmoke_${_entry}.h"
+                    COMMAND "${_basicrhi_rt_tools}/dxc.exe" -nologo -T ${_model} -E ${_entry} -Vn g_${_entry}
+                        -Fh "${_basicrhi_rt_generated}/D3D12ReservedBufferSmoke_${_entry}.h" "${_basicrhi_reserved_source}"
+                    DEPENDS "${_basicrhi_reserved_source}" VERBATIM)
+                list(APPEND _basicrhi_reserved_headers "${_basicrhi_rt_generated}/D3D12ReservedBufferSmoke_${_entry}.h")
+            endforeach()
+            add_executable(BasicRHID3D12ReservedBufferSmoke tests/D3D12ReservedBufferSmoke.cpp ${_basicrhi_reserved_headers})
+            target_include_directories(BasicRHID3D12ReservedBufferSmoke PRIVATE "${_basicrhi_rt_generated}")
+            target_link_libraries(BasicRHID3D12ReservedBufferSmoke PRIVATE BasicRHI::BasicRHI)
+            basicrhi_link_test_host(BasicRHID3D12ReservedBufferSmoke)
+            # The renderer's DirectStorage, loaded at run time; without it that case is skipped.
+            set(_basicrhi_dstorage "${_basicrhi_rt_tools}/ThirdParty/DirectStorage/bin/x64")
+            if(EXISTS "${_basicrhi_rt_tools}/include/ThirdParty/DirectStorage/dstorage.h" AND EXISTS "${_basicrhi_dstorage}/dstorage.dll")
+                target_include_directories(BasicRHID3D12ReservedBufferSmoke PRIVATE "${_basicrhi_rt_tools}/include/ThirdParty/DirectStorage")
+                target_compile_definitions(BasicRHID3D12ReservedBufferSmoke PRIVATE BASICRHI_TEST_DIRECTSTORAGE="${_basicrhi_dstorage}")
+            endif()
+            add_custom_command(TARGET BasicRHID3D12ReservedBufferSmoke POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_directory "${_basicrhi_rt_tools}/D3D" "$<TARGET_FILE_DIR:BasicRHID3D12ReservedBufferSmoke>/D3D" VERBATIM)
+            add_test(NAME BasicRHID3D12ReservedBufferSmoke COMMAND BasicRHID3D12ReservedBufferSmoke)
+            set_tests_properties(BasicRHID3D12ReservedBufferSmoke PROPERTIES SKIP_RETURN_CODE 77)
         endif()
     endif()
     if(WIN32 AND (BASICRHI_ENABLE_D3D12 OR BASICRHI_ENABLE_VULKAN))

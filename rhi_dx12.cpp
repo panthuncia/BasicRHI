@@ -3863,6 +3863,13 @@ namespace rhi {
 		template<class T>
 		concept HasAdditionalVrsRates = requires(T t) { t.AdditionalShadingRatesSupported; };
 
+		// Tier 1 leaves reads of tiles without memory undefined.
+		static bool Dx12ReservedBuffers(const Dx12Device* impl) noexcept {
+			D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+			return SUCCEEDED(impl->pNativeDevice->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) &&
+				options.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2;
+		}
+
 		static Result d_queryFeatureInfo(const Device* d, FeatureInfoHeader* chain) noexcept
 		{
 			if (!d || !chain) return Result::InvalidArgument;
@@ -4175,6 +4182,8 @@ namespace rhi {
 					// Small buffers are packed when placed (Dx12Packs), so the allocator places them like any other resource. A committed
 					// one would take 64 KiB.
 					out->committedSmallBuffersPacked = false;
+					if (h->structVersion >= 2)
+						out->reservedBuffers = Dx12ReservedBuffers(impl);
 					static std::atomic_flag logged;
 					if (!logged.test_and_set()) {
 						if (impl->packSmallBuffers)
@@ -6394,6 +6403,37 @@ namespace rhi {
 			ret.impl = impl;
 			ret.vt = &g_buf_rvt;
 			out = MakeBufferPtr(d, ret, static_cast<Dx12Device*>(d->impl)->selfWeak.lock());
+			return Result::Ok;
+		}
+
+		static Result d_createReservedBuffer(Device* d, const ResourceDesc& bd, ResourcePtr& out) noexcept {
+			if (!RequireContentLifetime(bd)) return Result::InvalidArgument;
+			auto* impl = static_cast<Dx12Device*>(d->impl);
+			if (!impl || bd.type != ResourceType::Buffer || bd.heapType != HeapType::DeviceLocal || bd.buffer.sizeBytes == 0) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			if (!Dx12ReservedBuffers(impl)) return Result::Unsupported;
+			D3D12_RESOURCE_DESC desc{};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			desc.Width = bd.buffer.sizeBytes;
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.SampleDesc.Count = 1;
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			desc.Flags = ToDX(bd.resourceFlags);
+			Microsoft::WRL::ComPtr<ID3D12Resource> res;
+			const HRESULT hr = impl->pNativeDevice->CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0, nullptr, IID_PPV_ARGS(&res));
+			if (FAILED(hr)) {
+				spdlog::error("DX12 reserved buffer '{}' ({} bytes) failed: 0x{:08x}", bd.debugName ? bd.debugName : "", bd.buffer.sizeBytes, static_cast<uint32_t>(hr));
+				RHI_FAIL(ToRHI(hr));
+			}
+			if (bd.debugName) res->SetName(std::wstring(bd.debugName, bd.debugName + ::strlen(bd.debugName)).c_str());
+			const auto handle = impl->resources.alloc(Dx12Resource(std::move(res), bd.buffer.sizeBytes, impl));
+			Resource ret{ handle, false };
+			ret.impl = impl;
+			ret.vt = &g_buf_rvt;
+			out = MakeBufferPtr(d, ret, impl->selfWeak.lock());
 			return Result::Ok;
 		}
 
@@ -10828,6 +10868,37 @@ namespace rhi {
 			return SUCCEEDED(qs->pNativeQueue->Wait(TL->fence.Get(), p.value)) ? Result::Ok : Result::Failed;
 		}
 
+		static Result q_updateBufferTiles(Queue* q, const BufferTileRun& run) noexcept {
+			auto* qs = dx12_detail::QState(q);
+			auto* dev = qs->dev;
+			auto* buffer = dev ? dev->resources.get(run.buffer) : nullptr;
+			constexpr uint64_t kTile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+			static_assert(kTile == kBufferTileBytes);
+			// A run past the buffer or the heap is undefined in the driver: refuse it here. The last tile may be cut by the buffer's end.
+			if (!buffer || buffer->kind != Dx12ResourceKind::Buffer || buffer->packed || run.sizeBytes == 0 || run.offset % kTile || run.sizeBytes % kTile ||
+				run.heapOffset % kTile || run.offset + run.sizeBytes > (buffer->buf.size + kTile - 1) / kTile * kTile) {
+				RHI_FAIL(Result::InvalidArgument);
+			}
+			ID3D12Heap* heap = nullptr;
+			if (run.heap.valid()) {
+				auto* H = dev->heaps.get(run.heap);
+				if (!H || !H->heap || run.heapOffset + run.sizeBytes > H->size) {
+					RHI_FAIL(Result::InvalidArgument);
+				}
+				heap = H->heap.Get();
+			}
+			ZoneScopedN("RHI.DX12.UpdateTileMappings");
+			ZoneValue(run.sizeBytes);
+			const UINT tiles = static_cast<UINT>(run.sizeBytes / kTile);
+			const D3D12_TILED_RESOURCE_COORDINATE start{ static_cast<UINT>(run.offset / kTile), 0, 0, 0 };
+			const D3D12_TILE_REGION_SIZE region{ tiles, FALSE, 0, 0, 0 };
+			const D3D12_TILE_RANGE_FLAGS flags = heap ? D3D12_TILE_RANGE_FLAG_NONE : D3D12_TILE_RANGE_FLAG_NULL;
+			const UINT heapStart = static_cast<UINT>(run.heapOffset / kTile);
+			qs->pNativeQueue->UpdateTileMappings(buffer->res.Get(), 1, &start, &region, heap, 1, &flags, heap ? &heapStart : nullptr, &tiles,
+				D3D12_TILE_MAPPING_FLAG_NONE);
+			return Result::Ok;
+		}
+
 		static void q_setName(Queue* q, const char* n) noexcept {
 			if (!n) {
 				BreakIfDebugging();
@@ -14874,7 +14945,7 @@ namespace rhi {
 		&d_destroyIndirectPipelineSet,
 		&d_setNameIndirectPipelineSet,
 		&d_destroyDevice,
-		23u,
+		24u,
 		&d_createCompletionWait,
 		&d_createCommandAllocatorForQueue,
 		&d_createSecondaryCommandList,
@@ -14893,7 +14964,8 @@ namespace rhi {
 		&d_freeOneDeferred,
 		&d_freeAllDeferred,
 		&d_deferredFrees,
-		&d_copyShaderResourceViews
+		&d_copyShaderResourceViews,
+		&d_createReservedBuffer
 	};
 
 	const QueueVTable g_qvt = {
@@ -14905,8 +14977,9 @@ namespace rhi {
 		&q_initializeTracyGpuContext,
 		&q_hasTracyGpuContext,
 		&q_tracyGpuFrameBegin,
-		4u,
-		&q_progress };
+		5u,
+		&q_progress,
+		&q_updateBufferTiles };
 
 	const CommandAllocatorVTable g_calvt = {
 		&ca_reset,
