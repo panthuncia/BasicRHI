@@ -4773,7 +4773,7 @@ namespace rhi {
 				return false;
 			D3D12_HEAP_PROPERTIES heapProperties{};
 			D3D12_HEAP_FLAGS heapFlags{};
-			if (SUCCEEDED(resource->res->GetHeapProperties(&heapProperties, &heapFlags)) && heapProperties.Type == D3D12_HEAP_TYPE_READBACK)
+			if (!resource->reserved && SUCCEEDED(resource->res->GetHeapProperties(&heapProperties, &heapFlags)) && heapProperties.Type == D3D12_HEAP_TYPE_READBACK)
 				return false;
 			const D3D12_RESOURCE_DESC desc = resource->res->GetDesc();
 			out.resource = resource->res.Get();
@@ -6429,7 +6429,9 @@ namespace rhi {
 				RHI_FAIL(ToRHI(hr));
 			}
 			if (bd.debugName) res->SetName(std::wstring(bd.debugName, bd.debugName + ::strlen(bd.debugName)).c_str());
-			const auto handle = impl->resources.alloc(Dx12Resource(std::move(res), bd.buffer.sizeBytes, impl));
+			Dx12Resource made(std::move(res), bd.buffer.sizeBytes, impl);
+			made.reserved = true;
+			const auto handle = impl->resources.alloc(std::move(made));
 			Resource ret{ handle, false };
 			ret.impl = impl;
 			ret.vt = &g_buf_rvt;
@@ -12528,7 +12530,7 @@ namespace rhi {
 				// enforce the native API rule at the backend boundary as well.
 				D3D12_HEAP_PROPERTIES heapProperties{};
 				D3D12_HEAP_FLAGS heapFlags{};
-				if (SUCCEEDED(B->res->GetHeapProperties(&heapProperties, &heapFlags))
+				if (!B->reserved && SUCCEEDED(B->res->GetHeapProperties(&heapProperties, &heapFlags))
 					&& (heapProperties.Type == D3D12_HEAP_TYPE_UPLOAD
 						|| heapProperties.Type == D3D12_HEAP_TYPE_READBACK)) {
 					continue;

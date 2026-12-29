@@ -95,6 +95,7 @@ namespace rhi {
 
 		D3D12_RESOURCE_DIMENSION dim = D3D12_RESOURCE_DIMENSION_UNKNOWN;
 		Dx12Device* dev = nullptr;
+		bool reserved = false;  // a reserved buffer: it has no heap, so its heap properties cannot be asked for
 		std::shared_ptr<void> live;  // the live ledger's token, for a committed resource (it owns its memory)
 		uint64_t committedBytes = 0;  // a committed resource's memory, for the release zone
 		std::string committedName;    // a committed resource's debug name, for the release zone
