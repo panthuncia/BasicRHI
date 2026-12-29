@@ -163,8 +163,9 @@
 		 * heap's own record names it. It is read without descriptorViewsMutex: the slot was written before this list reads it.
 		 */
 		static void VkTapSlot(VulkanCommandList& list, const VulkanDescriptorHeap& heap, uint32_t a_slot) noexcept {
-			if (a_slot >= heap.imageViewSlots.size()) return;
-			const VulkanImageViewSlot& view = heap.imageViewSlots[a_slot];
+			const VulkanImageViewSlot* written = heap.imageViewSlots.Read(a_slot);
+			if (!written) return;
+			const VulkanImageViewSlot& view = *written;
 			if (view.kind != VulkanImageViewSlot::Kind::ConstantBuffer || !view.resource.valid()) return;
 			MemoryRead read;
 			read.object = MemoryObjectId(view.resource.index, view.resource.generation);
@@ -181,7 +182,8 @@
 			if (!list || !list->tapRecording || !list->tapRecording->stream) return;
 			const VulkanDescriptorHeap* heap = VkDescriptorHeapState(static_cast<VulkanDevice*>(a_list->impl), list->boundCbvSrvUavHeap);
 			for (const MemoryDescriptor& read : a_reads) {
-				const ResourceHandle named = heap && read.slot < heap->imageViewSlots.size() ? heap->imageViewSlots[read.slot].resource : ResourceHandle{};
+				const VulkanImageViewSlot* view = heap ? heap->imageViewSlots.Read(read.slot) : nullptr;
+				const ResourceHandle named = view ? view->resource : ResourceHandle{};
 				list->tapRecording->Use(
 					MemoryUse::DescriptorRead(named.valid() ? MemoryObjectId(named.index, named.generation) : 0, list->tapRecording->OpenLabel(), read));
 			}

@@ -91,13 +91,13 @@ namespace rhi {
 		VulkanRegistry& operator=(const VulkanRegistry&) = delete;
 		~VulkanRegistry() { FreeIndex(); }
 
-		HandleT alloc(const T& value) {
+		HandleT alloc(T value) {
 			const std::scoped_lock lock(mutex);
 			if (!freelist.empty()) {
 				const uint32_t index = freelist.back();
 				freelist.pop_back();
 				auto& slot = slots[index];
-				slot.obj = value;
+				slot.obj = std::move(value);
 				// The generation before alive: a reader that sees the slot alive sees its new generation (get).
 				std::atomic_ref(slot.generation).store(slot.generation + 1, std::memory_order_relaxed);
 				std::atomic_ref(slot.alive).store(true, std::memory_order_release);
@@ -105,7 +105,7 @@ namespace rhi {
 			}
 
 			const uint32_t index = static_cast<uint32_t>(slots.size());
-			slots.push_back({ value, 1u, true });
+			slots.push_back({ std::move(value), 1u, true });
 			Publish(index, &slots.back());
 			return HandleT{ index, 1u };
 		}
@@ -363,6 +363,68 @@ namespace rhi {
 		bool partitionedAccelerationStructure = false;
 	};
 
+	// A descriptor heap's slots, in pages that are made when a slot of theirs is first written. A heap is made for the most
+	// descriptors a program may need, and most of them are never used.
+	// Pages never move and live as long as the table, because resources link the slots that view them.
+	// Writers hold VulkanDevice::descriptorViewsMutex. Readers take no lock to find a page.
+	class VulkanImageViewSlots {
+	public:
+		VulkanImageViewSlots() = default;
+		explicit VulkanImageViewSlots(uint32_t capacity) :
+			count(capacity), pages((static_cast<size_t>(capacity) + kPageSize - 1) / kPageSize) {}
+
+		uint32_t size() const noexcept { return count; }
+
+		// The slot to write. Null past the end or without memory for its page.
+		VulkanImageViewSlot* Write(uint32_t index) noexcept {
+			if (index >= count)
+				return nullptr;
+			std::unique_ptr<Page>& page = pages[index / kPageSize].owner;
+			if (!page) {
+				page.reset(new (std::nothrow) Page{});
+				pages[index / kPageSize].readers.store(page.get(), std::memory_order_release);
+			}
+			return page ? &(*page)[index % kPageSize] : nullptr;
+		}
+
+		// The slot to read: an empty one if it was never written. Null past the end.
+		const VulkanImageViewSlot* Read(uint32_t index) const noexcept {
+			static const VulkanImageViewSlot empty{};
+			if (index >= count)
+				return nullptr;
+			const Page* page = pages[index / kPageSize].readers.load(std::memory_order_acquire);
+			return page ? &(*page)[index % kPageSize] : &empty;
+		}
+
+		// The slot if its page exists, else null: it holds nothing to reset.
+		VulkanImageViewSlot* Existing(uint32_t index) noexcept {
+			Page* page = index < count ? pages[index / kPageSize].owner.get() : nullptr;
+			return page ? &(*page)[index % kPageSize] : nullptr;
+		}
+
+		// Calls visit for every slot that may have been written.
+		template<typename Visit>
+		void ForEachExisting(Visit&& visit) {
+			for (PageEntry& entry : pages) {
+				if (entry.owner) {
+					for (VulkanImageViewSlot& slot : *entry.owner)
+						visit(slot);
+				}
+			}
+		}
+
+	private:
+		static constexpr uint32_t kPageSize = 256;
+		using Page = std::array<VulkanImageViewSlot, kPageSize>;
+		struct PageEntry {
+			std::unique_ptr<Page> owner;
+			std::atomic<Page*> readers{ nullptr };
+		};
+
+		uint32_t count = 0;
+		std::vector<PageEntry> pages;
+	};
+
 	struct VulkanDescriptorHeap {
 		DescriptorHeapType type = DescriptorHeapType::CbvSrvUav;
 		uint32_t capacity = 0;
@@ -388,7 +450,7 @@ namespace rhi {
 		VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 		uint32_t setElements = 0;
 		std::vector<uint8_t> setKinds;
-		std::vector<VulkanImageViewSlot> imageViewSlots;
+		VulkanImageViewSlots imageViewSlots;
 	};
 
 	// A swapchain's acquire thread (rhi_vulkan.cpp).

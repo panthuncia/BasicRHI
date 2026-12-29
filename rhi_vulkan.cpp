@@ -1764,12 +1764,16 @@ namespace rhi {
 			return VkSwapchainState(impl, swapchain ? swapchain->GetHandle() : SwapChainHandle{});
 		}
 
+		// The slot to write, under descriptorViewsMutex.
 		static VulkanImageViewSlot* VkImageViewSlotState(VulkanDevice* impl, DescriptorSlot slot, DescriptorHeapType expectedType) noexcept {
 			VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, slot.heap);
-			if (!heap || heap->type != expectedType || slot.index >= heap->imageViewSlots.size()) {
-				return nullptr;
-			}
-			return &heap->imageViewSlots[slot.index];
+			return heap && heap->type == expectedType ? heap->imageViewSlots.Write(slot.index) : nullptr;
+		}
+
+		// The slot to read. An empty slot if nothing was written there.
+		static const VulkanImageViewSlot* VkReadImageViewSlot(VulkanDevice* impl, DescriptorSlot slot, DescriptorHeapType expectedType) noexcept {
+			const VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, slot.heap);
+			return heap && heap->type == expectedType ? heap->imageViewSlots.Read(slot.index) : nullptr;
 		}
 
 		// ---------------------------------------------------------------------------------------------------------------
@@ -3072,9 +3076,10 @@ namespace rhi {
 		// kind. Under descriptorViewsMutex.
 		static void VkStoreViewRefSlot(VulkanDevice* impl, VulkanDescriptorHeap& heap, uint32_t slot, const std::byte* bytes) noexcept {
 			auto& r = impl->viewRefs;
-			if (slot >= heap.capacity || slot >= heap.imageViewSlots.size())
+			if (slot >= heap.capacity)
 				return;
-			VkResetDescriptorSlot(impl, heap.imageViewSlots[slot]);
+			if (VulkanImageViewSlot* previous = heap.imageViewSlots.Existing(slot))
+				VkResetDescriptorSlot(impl, *previous);
 			if (VkDescriptorSetsModel(impl)) {
 				VkSetsWrite write{};
 				write.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -9491,7 +9496,7 @@ namespace rhi {
 
 			for (const ColorAttachment& color : passInfo.colors) {
 				VulkanDescriptorHeap* descriptorHeap = VkDescriptorHeapState(impl, color.rtv.heap);
-				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, color.rtv, DescriptorHeapType::RTV);
+				const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, color.rtv, DescriptorHeapType::RTV);
 				VulkanResource* resource = VkResourceState(impl, viewSlot ? viewSlot->resource : ResourceHandle{});
 				if (!viewSlot || viewSlot->view == VK_NULL_HANDLE || !resource) {
 					spdlog::error("Vulkan BeginPass: invalid RTV slot {} heap=({}, {}) heapValid={} heapType={} slotCount={} viewValid={} resourceHandle=({}, {}) resourceValid={}",
@@ -9537,7 +9542,7 @@ namespace rhi {
 			const VkRenderingAttachmentInfo* depthAttachmentPtr = nullptr;
 			const VkRenderingAttachmentInfo* stencilAttachmentPtr = nullptr;
 			if (passInfo.depth) {
-				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, passInfo.depth->dsv, DescriptorHeapType::DSV);
+				const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, passInfo.depth->dsv, DescriptorHeapType::DSV);
 				VulkanResource* resource = VkResourceState(impl, viewSlot ? viewSlot->resource : ResourceHandle{});
 				if (!viewSlot || viewSlot->view == VK_NULL_HANDLE || !resource) {
 					spdlog::error("Vulkan BeginPass: invalid DSV slot {}", passInfo.depth->dsv.index);
@@ -10251,7 +10256,7 @@ namespace rhi {
 				}
 				for (uint32_t k = 0; k < count; ++k) {
 					infos[k] = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
-					const VulkanImageViewSlot* view = heap && slots[k] < heap->capacity && slots[k] < heap->imageViewSlots.size() ? &heap->imageViewSlots[slots[k]] : nullptr;
+					const VulkanImageViewSlot* view = heap ? heap->imageViewSlots.Read(slots[k]) : nullptr;
 					const VulkanResource* resource = view && view->kind == VulkanImageViewSlot::Kind::ConstantBuffer ? view->descriptorResource : nullptr;
 					if (resource && resource->buffer != VK_NULL_HANDLE && view->bufferOffset < resource->bufferSize) {
 						// The CBV's size is rounded up to 256 bytes, which may pass the buffer's end.
@@ -11223,7 +11228,7 @@ namespace rhi {
 		static void cl_clearRTV_slot(CommandList* commandList, DescriptorSlot slot, const ClearValue& clearValue) noexcept {
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
-			VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, slot, DescriptorHeapType::RTV);
+			const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, slot, DescriptorHeapType::RTV);
 			VulkanResource* resource = VkResourceState(impl, viewSlot ? viewSlot->resource : ResourceHandle{});
 			if (!commandListState || !commandListState->isRecording || !viewSlot || !resource || resource->image == VK_NULL_HANDLE) {
 				return;
@@ -11263,7 +11268,7 @@ namespace rhi {
 		static void cl_clearDSV_slot(CommandList* commandList, DescriptorSlot slot, bool clearDepth, bool clearStencil, float depth, uint8_t stencil) noexcept {
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
-			VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, slot, DescriptorHeapType::DSV);
+			const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, slot, DescriptorHeapType::DSV);
 			VulkanResource* resource = VkResourceState(impl, viewSlot ? viewSlot->resource : ResourceHandle{});
 			if (!commandListState || !commandListState->isRecording || !viewSlot || !resource || resource->image == VK_NULL_HANDLE) {
 				return;
@@ -11804,9 +11809,9 @@ namespace rhi {
 			}
 			VkTapTouch(*commandListState, clearInfo.resource.GetHandle());
 			if (clearInfo.resource.IsTexture() && resource->image != VK_NULL_HANDLE) {
-				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
+				const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
 				if (!viewSlot) {
-					viewSlot = VkImageViewSlotState(impl, clearInfo.shaderVisible, DescriptorHeapType::CbvSrvUav);
+					viewSlot = VkReadImageViewSlot(impl, clearInfo.shaderVisible, DescriptorHeapType::CbvSrvUav);
 				}
 				VkClearColorValue clearValue{};
 				std::memcpy(clearValue.uint32, value.v, sizeof(clearValue.uint32));
@@ -11836,9 +11841,9 @@ namespace rhi {
 			}
 			VkTapTouch(*commandListState, clearInfo.resource.GetHandle());
 			if (clearInfo.resource.IsTexture() && resource->image != VK_NULL_HANDLE) {
-				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
+				const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
 				if (!viewSlot) {
-					viewSlot = VkImageViewSlotState(impl, clearInfo.shaderVisible, DescriptorHeapType::CbvSrvUav);
+					viewSlot = VkReadImageViewSlot(impl, clearInfo.shaderVisible, DescriptorHeapType::CbvSrvUav);
 				}
 				VkClearColorValue clearValue{};
 				std::memcpy(clearValue.float32, value.v, sizeof(clearValue.float32));
@@ -17684,7 +17689,7 @@ namespace rhi {
 					RHI_FAIL(Result::Unsupported);
 				}
 			}
-			heap.imageViewSlots.resize(desc.capacity);
+			heap.imageViewSlots = VulkanImageViewSlots(desc.capacity);
 
 			if (VkUniversalLayoutModel(impl) && (desc.type == DescriptorHeapType::CbvSrvUav || desc.type == DescriptorHeapType::Sampler)) {
 				if (const Result result = VkCreateBufferModelHeapBacking(impl, heap); result != Result::Ok) {
@@ -17772,13 +17777,7 @@ namespace rhi {
 				heap.deviceAddress = vkGetBufferDeviceAddress(impl->device, &addressInfo);
 			}
 
-			const DescriptorHeapHandle handle = impl->descriptorHeaps.alloc(heap);
-			// A host-memory heap's descriptors were copied with it: point at the registry's copy.
-			if (!heap.hostDescriptors.empty()) {
-				if (VulkanDescriptorHeap* stored = VkDescriptorHeapState(impl, handle)) {
-					stored->mappedData = stored->hostDescriptors.data();
-				}
-			}
+			const DescriptorHeapHandle handle = impl->descriptorHeaps.alloc(std::move(heap));
 			if (desc.shaderVisible && desc.type == DescriptorHeapType::CbvSrvUav) {
 				const VulkanDescriptorHeap* stored = VkDescriptorHeapState(impl, handle);
 				spdlog::info("Vulkan CreateDescriptorHeap: shader-visible resource heap '{}': {} descriptors, bytes [0x{:x}, 0x{:x})",
@@ -17803,9 +17802,7 @@ namespace rhi {
 				return;
 			}
 
-			for (VulkanImageViewSlot& slot : heap->imageViewSlots) {
-				VkResetDescriptorSlot(impl, slot);
-			}
+			heap->imageViewSlots.ForEachExisting([impl](VulkanImageViewSlot& slot) { VkResetDescriptorSlot(impl, slot); });
 			if (impl->viewRefs.ready) {
 				std::unique_lock write(impl->viewRefs.lock);
 				if (VkSameHeap(impl->viewRefs.heap, handle))
@@ -19941,9 +19938,7 @@ namespace rhi {
 				continue;
 			}
 
-			for (VulkanImageViewSlot& descriptorSlot : slot.obj.imageViewSlots) {
-				VkResetDescriptorSlot(this, descriptorSlot);
-			}
+			slot.obj.imageViewSlots.ForEachExisting([this](VulkanImageViewSlot& descriptorSlot) { VkResetDescriptorSlot(this, descriptorSlot); });
 			VkDestroyDescriptorHeapBacking(this, slot.obj);
 			slot.obj = VulkanDescriptorHeap{};
 			slot.alive = false;
