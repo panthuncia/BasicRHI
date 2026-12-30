@@ -573,14 +573,6 @@ namespace rhi {
 		uint32_t boundUniformCount = 0;
 	};
 
-	// A destroyed pipeline, kept until every submission made before the call and one graphics submission after it completed.
-	// Destroying pipelines the moment their owner lets go of them loses the device now and then on NVIDIA's driver.
-	struct VulkanHeldPipeline {
-		VkPipeline pipeline = VK_NULL_HANDLE;
-		std::string name;
-		std::vector<TimelinePoint> after;
-	};
-
 	struct VulkanPipeline {
 		VkPipeline pipeline = VK_NULL_HANDLE;
 		VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -1349,7 +1341,6 @@ namespace rhi {
 		// the timeline (activeHostWaits), and d_destroyTimeline waits on
 		// timelinesCondition until no pin is left.
 		mutable std::mutex timelinesMutex;
-		std::vector<VulkanHeldPipeline> heldPipelines;  // under timelinesMutex
 		std::condition_variable timelinesCondition;
 		uint32_t timelineDestroyWaiters = 0;  // d_destroyTimeline calls waiting on timelinesCondition (under timelinesMutex)
 		// Semaphores of destroyed timelines that a submission still pending on a queue names (d_destroyTimeline): each goes once
