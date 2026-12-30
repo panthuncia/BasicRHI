@@ -4638,8 +4638,9 @@ namespace rhi {
 		// requirements: their instance and device extensions, Vulkan 1.2 and 1.3 features, and extra graphics, compute and optical-flow
 		// queues. After that it does as with its own Streamline: on Vulkan slSetVulkanInfo and the swap chain through Streamline's
 		// proxies, on D3D12 slSetD3DDevice and the upgraded factory and device. pluginDirectory holds sl.common.dll, whose command hooks
-		// the Vulkan backend calls. A feature whose requirements cannot be read is left out, and logged. Null: as before, BasicRHI's own
-		// Streamline when the device is created with enableStreamlineInterposer.
+		// the Vulkan backend calls. A feature whose requirements cannot be read, or that needs more graphics queues than the
+		// Vulkan device has spare, is left out, and logged (vulkan::StreamlineLacksQueues). Null: as before, BasicRHI's own Streamline
+		// when the device is created with enableStreamlineInterposer.
 		struct StreamlineHost {
 			void* interposer = nullptr;
 			const uint32_t* features = nullptr;
