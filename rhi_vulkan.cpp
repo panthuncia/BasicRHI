@@ -7202,11 +7202,11 @@ namespace rhi {
 		// Whether the next image is acquired when it is first needed, not right after a present. An acquire picks its image at the
 		// call. Right after a present the display can still hold every image, so an unsynced present's copy could then wait for the
 		// next refresh, and the queue behind it too. With vsync the acquire itself may block, so the acquire thread takes it. A
-		// presentation layer keeps the early acquire. Only with BASICRHI_VK_LATE_ACQUIRE=1: no measurement shows yet that it helps.
+		// presentation layer keeps the early acquire. BASICRHI_VK_LATE_ACQUIRE=0 acquires early always.
 		static bool VkAcquiresAtUse(const VulkanSwapchain& swapchain) noexcept {
 			static const bool requested = [] {
 				char value[8]{};
-				return GetEnvironmentVariableA("BASICRHI_VK_LATE_ACQUIRE", value, sizeof(value)) > 0 && value[0] == '1';
+				return !(GetEnvironmentVariableA("BASICRHI_VK_LATE_ACQUIRE", value, sizeof(value)) > 0 && value[0] == '0');
 			}();
 			return requested && !swapchain.presentationLayer &&
 				(swapchain.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR || swapchain.presentMode == VK_PRESENT_MODE_MAILBOX_KHR);
@@ -7225,6 +7225,7 @@ namespace rhi {
 					swapchain.acquireError = slotResult;
 					return;
 				}
+				ZoneScopedN("RHI.Vulkan.LateAcquire");
 				acquired = VkAcquireImageOnHost(impl, swapchain.swapchain, swapchain.acquireSemaphores[slot], imageIndex);
 			} else {
 				if (!swapchain.acquireInFlight) return;
@@ -12813,6 +12814,14 @@ namespace rhi {
 			caps.presentWait = VkHasPresentWait(impl, *swapchainState);
 			caps.hdrMetadata = impl->hdrMetadataEnabled;
 			caps.presentationLayer = swapchainState->presentationLayer;
+			caps.lateAcquire = VkAcquiresAtUse(*swapchainState);
+			switch (swapchainState->presentMode) {
+			case VK_PRESENT_MODE_IMMEDIATE_KHR: caps.presentMode = "IMMEDIATE"; break;
+			case VK_PRESENT_MODE_MAILBOX_KHR: caps.presentMode = "MAILBOX"; break;
+			case VK_PRESENT_MODE_FIFO_KHR: caps.presentMode = "FIFO"; break;
+			case VK_PRESENT_MODE_FIFO_RELAXED_KHR: caps.presentMode = "FIFO_RELAXED"; break;
+			default: caps.presentMode = "other"; break;
+			}
 			return caps;
 		}
 

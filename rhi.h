@@ -2987,8 +2987,8 @@ namespace rhi {
 
 	// What a present waits for: the queue that produced the frame and the timeline point its last submission signals. The
 	// wait runs on the GPU. The present goes out on that queue. Vulkan's present returns without waiting for the
-	// presentation engine: the next image is acquired on a thread of its own, or, with BASICRHI_VK_LATE_ACQUIRE=1 and no
-	// vsync, at its first use. The first read of CurrentImageIndex() or AcquirePoint() (else the next Present) makes or
+	// presentation engine: the next image is acquired on a thread of its own, or, without
+	// vsync and a presentation layer, at its first use (SwapchainCaps::lateAcquire). The first read of CurrentImageIndex() or AcquirePoint() (else the next Present) makes or
 	// waits for that acquire and orders it before the work that queue receives after the read, so read them only when the
 	// frame's image is needed. Work on any other queue that touches the next back buffer waits on Swapchain::AcquirePoint() first.
 	struct PresentSyncDesc {
@@ -3051,6 +3051,10 @@ namespace rhi {
 		bool hdrMetadata = false;
 		// Created with SwapchainDesc::presentationLayer.
 		bool presentationLayer = false;
+		// The next image is acquired at its first use, not right after a present (Vulkan without vsync).
+		bool lateAcquire = false;
+		// The present mode of the last present, as the API names it.
+		const char* presentMode = "";
 	};
 
 	struct ResourceVTable {

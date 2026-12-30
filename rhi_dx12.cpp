@@ -13626,6 +13626,7 @@ namespace rhi {
 			ComPtr<IDXGISwapChain4> sc4;
 			caps.hdrMetadata = SUCCEEDED(s->pSlProxySC.As(&sc4));
 			caps.presentationLayer = s->presentationLayer;
+			caps.presentMode = "flip";
 			return caps;
 		}
 
