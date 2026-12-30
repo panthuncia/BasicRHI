@@ -2289,8 +2289,10 @@ namespace rhi {
 					}
 				}
 			}
-			// vkAllocateMemory's own are in the address binding events.
-			if ((allocated || freed) && memory.objectType != VK_OBJECT_TYPE_DEVICE_MEMORY)
+			// vkAllocateMemory's own are in the address binding events. Command buffers and images come by the thousand a second and
+			// would push everything else out.
+			const bool noise = memory.objectType == VK_OBJECT_TYPE_COMMAND_BUFFER || memory.objectType == VK_OBJECT_TYPE_IMAGE;
+			if ((allocated || freed) && !noise && memory.objectType != VK_OBJECT_TYPE_DEVICE_MEMORY)
 				VkNoteDriverEvent(allocated ? "driver allocates for" : "driver frees memory of", static_cast<VkObjectType>(memory.objectType), data->objectHandle,
 					memory.bytes, memory.heapIndex);
 		}
