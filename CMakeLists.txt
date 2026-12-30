@@ -452,9 +452,8 @@ target_compile_definitions(BasicRHI PUBLIC
 target_compile_definitions(BasicRHI PUBLIC NOMINMAX)
 target_compile_definitions(BasicRHI PRIVATE BASICRHI_ENABLE_PASS_CAPTURE=$<BOOL:${BASICRHI_ENABLE_PASS_CAPTURE}>)
 
-# The D3D12 backend calls the Streamline C API when Streamline is enabled; the renderer links the interposer, but a test or
-# tool executable that links BasicRHI on its own must provide the API. BasicRHI::StreamlineStubs plays the host (no
-# interposer, a pass-through by default). Link it through basicrhi_link_test_host so a new executable cannot forget it.
+# Both backends take Streamline's functions from the interposer's module, so no executable has to provide them.
+# BasicRHI::StreamlineStubs is a stand-in for the interposer: a test that plays the host links and exports it.
 if(_basicrhi_streamline_available AND WIN32 AND NOT TARGET BasicRHIStreamlineStubs)
     add_library(BasicRHIStreamlineStubs STATIC tests/StreamlineStubs.cpp)
     target_include_directories(BasicRHIStreamlineStubs PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/tests")
@@ -486,15 +485,6 @@ if(BASICRHI_BUILD_TESTS)
         basicrhi_link_test_host(BasicRHIVulkanSmoke)
         add_executable(BasicRHIVulkanAdoptionSmoke tests/VulkanAdoptionSmoke.cpp)
         target_link_libraries(BasicRHIVulkanAdoptionSmoke PRIVATE BasicRHI::BasicRHI)
-        if(_basicrhi_streamline_available AND WIN32)
-            # BasicRHI references the Streamline C API; the smoke test does not load the interposer.
-            target_sources(BasicRHIVulkanAdoptionSmoke PRIVATE tests/StreamlineStubs.cpp)
-            if(TARGET Streamline::headers)
-                target_link_libraries(BasicRHIVulkanAdoptionSmoke PRIVATE Streamline::headers)
-            else()
-                target_include_directories(BasicRHIVulkanAdoptionSmoke PRIVATE "${_basicrhi_streamline_manual_include}")
-            endif()
-        endif()
         add_test(NAME BasicRHIVulkanAdoptionSmoke COMMAND BasicRHIVulkanAdoptionSmoke)
         add_test(NAME BasicRHIVulkanAdoptionSmoke.HostSubmit COMMAND BasicRHIVulkanAdoptionSmoke submit)
         # Every binding model on one GPU (BASICRHI_VK_BINDING forces the model of a device BasicRHI creates).
@@ -601,15 +591,6 @@ if(BASICRHI_BUILD_TESTS)
                 "${_basicrhi_rt_generated}/D3D12RaytracingSmoke_lib.h")
             target_include_directories(BasicRHID3D12RaytracingSmoke PRIVATE "${_basicrhi_rt_generated}")
             target_link_libraries(BasicRHID3D12RaytracingSmoke PRIVATE BasicRHI::BasicRHI)
-            if(_basicrhi_streamline_available)
-                # BasicRHI references the Streamline C API; the test doesn't load the interposer.
-                target_sources(BasicRHID3D12RaytracingSmoke PRIVATE tests/StreamlineStubs.cpp)
-                if(TARGET Streamline::headers)
-                    target_link_libraries(BasicRHID3D12RaytracingSmoke PRIVATE Streamline::headers)
-                else()
-                    target_include_directories(BasicRHID3D12RaytracingSmoke PRIVATE "${_basicrhi_streamline_manual_include}")
-                endif()
-            endif()
             add_custom_command(TARGET BasicRHID3D12RaytracingSmoke POST_BUILD
                 COMMAND "${CMAKE_COMMAND}" -E copy_directory "${_basicrhi_rt_tools}/D3D" "$<TARGET_FILE_DIR:BasicRHID3D12RaytracingSmoke>/D3D" VERBATIM)
             add_test(NAME BasicRHID3D12RaytracingSmoke COMMAND BasicRHID3D12RaytracingSmoke)

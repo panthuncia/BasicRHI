@@ -176,6 +176,9 @@ extern "C" PFN_vkVoidFunction VKAPI_CALL FakeVkGetInstanceProcAddr(VkInstance in
 	return fake::realGetInstanceProcAddr(instance, name);
 }
 #pragma comment(linker, "/EXPORT:slShutdown")
+#pragma comment(linker, "/EXPORT:slSetD3DDevice")
+#pragma comment(linker, "/EXPORT:slUpgradeInterface")
+#pragma comment(linker, "/EXPORT:slGetNativeInterface")
 #pragma comment(linker, "/EXPORT:slGetFeatureRequirements=FakeSlGetFeatureRequirements")
 #pragma comment(linker, "/EXPORT:slSetVulkanInfo=FakeSlSetVulkanInfo")
 #pragma comment(linker, "/EXPORT:vkGetInstanceProcAddr=FakeVkGetInstanceProcAddr")
