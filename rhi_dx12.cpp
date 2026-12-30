@@ -15280,6 +15280,8 @@ namespace rhi {
 					static_cast<uint32_t>(createDeviceHr));
 				RHI_FAIL(ToRHI(createDeviceHr));
 			}
+			if (ci.d3d12DeviceCreated)
+				ci.d3d12DeviceCreated(base.Get());
 
 			auto hasDevice10 = base.As(&impl->pNativeDevice);
 			if (FAILED(hasDevice10)) {

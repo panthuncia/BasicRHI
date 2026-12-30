@@ -4613,6 +4613,9 @@ namespace rhi {
 		// A DLL host uses it to load an Agility SDK: only an executable can export D3D12SDKVersion. BasicRHI keeps a
 		// reference for the device's lifetime. Null uses the process's runtime.
 		void* d3d12DeviceFactory = nullptr;
+		// D3D12: called with the new ID3D12Device before BasicRHI makes anything on it. Nsight Aftermath is initialized there.
+		// Null calls nothing.
+		void (*d3d12DeviceCreated)(void* device) = nullptr;
 		// Vulkan: VkApplicationInfo::pEngineName of the instance BasicRHI creates. Null keeps "BasicRHI". Drivers match
 		// application profiles on it: NVIDIA's profile for "DXVK" forces SDR composition, so an HDR host that runs DXVK as a
 		// guest passes "DXVK_HDR".
