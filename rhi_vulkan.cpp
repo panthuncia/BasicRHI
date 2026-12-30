@@ -2238,14 +2238,61 @@ namespace rhi {
 		static std::unordered_map<uint64_t, VkReportedMemory> g_reportLive;
 		static uint64_t g_reportEvents = 0;
 		static bool g_reportActive = false;
+
+		// The last calls that let the driver free or reuse memory of its own, and the driver's own allocations and frees. The device
+		// loss report logs them: a fault in memory no resource of ours held may be in what one of them released.
+		struct VkDriverEvent {
+			const char* what = "";
+			uint64_t handle = 0;
+			uint64_t bytes = 0;
+			int64_t ticks = 0;  // QueryPerformanceCounter
+			uint32_t objectType = 0;
+			uint32_t heapIndex = 0;
+			uint32_t thread = 0;
+			std::array<char, 64> name{};
+		};
+		static std::mutex g_driverEventsMutex;
+		static std::array<VkDriverEvent, 4096> g_driverEvents;
+		static uint64_t g_driverEventCount = 0;
+		static void VkNoteDriverEvent(const char* what, VkObjectType type, uint64_t handle, uint64_t bytes = 0, uint32_t heapIndex = 0, std::string_view name = {}) noexcept {
+			VkDriverEvent event;
+			event.what = what;
+			event.handle = handle;
+			event.bytes = bytes;
+			event.objectType = static_cast<uint32_t>(type);
+			event.heapIndex = heapIndex;
+			event.thread = static_cast<uint32_t>(GetCurrentThreadId());
+			std::copy_n(name.data(), (std::min)(name.size(), event.name.size() - 1), event.name.data());
+			LARGE_INTEGER now{};
+			QueryPerformanceCounter(&now);
+			event.ticks = now.QuadPart;
+			const std::scoped_lock lock(g_driverEventsMutex);
+			g_driverEvents[g_driverEventCount++ % g_driverEvents.size()] = event;
+		}
+
 		static void VKAPI_PTR VkDeviceMemoryReportCallback(const VkDeviceMemoryReportCallbackDataEXT* data, void*) {
-			std::scoped_lock lock(g_reportMutex);
-			++g_reportEvents;
-			// A free's size is undefined: the allocation's is kept.
-			if (data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT)
-				g_reportLive[data->memoryObjectId] = { static_cast<uint32_t>(data->objectType), data->heapIndex, data->size };
-			else if (data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT)
-				g_reportLive.erase(data->memoryObjectId);
+			const bool allocated = data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT;
+			const bool freed = data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
+			VkReportedMemory memory{ static_cast<uint32_t>(data->objectType), data->heapIndex, data->size };
+			{
+				std::scoped_lock lock(g_reportMutex);
+				++g_reportEvents;
+				if (allocated) {
+					g_reportLive[data->memoryObjectId] = memory;
+				} else if (freed) {
+					// A free's size is undefined: the allocation's is kept.
+					const auto live = g_reportLive.find(data->memoryObjectId);
+					memory.bytes = 0;
+					if (live != g_reportLive.end()) {
+						memory = live->second;
+						g_reportLive.erase(live);
+					}
+				}
+			}
+			// vkAllocateMemory's own are in the address binding events.
+			if ((allocated || freed) && memory.objectType != VK_OBJECT_TYPE_DEVICE_MEMORY)
+				VkNoteDriverEvent(allocated ? "driver allocates for" : "driver frees memory of", static_cast<VkObjectType>(memory.objectType), data->objectHandle,
+					memory.bytes, memory.heapIndex);
 		}
 		struct VkReportTotal {
 			uint32_t objectType = 0;
@@ -2286,6 +2333,37 @@ namespace rhi {
 			case VK_OBJECT_TYPE_COMMAND_POOL: return "command pool";
 			case VK_OBJECT_TYPE_SWAPCHAIN_KHR: return "swap chain";
 			default: return std::to_string(type);
+			}
+		}
+		// The driver events of the last seconds, newest first. The lock is only tried: a lost device may leave it held.
+		static void VkLogDriverEvents() noexcept {
+			constexpr uint64_t kLogged = 200;
+			constexpr double kSeconds = 10.0;
+			try {
+				std::vector<VkDriverEvent> events;
+				uint64_t count = 0;
+				{
+					const std::unique_lock lock(g_driverEventsMutex, std::try_to_lock);
+					if (!lock.owns_lock()) {
+						spdlog::error("Vulkan driver events: another thread holds them");
+						return;
+					}
+					count = g_driverEventCount;
+					const uint64_t kept = (std::min<uint64_t>)({ count, g_driverEvents.size(), kLogged });
+					for (uint64_t k = 0; k < kept; ++k)
+						events.push_back(g_driverEvents[(count - 1 - k) % g_driverEvents.size()]);
+				}
+				LARGE_INTEGER now{}, frequency{};
+				QueryPerformanceCounter(&now);
+				QueryPerformanceFrequency(&frequency);
+				spdlog::error("Vulkan driver events: {} so far; the newest first, at most {} and {:.0f} s back:", count, kLogged, kSeconds);
+				for (const auto& event : events) {
+					const double seconds = double(now.QuadPart - event.ticks) / double(frequency.QuadPart);
+					if (seconds > kSeconds) break;
+					spdlog::error("Vulkan driver events:   {:.4f} s before this report, thread {}: {} {} 0x{:x} '{}', {} bytes in heap {}", seconds, event.thread,
+						event.what, VkReportTypeName(event.objectType), event.handle, event.name.data(), event.bytes, event.heapIndex);
+				}
+			} catch (...) {
 			}
 		}
 		static std::string VkDeviceMemoryReportText() {
@@ -4093,6 +4171,8 @@ namespace rhi {
 			}
 
 			if (pipeline.pipeline != VK_NULL_HANDLE) {
+				VkNoteDriverEvent("vkDestroyPipeline", VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(pipeline.pipeline), 0, 0,
+					pipeline.crashMarkerName);
 				vkDestroyPipeline(impl->device, pipeline.pipeline, nullptr);
 				NotePipelines(-1);
 				CountDriverCall(g_driverCalls.pipelinesDestroyed);
@@ -4613,12 +4693,12 @@ namespace rhi {
 							}
 						}
 						if (below)
-							spdlog::error("Vulkan fault attribution: nearest live buffer below: {} ({}, {} bytes at 0x{:x}): {}", belowIndex,
-								below->ownsBuffer ? "owned" : "imported", below->bufferSize, static_cast<uint64_t>(below->deviceAddress),
+							spdlog::error("Vulkan fault attribution: nearest live buffer below: {} '{}' ({}, {} bytes at 0x{:x}): {}", belowIndex,
+								below->name.data(), below->ownsBuffer ? "owned" : "imported", below->bufferSize, static_cast<uint64_t>(below->deviceAddress),
 								where(below->deviceAddress, below->bufferSize));
 						if (above)
-							spdlog::error("Vulkan fault attribution: nearest live buffer above: {} ({}, {} bytes at 0x{:x}): {}", aboveIndex,
-								above->ownsBuffer ? "owned" : "imported", above->bufferSize, static_cast<uint64_t>(above->deviceAddress),
+							spdlog::error("Vulkan fault attribution: nearest live buffer above: {} '{}' ({}, {} bytes at 0x{:x}): {}", aboveIndex,
+								above->name.data(), above->ownsBuffer ? "owned" : "imported", above->bufferSize, static_cast<uint64_t>(above->deviceAddress),
 								where(above->deviceAddress, above->bufferSize));
 						if (!inside)
 							spdlog::error("Vulkan fault attribution: no live buffer holds the address");
@@ -4956,8 +5036,9 @@ namespace rhi {
 		// completed value holds the queue; one past every signal submitted so far waits for work nobody has submitted yet.
 		// timelinesMutex must be held. Returns the lines logged.
 		// only: log just the submission that signalled this progress value, pending or not.
+		// a_all: log the completed ones the log still holds too, and leave out where the waits' timelines stand.
 		static uint32_t VkLogPendingSubmissionsLocked(VulkanDevice* impl, const VulkanQueueState& queue, uint64_t completed, spdlog::level::level_enum level,
-			uint64_t only = 0) noexcept {
+			uint64_t only = 0, bool a_all = false) noexcept {
 			uint32_t lines = 0;
 			try {
 				const auto names = submittrace::TimelineNames();
@@ -4965,7 +5046,7 @@ namespace rhi {
 					const auto name = names.find(a_point.t.index);
 					std::string text = std::format(" t{} '{}'{}{}", a_point.t.index, name != names.end() ? name->second : std::string("?"), a_wait ? ">=" : "=",
 						a_point.value);
-					if (!a_wait) return text;
+					if (!a_wait || a_all) return text;
 					const VulkanTimeline* timeline = VkTimelineState(impl, a_point.t);
 					uint64_t reached = 0;
 					if (!timeline || timeline->semaphore == VK_NULL_HANDLE || vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &reached) != VK_SUCCESS)
@@ -4980,7 +5061,7 @@ namespace rhi {
 				const uint64_t first = log.count > VulkanSubmitLog::kEntries ? log.count - VulkanSubmitLog::kEntries : 0;
 				for (uint64_t index = first; index < log.count; ++index) {
 					const auto& entry = log.entries[index % VulkanSubmitLog::kEntries];
-					if (only ? entry.progress != only : entry.progress <= completed) continue;
+					if (only ? entry.progress != only : !a_all && entry.progress <= completed) continue;
 					std::string text = std::format("Vulkan queue family {} index {}: {} {} (progress {}) on thread {}, {} lists, waits:", queue.familyIndex,
 						queue.queueIndex, entry.progress <= completed ? "completed" : "pending", entry.kind, entry.progress, entry.thread, entry.lists);
 					for (uint8_t w = 0; w < entry.waitCount; ++w) text += describe(entry.waits[w], true);
@@ -5012,6 +5093,26 @@ namespace rhi {
 			} catch (...) {
 			}
 			return lines;
+		}
+
+		// Every queue's logged submissions with their waits, for the device loss report. A lost device's timelines read as completed,
+		// so which of them the GPU reached is not known here. The lock is only tried: a lost device may leave it held.
+		static void VkLogLastSubmissions(VulkanDevice* impl) noexcept {
+			try {
+				const std::unique_lock lock(impl->timelinesMutex, std::try_to_lock);
+				if (!lock.owns_lock()) {
+					spdlog::error("Vulkan last submissions: another thread holds the timelines");
+					return;
+				}
+				for (auto& slot : impl->queues.slots) {
+					if (!slot.alive || !slot.obj.hasProgress) continue;
+					const VulkanTimeline* progress = VkTimelineState(impl, slot.obj.progress);
+					spdlog::error("Vulkan last submissions: queue family {} index {}: progress submitted {}, last read as completed {}", slot.obj.familyIndex,
+						slot.obj.queueIndex, slot.obj.progressSubmitted, progress ? progress->lastCompletedRead : 0);
+					VkLogPendingSubmissionsLocked(impl, slot.obj, progress ? progress->lastCompletedRead : 0, spdlog::level::err, 0, true);
+				}
+			} catch (...) {
+			}
 		}
 
 		// A list is reset or submitted again only once its last submission completed: every submission signals its queue's progress
@@ -5244,6 +5345,8 @@ namespace rhi {
 			if (impl->crashMarkers.enabled && !impl->crashMarkers.lossReported.exchange(true)) {
 				spdlog::critical("{}: {}; its crash markers follow", where, header);
 				VkDumpCrashMarkers(impl, true, &summary);
+				VkLogLastSubmissions(impl);
+				VkLogDriverEvents();
 			}
 			VkTapReport(impl, "device lost", true);
 			DeviceLossInfo info;
@@ -12444,6 +12547,7 @@ namespace rhi {
 			if (!impl || impl->device == VK_NULL_HANDLE || !allocatorState || allocatorState->pool == VK_NULL_HANDLE || !vkTrimCommandPool) {
 				return;
 			}
+			VkNoteDriverEvent("vkTrimCommandPool", VK_OBJECT_TYPE_COMMAND_POOL, reinterpret_cast<uint64_t>(allocatorState->pool));
 			vkTrimCommandPool(impl->device, allocatorState->pool, 0);
 		}
 
@@ -18549,6 +18653,7 @@ namespace rhi {
 
 			if (allocatorState->pool != VK_NULL_HANDLE && impl->device != VK_NULL_HANDLE) {
 				VkNotePoolSite(allocatorState->pool, false);
+				VkNoteDriverEvent("vkDestroyCommandPool", VK_OBJECT_TYPE_COMMAND_POOL, reinterpret_cast<uint64_t>(allocatorState->pool));
 				vkDestroyCommandPool(impl->device, allocatorState->pool, nullptr);
 				NoteCommandPools(-1);
 				CountDriverCall(g_driverCalls.commandPoolsDestroyed);
