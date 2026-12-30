@@ -8,7 +8,8 @@
 		// ---- Resources and heaps ----
 
 		// Each queue kind's completed progress: the progress timeline of the kind's primary queue (VkPrimaryQueueHandleForKind),
-		// the one queue of the kind whose submissions carry a point. 0 for a kind whose queue has submitted nothing.
+		// the one queue of the kind whose submissions carry a point. 0 for a kind whose queue has submitted nothing. Once the device is
+		// lost it stays at the last value read, so a free after the loss is not judged by a completion of 0.
 		static MemoryProgress VkTapProgress(VulkanDevice* impl) noexcept {
 			MemoryProgress progress;
 			if (!impl || impl->device == VK_NULL_HANDLE || impl->abandoned) return progress;
@@ -19,8 +20,11 @@
 					if (!queue || !queue->hasProgress) continue;
 					const VulkanTimeline* timeline = VkTimelineState(impl, queue->progress);
 					uint64_t completed = 0;
-					if (timeline && timeline->semaphore != VK_NULL_HANDLE && vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &completed) == VK_SUCCESS)
-						progress.completed[static_cast<size_t>(kind)] = completed;
+					auto& last = impl->tap.completed[static_cast<size_t>(kind)];
+					if (timeline && timeline->semaphore != VK_NULL_HANDLE && vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &completed) == VK_SUCCESS &&
+						completed != UINT64_MAX)
+						last.store(completed, std::memory_order_relaxed);  // under timelinesMutex, so it only rises
+					progress.completed[static_cast<size_t>(kind)] = last.load(std::memory_order_relaxed);
 				}
 			} catch (...) {
 			}

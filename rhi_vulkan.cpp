@@ -4765,7 +4765,9 @@ namespace rhi {
 								if (e)
 									spdlog::error("Vulkan fault attribution: nearest address {} {} {} 0x{:x} '{}' ({} bytes at 0x{:x}): {}", e == below ? "below" : "above",
 										e->bound ? "bind" : "UNBIND", typeName(e->objectType), e->handle, e->name.data(), e->size, e->address, where(e->address, e->size));
-							spdlog::error("Vulkan fault attribution: the lowest address any binding event named is 0x{:x}", lowest);
+							const auto& oldest = ring.entries[(ring.next - count) % ring.entries.size()];
+							spdlog::error("Vulkan fault attribution: the lowest address any binding event named is 0x{:x}; {} events, {} kept, the oldest {:.1f} ms before the report",
+								lowest, ring.next, count, frequency.QuadPart ? 1000.0 * double(now.QuadPart - oldest.ticks) / double(frequency.QuadPart) : 0.0);
 						}
 						// An address under 4 GiB that nothing holds may be a real address whose high word was lost: the objects whose
 						// ranges hold its low word.
@@ -5193,10 +5195,27 @@ namespace rhi {
 						std::vector<VkCheckpointDataNV> data(count, { VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV });
 						if (count) vkGetQueueCheckpointDataNV(slot.obj.queue, &count, data.data());
 						const std::lock_guard lock(markers.mutex);
+						// A queue without one may still be the queue that faulted.
+						if (deviceLost && count == 0) {
+							spdlog::log(level, "Vulkan crash markers: queue family {} index {}: no checkpoint", slot.obj.familyIndex, slot.obj.queueIndex);
+							++lines;
+						}
 						for (uint32_t i = 0; i < count; ++i) {
 							const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(data[i].pCheckpointMarker));
-							spdlog::log(level, "Vulkan crash markers: queue family {} index {}: checkpoint #{} '{}' at stage 0x{:x}", slot.obj.familyIndex,
-								slot.obj.queueIndex, id, VkCrashMarkerName(markers, id), static_cast<uint32_t>(data[i].stage));
+							// The list whose recording holds the marker, and what it recorded just before.
+							std::string where;
+							for (uint32_t s = 0; s < VulkanCrashMarkers::kSlots; ++s) {
+								const auto& own = markers.slotMarkers[s];
+								const auto found = std::lower_bound(own.begin(), own.end(), id, [](const auto& a, uint32_t b) { return a.first < b; });
+								if (found == own.end() || found->first != id) continue;
+								where = std::format(", '{}' in list {} '{}'", found->second ? found->second : "", s, markers.slotNames[s] ? markers.slotNames[s] : "");
+								const auto at = static_cast<size_t>(found - own.begin());
+								for (size_t k = at >= 4 ? at - 4 : 0; k < at; ++k)
+									where += std::format("{}'{}'", k + 4 == at || k == 0 ? " after " : ", ", own[k].second ? own[k].second : "");
+								break;
+							}
+							spdlog::log(level, "Vulkan crash markers: queue family {} index {}: checkpoint #{} '{}' at stage 0x{:x}{}", slot.obj.familyIndex,
+								slot.obj.queueIndex, id, VkCrashMarkerName(markers, id), static_cast<uint32_t>(data[i].stage), where);
 							++lines;
 						}
 					}
@@ -7870,16 +7889,19 @@ namespace rhi {
 			uint64_t value = 0;
 			const VkResult result = vkGetSemaphoreCounterValue(impl->device, semaphore, &value);
 			bool poisoned = false;
-			uint64_t lastSubmitted = 0;
+			uint64_t lastSubmitted = 0, lastCompleted = 0;
 			bool importedD3D12Fence = false;
 			bool notify = false;
 			{
 				const std::lock_guard lock(impl->timelinesMutex);
 				VulkanTimeline* timelineState = VkUnpinTimelineLocked(impl, handle, notify);
+				if (result == VK_SUCCESS && value != UINT64_MAX && timelineState)
+					timelineState->lastCompletedRead = (std::max)(timelineState->lastCompletedRead, value);
 				if (result == VK_SUCCESS && value == UINT64_MAX && timelineState && timelineState->lastSubmittedSignalValue != UINT64_MAX &&
 					!std::atomic_ref<bool>(timelineState->poisonReported).exchange(true)) {
 					poisoned = true;
 					lastSubmitted = timelineState->lastSubmittedSignalValue;
+					lastCompleted = timelineState->lastCompletedRead;
 					importedD3D12Fence = timelineState->importedD3D12Fence;
 				}
 			}
@@ -7891,10 +7913,11 @@ namespace rhi {
 			}
 			if (poisoned) {
 				spdlog::critical(
-					"Vulkan timeline(idx={}, gen={}) reports completed UINT64_MAX, but BasicRHI highest submitted signal is {}. Raw semaphore={}, suggesting an external signal path or semaphore object corruption.",
+					"Vulkan timeline(idx={}, gen={}) reports completed UINT64_MAX, but BasicRHI highest submitted signal is {} and the last value read before was {}. Raw semaphore={}, suggesting an external signal path or semaphore object corruption.",
 					handle.index,
 					handle.generation,
 					lastSubmitted,
+					lastCompleted,
 					reinterpret_cast<uint64_t>(semaphore));
 				spdlog::critical("Vulkan poisoned timeline kind={}", importedD3D12Fence ? "imported-d3d12-fence" : "native-vulkan");
 				// Windows sets a removed device's fences to UINT64_MAX: on an adopted device this is often the first sign of a lost

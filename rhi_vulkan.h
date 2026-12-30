@@ -628,6 +628,7 @@ namespace rhi {
 		uint64_t integrityCookie = 0x564B54494D454C4Eull;
 		bool importedD3D12Fence = false;
 		bool poisonReported = false;  // the UINT64_MAX read is logged once per timeline (a lost device reads it on every poll)
+		uint64_t lastCompletedRead = 0;  // the highest value read before the device was lost, for the loss report
 		uint32_t activeHostWaits = 0;
 	};
 
@@ -1529,6 +1530,8 @@ namespace rhi {
 		struct TapState {
 			std::atomic<bool> progressSource{ false };
 			std::atomic<uint64_t> submissions{ 0 };
+			// Per queue kind, the last progress read from a working device. A lost device's semaphores say nothing true.
+			std::array<std::atomic<uint64_t>, 3> completed{};
 		} tap;
 #endif
 		std::weak_ptr<VulkanDevice> selfWeak;
