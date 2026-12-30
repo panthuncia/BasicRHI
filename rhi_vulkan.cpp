@@ -2289,8 +2289,10 @@ namespace rhi {
 					}
 				}
 			}
-			// vkAllocateMemory's own are in the address binding events.
-			if ((allocated || freed) && memory.objectType != VK_OBJECT_TYPE_DEVICE_MEMORY)
+			// vkAllocateMemory's own are in the address binding events. Command buffers and images come by the thousand a second and
+			// would push everything else out.
+			const bool noise = memory.objectType == VK_OBJECT_TYPE_COMMAND_BUFFER || memory.objectType == VK_OBJECT_TYPE_IMAGE;
+			if ((allocated || freed) && !noise && memory.objectType != VK_OBJECT_TYPE_DEVICE_MEMORY)
 				VkNoteDriverEvent(allocated ? "driver allocates for" : "driver frees memory of", static_cast<VkObjectType>(memory.objectType), data->objectHandle,
 					memory.bytes, memory.heapIndex);
 		}
@@ -4174,6 +4176,13 @@ namespace rhi {
 			return keep;
 		}
 
+		static void VkDestroyPipelineObject(VulkanDevice* impl, VkPipeline pipeline, std::string_view name) noexcept {
+			VkNoteDriverEvent(KeepPipelines() ? "kept, not destroyed:" : "vkDestroyPipeline", VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(pipeline), 0, 0, name);
+			if (!KeepPipelines()) vkDestroyPipeline(impl->device, pipeline, nullptr);
+			NotePipelines(-1);
+			CountDriverCall(g_driverCalls.pipelinesDestroyed);
+		}
+
 		static void VkDestroyPipeline(VulkanDevice* impl, VulkanPipeline& pipeline) noexcept {
 			if (!impl || impl->device == VK_NULL_HANDLE) {
 				pipeline = {};
@@ -4181,17 +4190,51 @@ namespace rhi {
 			}
 
 			if (pipeline.pipeline != VK_NULL_HANDLE) {
-				VkNoteDriverEvent(KeepPipelines() ? "kept, not destroyed:" : "vkDestroyPipeline", VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(pipeline.pipeline), 0, 0,
-					pipeline.crashMarkerName);
-				if (!KeepPipelines()) vkDestroyPipeline(impl->device, pipeline.pipeline, nullptr);
-				NotePipelines(-1);
-				CountDriverCall(g_driverCalls.pipelinesDestroyed);
+				VkDestroyPipelineObject(impl, pipeline.pipeline, pipeline.crashMarkerName);
 			}
 			if (pipeline.layout != VK_NULL_HANDLE) {
 				vkDestroyPipelineLayout(impl->device, pipeline.layout, nullptr);
 			}
 
 			pipeline = {};
+		}
+
+		// Destroys the held pipelines whose submissions completed (VulkanHeldPipeline).
+		static void VkDestroyIdlePipelines(VulkanDevice* impl) noexcept {
+			std::vector<VulkanHeldPipeline> idle;
+			{
+				const std::scoped_lock lock(impl->timelinesMutex);
+				std::erase_if(impl->heldPipelines, [&](VulkanHeldPipeline& held) {
+					for (const TimelinePoint& point : held.after) {
+						const VulkanTimeline* timeline = VkTimelineState(impl, point.t);
+						uint64_t completed = 0;
+						if (timeline && timeline->semaphore != VK_NULL_HANDLE &&
+							(vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &completed) != VK_SUCCESS || completed < point.value)) return false;
+					}
+					idle.push_back(std::move(held));
+					return true;
+				});
+			}
+			for (const VulkanHeldPipeline& held : idle) VkDestroyPipelineObject(impl, held.pipeline, held.name);
+		}
+
+		// Destroys the pipeline once the work it may be part of is done (VulkanHeldPipeline). Without queue progress, at once.
+		static void VkHoldPipeline(VulkanDevice* impl, VulkanPipeline& pipeline) noexcept {
+			if (pipeline.pipeline != VK_NULL_HANDLE) {
+				VulkanHeldPipeline held{ pipeline.pipeline, std::string(pipeline.crashMarkerName) };
+				const std::scoped_lock lock(impl->timelinesMutex);
+				const VulkanQueueState* graphics = VkPrimaryQueueStateForKind(impl, QueueKind::Graphics);
+				for (const auto& slot : impl->queues.slots) {
+					if (!slot.alive || !slot.obj.hasProgress) continue;
+					const uint64_t submitted = slot.obj.progressSubmitted + (slot.obj.progressUnderWay ? 1 : 0);
+					held.after.push_back({ slot.obj.progress, submitted + (&slot.obj == graphics ? 1 : 0) });
+				}
+				if (!held.after.empty()) {
+					impl->heldPipelines.push_back(std::move(held));
+					pipeline.pipeline = VK_NULL_HANDLE;
+				}
+			}
+			VkDestroyPipeline(impl, pipeline);
 		}
 
 		static void VkDestroyAccelerationStructure(VulkanDevice* impl, VulkanAccelerationStructure& accelerationStructure) noexcept {
@@ -16120,9 +16163,10 @@ namespace rhi {
 			}
 
 			if (VulkanPipeline* pipeline = VkPipelineState(impl, handle)) {
-				VkDestroyPipeline(impl, *pipeline);
+				VkHoldPipeline(impl, *pipeline);
 			}
 			impl->pipelines.free(handle);
+			VkDestroyIdlePipelines(impl);
 		}
 
 		static Result d_createWorkGraph(Device* device, const WorkGraphDesc& desc, WorkGraphPtr& out) noexcept {
@@ -20118,6 +20162,10 @@ namespace rhi {
 			slot.alive = false;
 		}
 		pipelines.clear();
+		for (const VulkanHeldPipeline& held : heldPipelines) {
+			VkDestroyPipelineObject(this, held.pipeline, held.name);
+		}
+		heldPipelines.clear();
 
 		for (auto& slot : pipelineLayouts.slots) {
 			if (!slot.alive) {
