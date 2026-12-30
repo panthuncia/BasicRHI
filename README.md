@@ -162,6 +162,10 @@ Where the underlying APIs disagree, the backend reconciles it.
     `rhi::vulkan::set_pipeline_statistics_label`, else a compute shader's entry point.
   - Intel's driver reports statistics but no internal representations.
 
+## Switches
+
+[SWITCHES.md](SWITCHES.md) lists every environment variable BasicRHI reads.
+
 ## Notes
 
 `BasicRHI` exports package config files under:
