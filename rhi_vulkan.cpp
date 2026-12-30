@@ -16744,6 +16744,9 @@ namespace rhi {
 					out->dedicatedVideoMemory = VkSumHeapBudget(impl->memoryProperties, true);
 					out->dedicatedSystemMemory = 0;
 					out->sharedSystemMemory = VkSumHeapBudget(impl->memoryProperties, false);
+					out->driverVersion = impl->physicalDeviceProperties.driverVersion;
+					out->apiVersion = impl->physicalDeviceProperties.apiVersion;
+					out->timestampPeriodNs = impl->physicalDeviceProperties.limits.timestampPeriod;
 				} break;
 
 				case FeatureInfoStructType::Architecture: {

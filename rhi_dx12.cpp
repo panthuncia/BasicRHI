@@ -4020,6 +4020,10 @@ namespace rhi {
 						out->dedicatedVideoMemory = desc.DedicatedVideoMemory;
 						out->dedicatedSystemMemory = desc.DedicatedSystemMemory;
 						out->sharedSystemMemory = desc.SharedSystemMemory;
+						// IDXGIDevice is the one interface DXGI gives the driver's version for.
+						LARGE_INTEGER driver{};
+						if (SUCCEEDED(impl->adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver)))
+							out->driverVersion = static_cast<uint64_t>(driver.QuadPart);
 					}
 					else {
 						// Leave defaults if adapter unavailable.
