@@ -4186,13 +4186,6 @@ namespace rhi {
 			return keep;
 		}
 
-		static void VkDestroyPipelineObject(VulkanDevice* impl, VkPipeline pipeline, std::string_view name) noexcept {
-			VkNoteDriverEvent(KeepPipelines() ? "kept, not destroyed:" : "vkDestroyPipeline", VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(pipeline), 0, 0, name);
-			if (!KeepPipelines()) vkDestroyPipeline(impl->device, pipeline, nullptr);
-			NotePipelines(-1);
-			CountDriverCall(g_driverCalls.pipelinesDestroyed);
-		}
-
 		static void VkDestroyPipeline(VulkanDevice* impl, VulkanPipeline& pipeline) noexcept {
 			if (!impl || impl->device == VK_NULL_HANDLE) {
 				pipeline = {};
@@ -4200,51 +4193,17 @@ namespace rhi {
 			}
 
 			if (pipeline.pipeline != VK_NULL_HANDLE) {
-				VkDestroyPipelineObject(impl, pipeline.pipeline, pipeline.crashMarkerName);
+				VkNoteDriverEvent(KeepPipelines() ? "kept, not destroyed:" : "vkDestroyPipeline", VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(pipeline.pipeline), 0, 0,
+					pipeline.crashMarkerName);
+				if (!KeepPipelines()) vkDestroyPipeline(impl->device, pipeline.pipeline, nullptr);
+				NotePipelines(-1);
+				CountDriverCall(g_driverCalls.pipelinesDestroyed);
 			}
 			if (pipeline.layout != VK_NULL_HANDLE) {
 				vkDestroyPipelineLayout(impl->device, pipeline.layout, nullptr);
 			}
 
 			pipeline = {};
-		}
-
-		// Destroys the held pipelines whose submissions completed (VulkanHeldPipeline).
-		static void VkDestroyIdlePipelines(VulkanDevice* impl) noexcept {
-			std::vector<VulkanHeldPipeline> idle;
-			{
-				const std::scoped_lock lock(impl->timelinesMutex);
-				std::erase_if(impl->heldPipelines, [&](VulkanHeldPipeline& held) {
-					for (const TimelinePoint& point : held.after) {
-						const VulkanTimeline* timeline = VkTimelineState(impl, point.t);
-						uint64_t completed = 0;
-						if (timeline && timeline->semaphore != VK_NULL_HANDLE &&
-							(vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &completed) != VK_SUCCESS || completed < point.value)) return false;
-					}
-					idle.push_back(std::move(held));
-					return true;
-				});
-			}
-			for (const VulkanHeldPipeline& held : idle) VkDestroyPipelineObject(impl, held.pipeline, held.name);
-		}
-
-		// Destroys the pipeline once the work it may be part of is done (VulkanHeldPipeline). Without queue progress, at once.
-		static void VkHoldPipeline(VulkanDevice* impl, VulkanPipeline& pipeline) noexcept {
-			if (pipeline.pipeline != VK_NULL_HANDLE) {
-				VulkanHeldPipeline held{ pipeline.pipeline, std::string(pipeline.crashMarkerName) };
-				const std::scoped_lock lock(impl->timelinesMutex);
-				const VulkanQueueState* graphics = VkPrimaryQueueStateForKind(impl, QueueKind::Graphics);
-				for (const auto& slot : impl->queues.slots) {
-					if (!slot.alive || !slot.obj.hasProgress) continue;
-					const uint64_t submitted = slot.obj.progressSubmitted + (slot.obj.progressUnderWay ? 1 : 0);
-					held.after.push_back({ slot.obj.progress, submitted + (&slot.obj == graphics ? 1 : 0) });
-				}
-				if (!held.after.empty()) {
-					impl->heldPipelines.push_back(std::move(held));
-					pipeline.pipeline = VK_NULL_HANDLE;
-				}
-			}
-			VkDestroyPipeline(impl, pipeline);
 		}
 
 		static void VkDestroyAccelerationStructure(VulkanDevice* impl, VulkanAccelerationStructure& accelerationStructure) noexcept {
@@ -16173,10 +16132,9 @@ namespace rhi {
 			}
 
 			if (VulkanPipeline* pipeline = VkPipelineState(impl, handle)) {
-				VkHoldPipeline(impl, *pipeline);
+				VkDestroyPipeline(impl, *pipeline);
 			}
 			impl->pipelines.free(handle);
-			VkDestroyIdlePipelines(impl);
 		}
 
 		static Result d_createWorkGraph(Device* device, const WorkGraphDesc& desc, WorkGraphPtr& out) noexcept {
@@ -19803,6 +19761,26 @@ namespace rhi {
 			return { written, offset - range.baseOffset };
 		}
 
+		// The memory an image of this description needs. Asked without an image where the device can: NVIDIA's driver leaves GPU work
+		// behind in vkCreateImage, which it sends with a later submission. An image destroyed before then does not take that work back,
+		// and once Windows asks for memory the driver may have freed what the work writes to, which loses the device.
+		static VkResult VkImageMemoryNeeds(VulkanDevice* impl, const VkImageCreateInfo& createInfo, VkMemoryRequirements& requirements) noexcept {
+			if (impl->maintenance4Enabled) {
+				VkDeviceImageMemoryRequirements query{ VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS };
+				query.pCreateInfo = &createInfo;
+				VkMemoryRequirements2 answer{ VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+				vkGetDeviceImageMemoryRequirements(impl->device, &query, &answer);
+				requirements = answer.memoryRequirements;
+				return VK_SUCCESS;
+			}
+			VkImage image = VK_NULL_HANDLE;
+			const VkResult result = vkCreateImage(impl->device, &createInfo, nullptr, &image);
+			if (result != VK_SUCCESS) return result;
+			vkGetImageMemoryRequirements(impl->device, image, &requirements);
+			vkDestroyImage(impl->device, image, nullptr);
+			return VK_SUCCESS;
+		}
+
 		static Result VkResourceAllocationInfo(const Device* device, const ResourceDesc* resources, uint32_t resourceCount, ResourceAllocationInfo* outInfos) noexcept {
 			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
 			if (!impl || !resources || resourceCount == 0 || !outInfos) {
@@ -19859,13 +19837,9 @@ namespace rhi {
 					createInfo.usage = VkImageUsageForDesc(desc, format);
 					createInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 					createInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-					VkImage image = VK_NULL_HANDLE;
-					VkResult result = vkCreateImage(impl->device, &createInfo, nullptr, &image);
-					if (result != VK_SUCCESS) {
+					if (const VkResult result = VkImageMemoryNeeds(impl, createInfo, requirements); result != VK_SUCCESS) {
 						return ToRHI(result);
 					}
-					vkGetImageMemoryRequirements(impl->device, image, &requirements);
-					vkDestroyImage(impl->device, image, nullptr);
 					// A buffer and an image in one heap may not share a page of bufferImageGranularity bytes. Images take whole pages,
 					// so whatever a caller places next to one keeps off them.
 					const VkDeviceSize granularity = (std::max<VkDeviceSize>)(impl->physicalDeviceProperties.limits.bufferImageGranularity, 1);
@@ -20172,10 +20146,6 @@ namespace rhi {
 			slot.alive = false;
 		}
 		pipelines.clear();
-		for (const VulkanHeldPipeline& held : heldPipelines) {
-			VkDestroyPipelineObject(this, held.pipeline, held.name);
-		}
-		heldPipelines.clear();
 
 		for (auto& slot : pipelineLayouts.slots) {
 			if (!slot.alive) {
@@ -20806,6 +20776,7 @@ namespace rhi {
 		impl->partitionedAccelerationStructureFeatures.pNext = nullptr;
 #endif
 		impl->bufferDeviceAddressEnabled = e.vulkan12.bufferDeviceAddress == VK_TRUE;
+		impl->maintenance4Enabled = e.vulkan13.maintenance4 == VK_TRUE && vkGetDeviceImageMemoryRequirements;
 		impl->bufferDeviceAddressCaptureReplayEnabled = e.vulkan12.bufferDeviceAddressCaptureReplay == VK_TRUE;
 		impl->timelineSemaphoreEnabled = e.vulkan12.timelineSemaphore == VK_TRUE;
 		impl->externalMemoryWin32Enabled = e.externalMemoryWin32;
@@ -22439,6 +22410,7 @@ namespace rhi {
 			enabledVulkan13Features.shaderDemoteToHelperInvocation = VK_TRUE;
 		}
 		enabledVulkan13Features.subgroupSizeControl = supportedVulkan13Features.subgroupSizeControl;
+		enabledVulkan13Features.maintenance4 = supportedVulkan13Features.maintenance4;
 		// Pipelines made from module identifiers fail instead of compiling when the pipeline cache lacks them.
 		enabledVulkan13Features.pipelineCreationCacheControl = supportedVulkan13Features.pipelineCreationCacheControl;
 		if (supportedVulkan12Features.timelineSemaphore == VK_TRUE) {
@@ -23386,6 +23358,9 @@ namespace rhi {
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
 						e.vulkan13.dynamicRendering |= reinterpret_cast<const VkPhysicalDeviceDynamicRenderingFeatures*>(node)->dynamicRendering;
 						break;
+					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES:
+						e.vulkan13.maintenance4 |= reinterpret_cast<const VkPhysicalDeviceMaintenance4Features*>(node)->maintenance4;
+						break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES:
 						e.vulkan13.pipelineCreationCacheControl |= reinterpret_cast<const VkPhysicalDevicePipelineCreationCacheControlFeatures*>(node)->pipelineCreationCacheControl;
 						break;
@@ -24072,14 +24047,11 @@ namespace rhi {
 			createInfo.usage = query.usage;
 			createInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			createInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-			VkImage image = VK_NULL_HANDLE;
-			if (vkCreateImage(impl->device, &createInfo, nullptr, &image) == VK_SUCCESS) {
-				VkMemoryRequirements requirements{};
-				vkGetImageMemoryRequirements(impl->device, image, &requirements);
+			VkMemoryRequirements requirements{};
+			if (VkImageMemoryNeeds(impl, createInfo, requirements) == VK_SUCCESS) {
 				support.allocationSize = requirements.size;
 				support.alignment = requirements.alignment;
 				support.memoryTypeBits = requirements.memoryTypeBits;
-				vkDestroyImage(impl->device, image, nullptr);
 			}
 #else
 			(void)device; (void)desc; (void)handleType;
