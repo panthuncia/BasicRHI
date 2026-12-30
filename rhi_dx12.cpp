@@ -8168,6 +8168,26 @@ namespace rhi {
 				spdlog::default_logger()->flush();
 			}
 
+			// The progress fence goes first: whoever sees one of the caller's signals then sees the queue's progress too.
+			if (qs->hasProgress) {
+				if (auto* progress = dev->timelines.get(qs->progress)) {
+					const uint64_t value = qs->progressSubmitted + 1;
+					if (SUCCEEDED(qs->pNativeQueue->Signal(progress->fence.Get(), value))) {
+						qs->progressSubmitted = value;
+						progress->RaiseSubmittedSignal(value);
+						if (Dx12ListLifetimeMode() > 0) {
+							for (auto& L : lists) {
+								auto* listState = dx12_detail::CL(&L);
+								listState->lastSubmitFence = progress->fence.Get();
+								listState->lastSubmitValue = value;
+								listState->lastSubmitQueueKind = static_cast<int>(q->GetKind());
+								++listState->submitCount;
+							}
+						}
+					}
+				}
+			}
+
 			// Post-signals
 			for (auto& sgn : s.signals) {
 				auto* TL = dev->timelines.get(sgn.t); if (!TL) {
@@ -8205,34 +8225,7 @@ namespace rhi {
 					named = { first.data(), count };
 				}
 				qs->submitLog->Note("submit", static_cast<uint32_t>(lists.size), std::span<const TimelinePoint>(s.waits.data, s.waits.size),
-					std::span<const TimelinePoint>(s.signals.data, s.signals.size), named, qs->hasProgress ? qs->progressSubmitted + 1 : 0);
-			}
-			if (qs->hasProgress) {
-				if (auto* progress = dev->timelines.get(qs->progress)) {
-					const uint64_t value = qs->progressSubmitted + 1;
-					if (SUCCEEDED(qs->pNativeQueue->Signal(progress->fence.Get(), value))) {
-						qs->progressSubmitted = value;
-						progress->RaiseSubmittedSignal(value);
-						if (Dx12ListLifetimeMode() > 0) {
-							// The submission's first signal: the GPU signals it once the lists are done, before the later ones.
-							// A caller that waits on it may reuse the lists before the queue's progress fence follows.
-							ID3D12Fence* doneFence = progress->fence.Get();
-							uint64_t doneValue = value;
-							if (s.signals.size)
-								if (auto* first = dev->timelines.get(s.signals.data[0].t); first && first->fence) {
-									doneFence = first->fence.Get();
-									doneValue = s.signals.data[0].value;
-								}
-							for (auto& L : lists) {
-								auto* listState = dx12_detail::CL(&L);
-								listState->lastSubmitFence = doneFence;
-								listState->lastSubmitValue = doneValue;
-								listState->lastSubmitQueueKind = static_cast<int>(q->GetKind());
-								++listState->submitCount;
-							}
-						}
-					}
-				}
+					std::span<const TimelinePoint>(s.signals.data, s.signals.size), named, qs->hasProgress ? qs->progressSubmitted : 0);
 			}
 			return Result::Ok;
 		}
