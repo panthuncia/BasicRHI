@@ -23646,6 +23646,17 @@ namespace rhi {
 			return VkDescriptorSetsModel(impl) && impl->descriptorSets.boundUniforms;
 		}
 
+		bool SupportsMutableDescriptors(Device device) noexcept {
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return false;
+			const VkPhysicalDevice physicalDevice = static_cast<const VulkanDevice*>(device.impl)->physicalDevice;
+			// A structure of an extension the device lacks must not be chained into the query.
+			if (!VkHasDeviceExtension(physicalDevice, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)) return false;
+			VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutableDescriptors{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT };
+			VkPhysicalDeviceFeatures2 features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mutableDescriptors };
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
+			return mutableDescriptors.mutableDescriptorType == VK_TRUE;
+		}
+
 		uint32_t QueryMemoryHeapBudgets(Device device, MemoryHeapBudget* out, uint32_t capacity) noexcept {
 			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return 0;
 			const auto* impl = static_cast<const VulkanDevice*>(device.impl);
