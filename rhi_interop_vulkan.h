@@ -241,6 +241,14 @@ namespace rhi::vulkan {
     // buffers from the heap. False for a device of another backend.
     bool BoundUniformBuffers(rhi::Device device) noexcept;
 
+    // Whether the device's GPU has VK_EXT_mutable_descriptor_type and its feature, which libraries that make their own layouts can
+    // need. False for a device of another backend.
+    bool SupportsMutableDescriptors(rhi::Device device) noexcept;
+
+    // Whether the device has too few graphics queues for a feature (an sl::Feature) of DeviceCreateInfo::streamlineHost. The
+    // feature's queues do not exist then, so the host must not use it. False for a device of another backend.
+    bool StreamlineLacksQueues(rhi::Device device, uint32_t feature) noexcept;
+
     /// One memory heap's budget and usage (VK_EXT_memory_budget).
     struct MemoryHeapBudget {
         uint32_t heapIndex = 0;

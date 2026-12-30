@@ -542,6 +542,8 @@ namespace rhi {
 		static bool g_vkSlHostOwned = false;
 		// The union of the host's features' requirements, which g_vkSlDlssRequirements points into.
 		static std::vector<const char*> g_vkSlUnionInstanceExtensions, g_vkSlUnionDeviceExtensions, g_vkSlUnionFeatures12, g_vkSlUnionFeatures13;
+		// The host's features that the last device made has too few graphics queues for.
+		static std::vector<uint32_t> g_vkSlFeaturesLackingQueues;
 
 		static void VkClearStreamlineVulkanProxies() noexcept {
 			g_vkSlGetDeviceProcAddr = nullptr;
@@ -627,10 +629,12 @@ namespace rhi {
 		 * @brief Combines the host's features' requirements into g_vkSlDlssRequirements (the one requirements record the device creation
 		 * reads): every extension and feature name once, and the largest queue count of each kind, since Streamline takes one queue of
 		 * each kind (slSetVulkanInfo). A feature whose extensions physicalDevice lacks is left out: Streamline's plugins ask for
-		 * extensions when any GPU in the system has them. slSetVulkanInfo leaves the same plugins unloaded. A null physicalDevice takes
-		 * every feature.
+		 * extensions when any GPU in the system has them. slSetVulkanInfo leaves the same plugins unloaded. A feature that asks for more
+		 * than spareGraphicsQueues is left out too, but its plugin still loads: the host must not use it (StreamlineLacksQueues). A null
+		 * physicalDevice takes every feature.
 		 */
-		static void VkMergeHostRequirements(const DeviceCreateInfo::StreamlineHost& host, VkPhysicalDevice physicalDevice) noexcept {
+		static void VkMergeHostRequirements(const DeviceCreateInfo::StreamlineHost& host, VkPhysicalDevice physicalDevice, uint32_t spareGraphicsQueues) noexcept {
+			g_vkSlFeaturesLackingQueues.clear();
 			g_vkSlUnionInstanceExtensions.clear();
 			g_vkSlUnionDeviceExtensions.clear();
 			g_vkSlUnionFeatures12.clear();
@@ -660,6 +664,12 @@ namespace rhi {
 							missing = requirements.vkDeviceExtensions[i];
 					if (missing) {
 						spdlog::info("CreateVulkanDevice: Streamline feature {} is left out: the device has no {}.", host.features[f], missing);
+						continue;
+					}
+					if (requirements.vkNumGraphicsQueuesRequired > spareGraphicsQueues) {
+						spdlog::info("CreateVulkanDevice: Streamline feature {} is left out: it needs {} graphics queues of its own, and {} are spare.",
+							host.features[f], requirements.vkNumGraphicsQueuesRequired, spareGraphicsQueues);
+						g_vkSlFeaturesLackingQueues.push_back(host.features[f]);
 						continue;
 					}
 				}
@@ -712,7 +722,7 @@ namespace rhi {
 			g_vkSlHostOwned = true;
 			if (host.pluginDirectory)
 				VkResolveStreamlineCommonHooks(host.pluginDirectory);
-			VkMergeHostRequirements(host, VK_NULL_HANDLE);
+			VkMergeHostRequirements(host, VK_NULL_HANDLE, 0);
 			return true;
 		}
 
@@ -22050,10 +22060,6 @@ namespace rhi {
 				(family.queueFlags & VK_QUEUE_TRANSFER_BIT) ? ", transfer" : "",
 				static_cast<uint32_t>(family.queueFlags));
 		}
-#if BASICRHI_ENABLE_STREAMLINE
-		if (streamlineInitialized && ci.streamlineHost)
-			VkMergeHostRequirements(*ci.streamlineHost, physicalDevice);
-#endif
 		// BASICRHI_VK_SPARE_COPY_QUEUE tests the kept copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue) on any device.
 		// 1: queue 0 of a larger transfer family is kept too. compute: the device is taken to have no transfer-only family. compute1:
 		// and one queue in each of the graphics and compute families. single: the device is taken to have one queue in all.
@@ -22092,6 +22098,15 @@ namespace rhi {
 				++rhiPrimaryQueueCounts[familyIndex];
 			}
 		}
+
+#if BASICRHI_ENABLE_STREAMLINE
+		if (streamlineInitialized && ci.streamlineHost) {
+			const uint32_t graphicsFamily = selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Graphics)];
+			const uint32_t graphicsQueues = queueFamilyProperties[graphicsFamily].queueCount;
+			VkMergeHostRequirements(*ci.streamlineHost, physicalDevice,
+				graphicsQueues - (std::min)(graphicsQueues, (std::max)(1u, rhiPrimaryQueueCounts[graphicsFamily])));
+		}
+#endif
 
 		// Native optical flow for DLSS-G (Streamline's manual hooking guide, 5.2.1): the first queue of the first optical flow
 		// family, which must be none of BasicRHI's own families. Without it DLSS-G runs its optical flow through CUDA interop.
@@ -23692,6 +23707,26 @@ namespace rhi {
 			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return false;
 			const auto* impl = static_cast<const VulkanDevice*>(device.impl);
 			return VkDescriptorSetsModel(impl) && impl->descriptorSets.boundUniforms;
+		}
+
+		bool SupportsMutableDescriptors(Device device) noexcept {
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return false;
+			const VkPhysicalDevice physicalDevice = static_cast<const VulkanDevice*>(device.impl)->physicalDevice;
+			// A structure of an extension the device lacks must not be chained into the query.
+			if (!VkHasDeviceExtension(physicalDevice, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)) return false;
+			VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutableDescriptors{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT };
+			VkPhysicalDeviceFeatures2 features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mutableDescriptors };
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
+			return mutableDescriptors.mutableDescriptorType == VK_TRUE;
+		}
+
+		bool StreamlineLacksQueues([[maybe_unused]] Device device, [[maybe_unused]] uint32_t feature) noexcept {
+#if BASICRHI_ENABLE_STREAMLINE
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return false;
+			return std::find(g_vkSlFeaturesLackingQueues.begin(), g_vkSlFeaturesLackingQueues.end(), feature) != g_vkSlFeaturesLackingQueues.end();
+#else
+			return false;
+#endif
 		}
 
 		uint32_t QueryMemoryHeapBudgets(Device device, MemoryHeapBudget* out, uint32_t capacity) noexcept {
