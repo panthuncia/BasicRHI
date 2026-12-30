@@ -1079,6 +1079,7 @@ namespace rhi {
 		bool presentWaitEnabled = false;              // VK_KHR_present_wait
 		bool hdrMetadataEnabled = false;              // VK_EXT_hdr_metadata
 		bool bufferDeviceAddressEnabled = false;
+		bool maintenance4Enabled = false;  // vkGetDeviceImageMemoryRequirements may be called
 		bool bufferDeviceAddressCaptureReplayEnabled = false;
 		bool timelineSemaphoreEnabled = false;
 		bool externalMemoryWin32Enabled = false;

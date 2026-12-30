@@ -19793,6 +19793,26 @@ namespace rhi {
 			return { written, offset - range.baseOffset };
 		}
 
+		// The memory an image of this description needs. Asked without an image where the device can: NVIDIA's driver leaves GPU work
+		// behind in vkCreateImage, which it sends with a later submission. An image destroyed before then does not take that work back,
+		// and once Windows asks for memory the driver may have freed what the work writes to, which loses the device.
+		static VkResult VkImageMemoryNeeds(VulkanDevice* impl, const VkImageCreateInfo& createInfo, VkMemoryRequirements& requirements) noexcept {
+			if (impl->maintenance4Enabled) {
+				VkDeviceImageMemoryRequirements query{ VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS };
+				query.pCreateInfo = &createInfo;
+				VkMemoryRequirements2 answer{ VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+				vkGetDeviceImageMemoryRequirements(impl->device, &query, &answer);
+				requirements = answer.memoryRequirements;
+				return VK_SUCCESS;
+			}
+			VkImage image = VK_NULL_HANDLE;
+			const VkResult result = vkCreateImage(impl->device, &createInfo, nullptr, &image);
+			if (result != VK_SUCCESS) return result;
+			vkGetImageMemoryRequirements(impl->device, image, &requirements);
+			vkDestroyImage(impl->device, image, nullptr);
+			return VK_SUCCESS;
+		}
+
 		static Result VkResourceAllocationInfo(const Device* device, const ResourceDesc* resources, uint32_t resourceCount, ResourceAllocationInfo* outInfos) noexcept {
 			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
 			if (!impl || !resources || resourceCount == 0 || !outInfos) {
@@ -19849,13 +19869,9 @@ namespace rhi {
 					createInfo.usage = VkImageUsageForDesc(desc, format);
 					createInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 					createInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-					VkImage image = VK_NULL_HANDLE;
-					VkResult result = vkCreateImage(impl->device, &createInfo, nullptr, &image);
-					if (result != VK_SUCCESS) {
+					if (const VkResult result = VkImageMemoryNeeds(impl, createInfo, requirements); result != VK_SUCCESS) {
 						return ToRHI(result);
 					}
-					vkGetImageMemoryRequirements(impl->device, image, &requirements);
-					vkDestroyImage(impl->device, image, nullptr);
 					// A buffer and an image in one heap may not share a page of bufferImageGranularity bytes. Images take whole pages,
 					// so whatever a caller places next to one keeps off them.
 					const VkDeviceSize granularity = (std::max<VkDeviceSize>)(impl->physicalDeviceProperties.limits.bufferImageGranularity, 1);
@@ -20796,6 +20812,7 @@ namespace rhi {
 		impl->partitionedAccelerationStructureFeatures.pNext = nullptr;
 #endif
 		impl->bufferDeviceAddressEnabled = e.vulkan12.bufferDeviceAddress == VK_TRUE;
+		impl->maintenance4Enabled = e.vulkan13.maintenance4 == VK_TRUE && vkGetDeviceImageMemoryRequirements;
 		impl->bufferDeviceAddressCaptureReplayEnabled = e.vulkan12.bufferDeviceAddressCaptureReplay == VK_TRUE;
 		impl->timelineSemaphoreEnabled = e.vulkan12.timelineSemaphore == VK_TRUE;
 		impl->externalMemoryWin32Enabled = e.externalMemoryWin32;
@@ -22424,6 +22441,7 @@ namespace rhi {
 			enabledVulkan13Features.shaderDemoteToHelperInvocation = VK_TRUE;
 		}
 		enabledVulkan13Features.subgroupSizeControl = supportedVulkan13Features.subgroupSizeControl;
+		enabledVulkan13Features.maintenance4 = supportedVulkan13Features.maintenance4;
 		// Pipelines made from module identifiers fail instead of compiling when the pipeline cache lacks them.
 		enabledVulkan13Features.pipelineCreationCacheControl = supportedVulkan13Features.pipelineCreationCacheControl;
 		if (supportedVulkan12Features.timelineSemaphore == VK_TRUE) {
@@ -23371,6 +23389,9 @@ namespace rhi {
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
 						e.vulkan13.dynamicRendering |= reinterpret_cast<const VkPhysicalDeviceDynamicRenderingFeatures*>(node)->dynamicRendering;
 						break;
+					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES:
+						e.vulkan13.maintenance4 |= reinterpret_cast<const VkPhysicalDeviceMaintenance4Features*>(node)->maintenance4;
+						break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES:
 						e.vulkan13.pipelineCreationCacheControl |= reinterpret_cast<const VkPhysicalDevicePipelineCreationCacheControlFeatures*>(node)->pipelineCreationCacheControl;
 						break;
@@ -24037,14 +24058,11 @@ namespace rhi {
 			createInfo.usage = query.usage;
 			createInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			createInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-			VkImage image = VK_NULL_HANDLE;
-			if (vkCreateImage(impl->device, &createInfo, nullptr, &image) == VK_SUCCESS) {
-				VkMemoryRequirements requirements{};
-				vkGetImageMemoryRequirements(impl->device, image, &requirements);
+			VkMemoryRequirements requirements{};
+			if (VkImageMemoryNeeds(impl, createInfo, requirements) == VK_SUCCESS) {
 				support.allocationSize = requirements.size;
 				support.alignment = requirements.alignment;
 				support.memoryTypeBits = requirements.memoryTypeBits;
-				vkDestroyImage(impl->device, image, nullptr);
 			}
 #else
 			(void)device; (void)desc; (void)handleType;
