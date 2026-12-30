@@ -4176,16 +4176,6 @@ namespace rhi {
 			}
 		}
 
-		// BASICRHI_VK_KEEP_PIPELINES=1: a destroyed pipeline's VkPipeline stays until the process ends, to tell whether a fault
-		// comes from memory the driver frees with it. The memory is never given back.
-		static bool KeepPipelines() noexcept {
-			static const bool keep = [] {
-				char value[8]{};
-				return GetEnvironmentVariableA("BASICRHI_VK_KEEP_PIPELINES", value, sizeof(value)) > 0 && value[0] == '1';
-			}();
-			return keep;
-		}
-
 		static void VkDestroyPipeline(VulkanDevice* impl, VulkanPipeline& pipeline) noexcept {
 			if (!impl || impl->device == VK_NULL_HANDLE) {
 				pipeline = {};
@@ -4193,9 +4183,9 @@ namespace rhi {
 			}
 
 			if (pipeline.pipeline != VK_NULL_HANDLE) {
-				VkNoteDriverEvent(KeepPipelines() ? "kept, not destroyed:" : "vkDestroyPipeline", VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(pipeline.pipeline), 0, 0,
+				VkNoteDriverEvent("vkDestroyPipeline", VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(pipeline.pipeline), 0, 0,
 					pipeline.crashMarkerName);
-				if (!KeepPipelines()) vkDestroyPipeline(impl->device, pipeline.pipeline, nullptr);
+				vkDestroyPipeline(impl->device, pipeline.pipeline, nullptr);
 				NotePipelines(-1);
 				CountDriverCall(g_driverCalls.pipelinesDestroyed);
 			}

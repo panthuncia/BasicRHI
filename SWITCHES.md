@@ -37,7 +37,6 @@ its own process does it before it creates a device. None is needed in normal use
 | `BASICRHI_VK_DUMP_ISA` | `<dir>`: each Vulkan pipeline's executable statistics and ISA, where the driver gives them (VK_KHR_pipeline_executable_properties), written there |
 | `BASICRHI_VK_DUMP_LOWERED` | `<dir>`: each shader module the binding model lowers, written there, so a GPU fault's shader hash can be matched to its shader |
 | `BASICRHI_VK_FRAGMENT_HEAP_STORAGE_USE` | 1\|0: forces on or off the dead storage buffer read the lowering gives fragment modules on AMD's proprietary driver, whose pipeline creation fails without it |
-| `BASICRHI_VK_KEEP_PIPELINES` | 1: a destroyed pipeline's VkPipeline is kept until the process ends, to tell whether a GPU fault comes from memory the driver frees with it; memory grows as pipelines are replaced |
 | `BASICRHI_VK_LATE_ACQUIRE` | 0, Vulkan: without v-sync the next swap chain image is acquired right after a present, when the display can still hold them all, not just before a frame is copied into it |
 | `BASICRHI_VK_LIMITS` | base: every device limit the binding model evaluation reads is clamped to the Vulkan base-spec minimum, to try a smaller device's capacities |
 | `BASICRHI_VK_MAX_DESCRIPTORS` | `<n>`: every device descriptor count is clamped to n, to try a smaller device's capacities |
