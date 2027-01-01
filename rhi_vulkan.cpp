@@ -22802,13 +22802,70 @@ namespace rhi {
 				enabledShaderModuleIdentifierFeatures.shaderModuleIdentifier = VK_TRUE;
 			}
 		}
+		// What machine-learning upscalers and frame generation a host runs on this device compute with (FidelityFX's FSR 4, as AMD's
+		// own sample makes its device): small integers and floats in shaders and buffers, and cooperative matrices.
+		VkPhysicalDeviceVulkan11Features enabledVulkan11Features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+		{
+			VkPhysicalDeviceVulkan11Features supported{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+			VkPhysicalDeviceFeatures2 query{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+			query.pNext = &supported;
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+			enabledVulkan11Features.storageBuffer16BitAccess = supported.storageBuffer16BitAccess;
+			enabledVulkan11Features.uniformAndStorageBuffer16BitAccess = supported.uniformAndStorageBuffer16BitAccess;
+			enabledVulkan11Features.variablePointersStorageBuffer = supported.variablePointersStorageBuffer;
+			enabledVulkan11Features.variablePointers = supported.variablePointers;
+		}
+		enabledVulkan12Features.shaderInt8 = supportedVulkan12Features.shaderInt8;
+		enabledVulkan12Features.storageBuffer8BitAccess = supportedVulkan12Features.storageBuffer8BitAccess;
+		enabledVulkan12Features.uniformAndStorageBuffer8BitAccess = supportedVulkan12Features.uniformAndStorageBuffer8BitAccess;
+		enabledVulkan12Features.vulkanMemoryModel = supportedVulkan12Features.vulkanMemoryModel;
+		enabledVulkan12Features.vulkanMemoryModelDeviceScope = supportedVulkan12Features.vulkanMemoryModelDeviceScope;
+		enabledVulkan13Features.computeFullSubgroups = supportedVulkan13Features.computeFullSubgroups;
+		enabledVulkan13Features.shaderIntegerDotProduct = supportedVulkan13Features.shaderIntegerDotProduct;
+		VkPhysicalDeviceCooperativeMatrixFeaturesKHR enabledCooperativeMatrixFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+		if (enabledVulkan12Features.vulkanMemoryModel == VK_TRUE && VkHasDeviceExtension(physicalDevice, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+			VkPhysicalDeviceCooperativeMatrixFeaturesKHR supported{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+			VkPhysicalDeviceFeatures2 query{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+			query.pNext = &supported;
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+			if (supported.cooperativeMatrix == VK_TRUE) {
+				appendUniqueName(enabledDeviceExtensions, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+				enabledCooperativeMatrixFeatures.cooperativeMatrix = VK_TRUE;
+			}
+		}
+#if defined(VK_EXT_shader_float8)
+		VkPhysicalDeviceShaderFloat8FeaturesEXT enabledShaderFloat8Features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT };
+		if (VkHasDeviceExtension(physicalDevice, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+			VkPhysicalDeviceShaderFloat8FeaturesEXT supported{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT };
+			VkPhysicalDeviceFeatures2 query{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+			query.pNext = &supported;
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+			if (supported.shaderFloat8 == VK_TRUE) {
+				appendUniqueName(enabledDeviceExtensions, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+				enabledShaderFloat8Features.shaderFloat8 = VK_TRUE;
+				enabledShaderFloat8Features.shaderFloat8CooperativeMatrix =
+					enabledCooperativeMatrixFeatures.cooperativeMatrix == VK_TRUE ? supported.shaderFloat8CooperativeMatrix : VK_FALSE;
+			}
+		}
+#endif
 
 		VkDeviceCreateInfo deviceCreateInfo{};
 		deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 		deviceCreateInfo.queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size());
 		deviceCreateInfo.pQueueCreateInfos = queueCreateInfos.data();
 		deviceCreateInfo.pEnabledFeatures = &supportedFeatures;
-		deviceCreateInfo.pNext = &enabledVulkan12Features;
+		enabledVulkan11Features.pNext = &enabledVulkan12Features;
+		deviceCreateInfo.pNext = &enabledVulkan11Features;
+		if (enabledCooperativeMatrixFeatures.cooperativeMatrix == VK_TRUE) {
+			enabledCooperativeMatrixFeatures.pNext = const_cast<void*>(deviceCreateInfo.pNext);
+			deviceCreateInfo.pNext = &enabledCooperativeMatrixFeatures;
+		}
+#if defined(VK_EXT_shader_float8)
+		if (enabledShaderFloat8Features.shaderFloat8 == VK_TRUE) {
+			enabledShaderFloat8Features.pNext = const_cast<void*>(deviceCreateInfo.pNext);
+			deviceCreateInfo.pNext = &enabledShaderFloat8Features;
+		}
+#endif
 		if (enabledPipelineBinaryFeatures.pipelineBinaries == VK_TRUE) {
 			enabledMaintenance5Features.pNext = const_cast<void*>(deviceCreateInfo.pNext);
 			enabledPipelineBinaryFeatures.pNext = &enabledMaintenance5Features;
