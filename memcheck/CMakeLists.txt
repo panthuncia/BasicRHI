@@ -27,3 +27,7 @@ target_include_directories(BasicRHIMemCheck PUBLIC "${CMAKE_CURRENT_LIST_DIR}" P
 target_link_libraries(BasicRHIMemCheck PUBLIC BasicRHI PRIVATE ${BASICRHI_SPDLOG_TARGET} fmt::fmt)
 target_compile_features(BasicRHIMemCheck PRIVATE cxx_std_23)
 target_compile_options(BasicRHIMemCheck PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+if(MSVC)
+    # Its CPU checks look at every write of every list. In a build with /Od a checked frame takes over 15 seconds.
+    target_compile_options(BasicRHIMemCheck PRIVATE $<$<CONFIG:Release>:/O2>)
+endif()

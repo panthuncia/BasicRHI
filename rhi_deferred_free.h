@@ -2,6 +2,7 @@
 // The deferred driver free queue behind Device::SetDeferredFrees, shared by the backends. A backend pushes an entry where it
 // would free driver memory, and frees it through its own function when the client asks (FreeOne / FreeAll).
 #include "rhi.h"
+#include "rhi_freed_memory.h"
 
 #include <chrono>
 #include <cstring>
@@ -67,6 +68,7 @@ namespace rhi::detail {
 			count.store(static_cast<uint32_t>(entries.size()), std::memory_order_relaxed);
 			queuedBytes[group].fetch_add(bytes, std::memory_order_relaxed);
 			queued.fetch_add(1, std::memory_order_relaxed);
+			NoteFreedMemory(bytes);
 			return true;
 		}
 

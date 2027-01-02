@@ -41,6 +41,10 @@ namespace rhi::vulkan {
 
     bool BoundUniformBuffers(rhi::Device) noexcept { return false; }
 
+    bool SupportsMutableDescriptors(rhi::Device) noexcept { return false; }
+
+    bool StreamlineLacksQueues(rhi::Device, uint32_t) noexcept { return false; }
+
     DriverCallCounts GetDriverCallCounts() noexcept { return {}; }
 }
 #endif

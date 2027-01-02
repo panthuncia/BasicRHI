@@ -400,6 +400,84 @@ namespace {
 		return rhi::Result::Ok;
 	}
 
+	// Work submitted before the signals it waits for: two graphics batches wait, the first for the uploader's copy and a CPU
+	// signal, and the uploader's batch comes after them. On a device with one queue BasicRHI has to hold them back.
+	rhi::Result ValidateWaitBeforeSignal(rhi::Device& device, rhi::Queue graphicsQueue) {
+		constexpr uint64_t kBytes = 256;
+		constexpr uint32_t kRounds = 64;
+		using rhi::Result;
+		rhi::Queue uploader;
+		if (Check(device.CreateQueue(rhi::QueueKind::Copy, "VulkanSmokeOrderUploader", uploader), "CreateQueue order") != Result::Ok || !uploader) return Result::InvalidArgument;
+		rhi::ResourcePtr buffers[4];
+		const rhi::HeapType heaps[4] = { rhi::HeapType::Upload, rhi::HeapType::DeviceLocal, rhi::HeapType::DeviceLocal, rhi::HeapType::Readback };
+		for (uint32_t i = 0; i < 4; ++i) {
+			auto desc = rhi::helpers::ResourceDesc::Buffer(rhi::ContentLifetime::Transient, kBytes, heaps[i], {}, "VulkanSmokeOrder");
+			desc.queueSharing = rhi::QueueSharing::Concurrent;
+			if (Check(device.CreateCommittedResource(desc, buffers[i]), "CreateCommittedResource order") != Result::Ok) return Result::InvalidArgument;
+		}
+		rhi::TimelinePtr uploads, cpu, frames;
+		if (Check(device.CreateTimeline(uploads, 0, "VulkanSmokeOrderUploads"), "CreateTimeline") != Result::Ok ||
+			Check(device.CreateTimeline(cpu, 0, "VulkanSmokeOrderCpu"), "CreateTimeline") != Result::Ok ||
+			Check(device.CreateTimeline(frames, 0, "VulkanSmokeOrderFrames"), "CreateTimeline") != Result::Ok) return Result::InvalidArgument;
+		rhi::CommandAllocatorPtr allocators[3];
+		rhi::CommandListPtr lists[3];
+		for (uint32_t i = 0; i < 3; ++i) {
+			const bool copy = i == 2;
+			if (Check(copy ? device.CreateCommandAllocator(uploader, allocators[i]) : device.CreateCommandAllocator(rhi::QueueKind::Graphics, allocators[i]), "CreateCommandAllocator order") != Result::Ok) return Result::InvalidArgument;
+			if (Check(device.CreateCommandList(copy ? rhi::QueueKind::Copy : rhi::QueueKind::Graphics, allocators[i].Get(), lists[i]), "CreateCommandList order") != Result::Ok) return Result::InvalidArgument;
+		}
+		const auto copyTo = [&](rhi::CommandListPtr& list, uint32_t to, uint32_t from) {
+			list->CopyBufferRegion(buffers[to]->GetHandle(), 0, buffers[from]->GetHandle(), 0, kBytes);
+			list->End();
+		};
+		for (uint32_t round = 1; round <= kRounds; ++round) {
+			if (round > 1)
+				for (uint32_t i = 0; i < 3; ++i) {
+					allocators[i]->Recycle();
+					lists[i]->Recycle(allocators[i].Get());
+				}
+			void* mapped = nullptr;
+			buffers[0]->Map(&mapped, 0, kBytes);
+			if (!mapped) return Result::InvalidArgument;
+			std::memset(mapped, static_cast<int>(round), kBytes);
+			buffers[0]->Unmap(0, kBytes);
+			copyTo(lists[2], 1, 0);
+			copyTo(lists[0], 2, 1);
+			copyTo(lists[1], 3, 2);
+			const rhi::TimelinePoint needs[] = { { uploads->GetHandle(), round }, { cpu->GetHandle(), round } };
+			const rhi::TimelinePoint mid{ frames->GetHandle(), 2 * round - 1 }, end{ frames->GetHandle(), 2 * round };
+			const rhi::CommandList first[] = { lists[0].Get() }, second[] = { lists[1].Get() }, upload[] = { lists[2].Get() };
+			if (Check(graphicsQueue.Submit(first, { .waits = { needs, 2 }, .signals = { &mid, 1 } }), "Submit order first") != Result::Ok ||
+				Check(graphicsQueue.Submit(second, { .waits = { &mid, 1 }, .signals = { &end, 1 } }), "Submit order second") != Result::Ok) return Result::InvalidArgument;
+			// The CPU signal comes last in every other round, and from another thread in every fourth.
+			const auto signalCpu = [&] {
+				if (round % 4 == 0) std::thread([&] { (void)cpu->HostSignal(round); }).join();
+				else (void)cpu->HostSignal(round);
+			};
+			if (round % 2) signalCpu();
+			if (Check(uploader.Submit(upload, { .signals = { &needs[0], 1 } }), "Submit order upload") != Result::Ok) return Result::InvalidArgument;
+			if (round % 2 == 0) signalCpu();
+			if (Check(frames->HostWait(2 * round, 5'000), "HostWait order") != Result::Ok) return Result::InvalidArgument;
+			if (Check(device.WaitIdle(), "WaitIdle order") != Result::Ok) return Result::InvalidArgument;
+			void* read = nullptr;
+			buffers[3]->Map(&read, 0, kBytes);
+			const bool match = read && static_cast<const uint8_t*>(read)[0] == round && static_cast<const uint8_t*>(read)[kBytes - 1] == round;
+			buffers[3]->Unmap(0, 0);
+			if (!match) {
+				std::fprintf(stderr, "Wait before signal: readback mismatch in round %u\n", round);
+				return Result::InvalidArgument;
+			}
+		}
+		for (uint32_t i = 0; i < 3; ++i) {
+			lists[i].Reset();
+			allocators[i].Reset();
+		}
+		device.DestroyQueue(uploader.GetQueueHandle());
+		std::printf("Wait before signal: ok\n");
+		std::fflush(stdout);
+		return Result::Ok;
+	}
+
 	// Cross-queue ownership: a device-local buffer is written on the copy
 	// queue and read back on the graphics queue, ordered by a timeline. With
 	// QueueSharing::Concurrent the ownership barriers collapse; with Exclusive
@@ -3319,7 +3397,7 @@ int main() {
 	const std::string requestedBinding = ReadEnvironment("BASICRHI_VK_BINDING", bindingRequested);
 	const char* requestedLabel = bindingRequested ? requestedBinding.c_str() : "<unset>";
 
-	// BASICRHI_VK_SPARE_COPY_QUEUE=1|compute|compute1 (CTest variants): the device keeps a copy queue for CreateQueue(Copy).
+	// BASICRHI_VK_SPARE_COPY_QUEUE=1|compute|compute1|single (CTest variants): the device keeps a copy queue for CreateQueue(Copy).
 	bool keepCopyQueue = false;
 	(void)ReadEnvironment("BASICRHI_VK_SPARE_COPY_QUEUE", keepCopyQueue);
 	createInfo.vulkanSpareSingleCopyQueue = keepCopyQueue;
@@ -3371,6 +3449,9 @@ int main() {
 		return 1;
 	}
 	if (keepCopyQueue && ValidateKeptCopyQueue(device.Get()) != rhi::Result::Ok) {
+		return 1;
+	}
+	if (keepCopyQueue && ValidateWaitBeforeSignal(device.Get(), graphicsQueue) != rhi::Result::Ok) {
 		return 1;
 	}
 	if (ValidateCrossQueueOwnership(device.Get(), graphicsQueue, rhi::QueueSharing::Concurrent, "concurrent") != rhi::Result::Ok) {

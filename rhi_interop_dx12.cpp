@@ -460,8 +460,9 @@ namespace rhi {
         auto* impl = static_cast<VulkanDevice*>(device.impl);
         if (!impl) return false;
         VulkanDescriptorHeap* heap = impl->descriptorHeaps.get(slot.heap);
-        if (!heap || slot.index >= heap->imageViewSlots.size()) return false;
-        const VulkanImageViewSlot& rec = heap->imageViewSlots[slot.index];
+        const VulkanImageViewSlot* read = heap ? heap->imageViewSlots.Read(slot.index) : nullptr;
+        if (!read) return false;
+        const VulkanImageViewSlot& rec = *read;
         if (rec.kind != VulkanImageViewSlot::Kind::ImageView && rec.kind != VulkanImageViewSlot::Kind::BufferView) return false;
 
         auto* out = reinterpret_cast<VulkanDescriptorSlotInfo*>(outStruct);

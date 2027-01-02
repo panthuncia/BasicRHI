@@ -25,6 +25,7 @@
 #include "rhi.h"
 #include "rhi_allocator.h"
 #include "rhi_allocator_config.h"
+#include "rhi_freed_memory.h"
 
 #ifdef _WIN32
 #include <combaseapi.h>
@@ -5675,6 +5676,10 @@ Synchronized internally with a mutex.
         // For testing: GetBudget reports at most this budget for the group (0: no cap).
         void SetBudgetLimit(MemorySegmentGroup group, UINT64 bytes) { m_BudgetLimit[static_cast<UINT>(group)] = bytes; }
 
+        // What an allocation with AllocationFlagWithinBudget leaves free of the local budget.
+        void SetLocalReserve(UINT64 bytes) { m_LocalReserve = bytes; }
+        UINT64 WithinBudgetReserve(HeapType heapType) const { return heapType == HeapType::DeviceLocal ? m_LocalReserve.load() : 0; }
+
     private:
         D3D12MA_ATOMIC_UINT32 m_BlockCount[static_cast<std::underlying_type_t<MemorySegmentGroup>>(MemorySegmentGroup::Count)] = {};
         D3D12MA_ATOMIC_UINT32 m_AllocationCount[static_cast<std::underlying_type_t<MemorySegmentGroup>>(MemorySegmentGroup::Count)] = {};
@@ -5687,6 +5692,7 @@ Synchronized internally with a mutex.
         UINT64 m_D3D12Budget[static_cast<std::underlying_type_t<MemorySegmentGroup>>(MemorySegmentGroup::Count)] = {};
         UINT64 m_BlockBytesAtD3D12Fetch[static_cast<std::underlying_type_t<MemorySegmentGroup>>(MemorySegmentGroup::Count)] = {};
         D3D12MA_ATOMIC_UINT64 m_BudgetLimit[static_cast<std::underlying_type_t<MemorySegmentGroup>>(MemorySegmentGroup::Count)] = {};
+        D3D12MA_ATOMIC_UINT64 m_LocalReserve = {};
 
         UINT64 LimitBudget(UINT group, UINT64 budget) const
         {
@@ -6625,8 +6631,10 @@ Synchronized internally with a mutex.
         D3D12MA_ASSERT(block);
         BlockVector* const blockVector = block->GetBlockVector();
         D3D12MA_ASSERT(blockVector);
-        m_Budget.RemoveAllocation(HeapPropertiesToMemorySegmentGroup(block->GetHeapProperties()), allocation->GetSize());
+        const UINT64 allocSize = allocation->GetSize();
+        m_Budget.RemoveAllocation(HeapPropertiesToMemorySegmentGroup(block->GetHeapProperties()), allocSize);
         blockVector->Free(allocation);
+        rhi::NoteFreedMemory(allocSize);
     }
 
     void AllocatorPimpl::FreeHeapMemory(Allocation* allocation)
@@ -7637,7 +7645,7 @@ Synchronized internally with a mutex.
     {
         Budget budget = {};
         GetBudgetForHeapType(budget, heapType);
-        return budget.usageBytes + size <= budget.budgetBytes;
+        return budget.usageBytes + size + m_Budget.WithinBudgetReserve(heapType) <= budget.budgetBytes;
     }
 
     OwnerMemoryReport* AllocatorPimpl::AcquireOwnerLocked(const char* owner)
@@ -8488,6 +8496,8 @@ Synchronized internally with a mutex.
         // so it can place the resource elsewhere.
         constexpr UINT64 kSmallOverBudget = 1ull << 20;
         const bool withinBudget = (allocDesc.flags & AllocationFlagWithinBudget) != 0;
+        if (withinBudget && freeMemory != UINT64_MAX)
+            freeMemory -= D3D12MA_MIN(freeMemory, m_hAllocator->m_Budget.WithinBudgetReserve(m_HeapProps.type));
         const bool canExceedFreeMemory = !withinBudget &&
             (!committedAllowed || (!m_hAllocator->CommittedSmallResourcesPacked() && size <= kSmallOverBudget));
 
@@ -10087,6 +10097,11 @@ Synchronized internally with a mutex.
     void Allocator::SetBudgetLimit(MemorySegmentGroup segmentGroup, uint64_t bytes) noexcept
     {
         m_Pimpl->m_Budget.SetBudgetLimit(segmentGroup, bytes);
+    }
+
+    void Allocator::SetLocalReserve(uint64_t bytes) noexcept
+    {
+        m_Pimpl->m_Budget.SetLocalReserve(bytes);
     }
 
     void Allocator::RefreshBudget() noexcept

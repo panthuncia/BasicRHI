@@ -1218,10 +1218,10 @@ namespace rhi {
 			std::mutex saveMutex; // one save, open or close at a time; taken before `mutex`
 			ComPtr<ID3D12PipelineLibrary1> library;
 			// The file's payload: the stored keys, then the serialized library. The library reads its part in place, so the
-			// bytes live as long as the library.
-			std::vector<uint8_t> blob;
-			// The bytes of libraries closed while the device lives: D3D12 does not say that pipelines loaded from one never read them.
-			std::vector<std::vector<uint8_t>> closedBlobs;
+			// view lives as long as the library.
+			detail::PipelineCacheFileView blob;
+			// The views of libraries closed while the device lives: D3D12 does not say that pipelines loaded from one never read them.
+			std::vector<detail::PipelineCacheFileView> closedBlobs;
 			std::string path;
 			detail::PipelineCacheUse use;  // other processes leave the file alone while it is open
 			// The file was over its size cap and not read: the next save replaces it, even with nothing added.

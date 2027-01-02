@@ -3010,8 +3010,8 @@ namespace rhi {
 
 	// What a present waits for: the queue that produced the frame and the timeline point its last submission signals. The
 	// wait runs on the GPU. The present goes out on that queue. Vulkan's present returns without waiting for the
-	// presentation engine: the next image is acquired on a thread of its own, or, with BASICRHI_VK_LATE_ACQUIRE=1 and no
-	// vsync, at its first use. The first read of CurrentImageIndex() or AcquirePoint() (else the next Present) makes or
+	// presentation engine: the next image is acquired on a thread of its own, or, without
+	// vsync and a presentation layer, at its first use (SwapchainCaps::lateAcquire). The first read of CurrentImageIndex() or AcquirePoint() (else the next Present) makes or
 	// waits for that acquire and orders it before the work that queue receives after the read, so read them only when the
 	// frame's image is needed. Work on any other queue that touches the next back buffer waits on Swapchain::AcquirePoint() first.
 	struct PresentSyncDesc {
@@ -3074,6 +3074,10 @@ namespace rhi {
 		bool hdrMetadata = false;
 		// Created with SwapchainDesc::presentationLayer.
 		bool presentationLayer = false;
+		// The next image is acquired at its first use, not right after a present (Vulkan without vsync).
+		bool lateAcquire = false;
+		// The present mode of the last present, as the API names it.
+		const char* presentMode = "";
 	};
 
 	struct ResourceVTable {
@@ -4643,6 +4647,9 @@ namespace rhi {
 		// A DLL host uses it to load an Agility SDK: only an executable can export D3D12SDKVersion. BasicRHI keeps a
 		// reference for the device's lifetime. Null uses the process's runtime.
 		void* d3d12DeviceFactory = nullptr;
+		// D3D12: called with the new ID3D12Device before BasicRHI makes anything on it. Nsight Aftermath is initialized there.
+		// Null calls nothing.
+		void (*d3d12DeviceCreated)(void* device) = nullptr;
 		// Vulkan: VkApplicationInfo::pEngineName of the instance BasicRHI creates. Null keeps "BasicRHI". Drivers match
 		// application profiles on it: NVIDIA's profile for "DXVK" forces SDR composition, so an HDR host that runs DXVK as a
 		// guest passes "DXVK_HDR".
@@ -4668,8 +4675,9 @@ namespace rhi {
 		// requirements: their instance and device extensions, Vulkan 1.2 and 1.3 features, and extra graphics, compute and optical-flow
 		// queues. After that it does as with its own Streamline: on Vulkan slSetVulkanInfo and the swap chain through Streamline's
 		// proxies, on D3D12 slSetD3DDevice and the upgraded factory and device. pluginDirectory holds sl.common.dll, whose command hooks
-		// the Vulkan backend calls. A feature whose requirements cannot be read is left out, and logged. Null: as before, BasicRHI's own
-		// Streamline when the device is created with enableStreamlineInterposer.
+		// the Vulkan backend calls. A feature whose requirements cannot be read, or that needs more graphics queues than the
+		// Vulkan device has spare, is left out, and logged (vulkan::StreamlineLacksQueues). Null: as before, BasicRHI's own Streamline
+		// when the device is created with enableStreamlineInterposer.
 		struct StreamlineHost {
 			void* interposer = nullptr;
 			const uint32_t* features = nullptr;
@@ -4696,7 +4704,8 @@ namespace rhi {
 		// uploader) and let the primary copy kind alias the graphics queue, as an adopted device does without a spare queue. The
 		// transfer family stays in Concurrent resources' sharing. Without a transfer-only family, a compute family's queue beyond the
 		// primary one is kept the same way, or the primary one itself when no queue is free (the compute kind then aliases the
-		// graphics queue). False: the primary copy kind takes the transfer queue, and CreateQueue finds no other.
+		// graphics queue). On a device with one queue in all, it shares that queue, and BasicRHI holds a batch back on the CPU until
+		// the signals it waits for were submitted. False: the primary copy kind takes the transfer queue, and CreateQueue finds no other.
 		bool vulkanSpareSingleCopyQueue = false;
 	};
 
@@ -4883,12 +4892,6 @@ namespace rhi {
 		 * written under it (README, "The driver's compiled shaders"). Implemented in rhi_vulkan.cpp.
 		 */
 		void set_pipeline_statistics_label(const char* label) noexcept;
-		/**
-		 * Diagnostics: while set, each graphics pipeline the calling thread creates is compiled in full through an empty pipeline cache
-		 * of its own, and that cache's data replaces `data` (null stops it). For drivers that report no internal representations:
-		 * Intel's cache data holds the pipeline's machine code as is. The format is the driver's own. Empty when the creation failed.
-		 */
-		void set_pipeline_cache_data_sink(std::vector<std::byte>* data) noexcept;
 	}
 
 	// Diagnostics: while set, a command list's descriptor heap bind of the heaps its last bind emitted emits nothing (Vulkan; recordings

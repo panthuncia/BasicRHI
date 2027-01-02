@@ -87,6 +87,30 @@ namespace rhi {
 		constexpr uint32_t kLiveKinds = static_cast<uint32_t>(LiveMemoryKind::Count);
 		std::atomic<uint64_t> g_dx12LiveBytes[kLiveSites][kLiveKinds]{};
 		std::atomic<uint64_t> g_dx12LiveCount[kLiveSites][kLiveKinds]{};
+
+	#if BASICRHI_ENABLE_STREAMLINE
+		// Streamline's functions, from the interposer module that the host loaded or that InitSL loaded. Nothing links against
+		// it, so a process without the DLL starts. Set before the device that uses them is made.
+		struct Dx12StreamlineApi {
+			PFun_slInit* init = nullptr;
+			PFun_slShutdown* shutdown = nullptr;
+			PFun_slSetD3DDevice* setD3DDevice = nullptr;
+			PFun_slUpgradeInterface* upgradeInterface = nullptr;
+			PFun_slGetNativeInterface* getNativeInterface = nullptr;
+
+			// False when the module lacks a function a device needs. A host calls slInit and slShutdown itself.
+			bool Resolve(HMODULE module) noexcept {
+				if (!module) return false;
+				init = reinterpret_cast<PFun_slInit*>(GetProcAddress(module, "slInit"));
+				shutdown = reinterpret_cast<PFun_slShutdown*>(GetProcAddress(module, "slShutdown"));
+				setD3DDevice = reinterpret_cast<PFun_slSetD3DDevice*>(GetProcAddress(module, "slSetD3DDevice"));
+				upgradeInterface = reinterpret_cast<PFun_slUpgradeInterface*>(GetProcAddress(module, "slUpgradeInterface"));
+				getNativeInterface = reinterpret_cast<PFun_slGetNativeInterface*>(GetProcAddress(module, "slGetNativeInterface"));
+				return setD3DDevice && upgradeInterface && getNativeInterface;
+			}
+		};
+		Dx12StreamlineApi g_dx12Streamline;
+	#endif
 	}
 
 	std::shared_ptr<void> Dx12TrackLive(uint32_t site, uint32_t kind, uint64_t bytes) {
@@ -1892,10 +1916,10 @@ namespace rhi {
 				try {
 					state.closedBlobs.push_back(std::move(state.blob));
 				} catch (...) {
-					// Out of memory: the bytes stay in place, and a new library replaces them.
+					// Out of memory: the view stays in place, and a new library replaces it.
 				}
 			}
-			state.blob.clear();
+			state.blob.Close();
 			{
 				const std::lock_guard keysLock(state.keysMutex);
 				state.keys.clear();
@@ -1921,13 +1945,13 @@ namespace rhi {
 			try {
 				state.identity = Dx12PipelineCacheIdentity(impl);
 				(void)state.use.Open(path);
-				// A library cannot drop entries, and the whole file stays in memory while it is open. So a file past a cap is not read
+				// A library cannot drop entries, and the whole file stays mapped while it is open. So a file past a cap is not read
 				// (BASICRHI_DX12_PIPELINE_CACHE_MAX_MB, 0 for none). The driver's own disk cache helps that start's builds.
 				constexpr uint64_t kDefaultCacheMegabytes = 512;
 				const uint64_t capBytes = detail::PipelineCacheCapBytes("BASICRHI_DX12_PIPELINE_CACHE_MAX_MB", kDefaultCacheMegabytes);
 				const uint64_t fileBytes = detail::PipelineCacheFileBytes(path);
 				const bool overCap = fileBytes > capBytes;
-				PipelineCacheLoadResult load = overCap ? PipelineCacheLoadResult::Empty : detail::ReadPipelineCacheFile(path, state.identity, state.blob);
+				PipelineCacheLoadResult load = overCap ? PipelineCacheLoadResult::Empty : state.blob.Open(path, state.identity);
 				// The payload: a key count, the keys, then the serialized library.
 				size_t libraryOffset = 0;
 				if (load == PipelineCacheLoadResult::Loaded) {
@@ -1937,7 +1961,7 @@ namespace rhi {
 					}
 					if (state.blob.size() < sizeof(keyCount) || keyCount > (state.blob.size() - sizeof(keyCount)) / sizeof(uint64_t)) {
 						load = PipelineCacheLoadResult::Corrupt;
-						state.blob.clear();
+						state.blob.Close();
 					} else {
 						libraryOffset = sizeof(keyCount) + static_cast<size_t>(keyCount) * sizeof(uint64_t);
 						std::vector<uint64_t> keys(static_cast<size_t>(keyCount));
@@ -1952,7 +1976,7 @@ namespace rhi {
 				if (FAILED(hr) && libraryBytes) {
 					// The runtime checks the driver and adapter too.
 					load = (hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH || hr == D3D12_ERROR_ADAPTER_NOT_FOUND) ? PipelineCacheLoadResult::Stale : PipelineCacheLoadResult::Corrupt;
-					state.blob.clear();
+					state.blob.Close();
 					{
 						const std::lock_guard keysLock(state.keysMutex);
 						state.keys.clear();
@@ -2596,6 +2620,7 @@ namespace rhi {
 			if (entry.object) static_cast<IUnknown*>(entry.object)->Release();
 			entry.object = nullptr;
 			entry.token.reset();
+			NoteFreedMemory(entry.bytes);
 		}
 		/** @brief Frees a resource. A committed one owns its memory, so its release is zoned like a heap's, or queued. */
 		static void Dx12FreeResource(Dx12Device* impl, ResourceHandle h, const char* site) noexcept
@@ -2619,8 +2644,10 @@ namespace rhi {
 			impl->deferredFrees.NoteInline();
 			ZoneScopedN("RHI.DX12.ReleaseCommitted");
 			ZoneValue(resource->committedBytes);
-			Dx12NoteMemoryEvent("free", site, resource->committedBytes, resource->committedName.c_str());
+			const uint64_t bytes = resource->committedBytes;
+			Dx12NoteMemoryEvent("free", site, bytes, resource->committedName.c_str());
 			impl->resources.free(h);
+			NoteFreedMemory(bytes);
 		}
 		static Format DxFormatOf(DXGI_FORMAT a_format) noexcept {
 			for (uint32_t i = 1; i <= static_cast<uint32_t>(kLastFormat); ++i)
@@ -2957,7 +2984,7 @@ namespace rhi {
 			{
 			#if BASICRHI_ENABLE_STREAMLINE
 				ID3D12CommandQueue* qNative = nullptr;
-				if (SL_FAILED(res, slGetNativeInterface(qs.pSLProxyQueue.Get(), (void**)&qNative)))
+				if (SL_FAILED(res, g_dx12Streamline.getNativeInterface(qs.pSLProxyQueue.Get(), (void**)&qNative)))
 					qs.pNativeQueue = qs.pSLProxyQueue;
 				else
 					qs.pNativeQueue.Attach(qNative);
@@ -3034,6 +3061,20 @@ namespace rhi {
 			return GetClassNameA(hwnd, name, sizeof(name)) > 0 ? std::string(name) : std::string();
 		}
 
+		// DXGI would take the swap chain into exclusive full screen on Alt+Enter, and a swap chain must be windowed when it is released.
+		// The window's owner decides about its size and mode. The setting belongs to the factory that made the swap chain, so one made on
+		// another factory for the same window does not count. The parent of the native swap chain is that factory under any proxy.
+		static void Dx12LeaveWindowAlone(IDXGISwapChain3* swapchain, HWND hwnd) noexcept {
+			ComPtr<IDXGIFactory> factory;
+			HRESULT hr = swapchain->GetParent(IID_PPV_ARGS(&factory));
+			if (SUCCEEDED(hr)) {
+				hr = factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+			}
+			if (FAILED(hr)) {
+				spdlog::warn("BasicRHI DX12: DXGI keeps its Alt+Enter handling for window {} ({:#010x})", static_cast<void*>(hwnd), static_cast<uint32_t>(hr));
+			}
+		}
+
 		static Result d_createSwapchainFromDesc(Device* d, const SwapchainDesc& scDesc, SwapchainPtr& out) noexcept {
 			auto* impl = static_cast<Dx12Device*>(d->impl);
 			void* const hwnd = scDesc.hwnd;
@@ -3078,7 +3119,7 @@ namespace rhi {
 		#if BASICRHI_ENABLE_STREAMLINE
 			if (impl->steamlineInitialized) {
 				IDXGISwapChain3* nativeSc3Raw = nullptr;
-				slGetNativeInterface(proxySc3.Get(), reinterpret_cast<void**>(&nativeSc3Raw));
+				g_dx12Streamline.getNativeInterface(proxySc3.Get(), reinterpret_cast<void**>(&nativeSc3Raw));
 				nativeSc3.Attach(nativeSc3Raw);
 			}
 			else {
@@ -3090,6 +3131,7 @@ namespace rhi {
 			if (!nativeSc3) {
 				RHI_FAIL(Result::InvalidNativePointer);
 			}
+			Dx12LeaveWindowAlone(nativeSc3.Get(), static_cast<HWND>(hwnd));
 
 			std::vector<ComPtr<ID3D12Resource>> imgs(bufferCount);
 			std::vector<ResourceHandle> imgHandles(bufferCount);
@@ -4009,6 +4051,10 @@ namespace rhi {
 						out->dedicatedVideoMemory = desc.DedicatedVideoMemory;
 						out->dedicatedSystemMemory = desc.DedicatedSystemMemory;
 						out->sharedSystemMemory = desc.SharedSystemMemory;
+						// IDXGIDevice is the one interface DXGI gives the driver's version for.
+						LARGE_INTEGER driver{};
+						if (SUCCEEDED(impl->adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver)))
+							out->driverVersion = static_cast<uint64_t>(driver.QuadPart);
 					}
 					else {
 						// Leave defaults if adapter unavailable.
@@ -5749,7 +5795,7 @@ namespace rhi {
 #if BASICRHI_ENABLE_STREAMLINE
 				proxyAllocator = createdAllocator;
 				ID3D12CommandAllocator* extractedAllocator = nullptr;
-				if (SL_FAILED(res, slGetNativeInterface(proxyAllocator.Get(), reinterpret_cast<void**>(&extractedAllocator))) || !extractedAllocator) {
+				if (SL_FAILED(res, g_dx12Streamline.getNativeInterface(proxyAllocator.Get(), reinterpret_cast<void**>(&extractedAllocator))) || !extractedAllocator) {
 					spdlog::error("DX12 Streamline failed to expose the native command allocator for queue={}", static_cast<int>(q));
 					return Result::Failed;
 				}
@@ -5797,7 +5843,7 @@ namespace rhi {
 #if BASICRHI_ENABLE_STREAMLINE
 				proxyCl = createdCl;
 				ID3D12GraphicsCommandList* extractedCl = nullptr;
-				if (SL_FAILED(res, slGetNativeInterface(proxyCl.Get(), reinterpret_cast<void**>(&extractedCl))) || !extractedCl) {
+				if (SL_FAILED(res, g_dx12Streamline.getNativeInterface(proxyCl.Get(), reinterpret_cast<void**>(&extractedCl))) || !extractedCl) {
 					spdlog::error("DX12 Streamline failed to expose the native command list for queue={}", static_cast<int>(q));
 					return Result::Failed;
 				}
@@ -6149,11 +6195,14 @@ namespace rhi {
 			}
 			impl->deferredFrees.NoteInline();
 			ZoneScopedN("RHI.DX12.ReleaseHeap");
+			uint64_t bytes = 0;
 			if (const Dx12Heap* heap = dx12_detail::Dev(d)->heaps.get(h)) {
-				ZoneValue(heap->size);
-				Dx12NoteMemoryEvent("free", "Heap", heap->size, heap->name.c_str());
+				bytes = heap->size;
+				ZoneValue(bytes);
+				Dx12NoteMemoryEvent("free", "Heap", bytes, heap->name.c_str());
 			}
 			dx12_detail::Dev(d)->heaps.free(h);
+			NoteFreedMemory(bytes);
 		}
 
 		static void d_setNameBuffer(Device* d, ResourceHandle b, const char* n) noexcept {
@@ -8185,6 +8234,26 @@ namespace rhi {
 				spdlog::default_logger()->flush();
 			}
 
+			// The progress fence goes first: whoever sees one of the caller's signals then sees the queue's progress too.
+			if (qs->hasProgress) {
+				if (auto* progress = dev->timelines.get(qs->progress)) {
+					const uint64_t value = qs->progressSubmitted + 1;
+					if (SUCCEEDED(qs->pNativeQueue->Signal(progress->fence.Get(), value))) {
+						qs->progressSubmitted = value;
+						progress->RaiseSubmittedSignal(value);
+						if (Dx12ListLifetimeMode() > 0) {
+							for (auto& L : lists) {
+								auto* listState = dx12_detail::CL(&L);
+								listState->lastSubmitFence = progress->fence.Get();
+								listState->lastSubmitValue = value;
+								listState->lastSubmitQueueKind = static_cast<int>(q->GetKind());
+								++listState->submitCount;
+							}
+						}
+					}
+				}
+			}
+
 			// Post-signals
 			for (auto& sgn : s.signals) {
 				auto* TL = dev->timelines.get(sgn.t); if (!TL) {
@@ -8222,34 +8291,7 @@ namespace rhi {
 					named = { first.data(), count };
 				}
 				qs->submitLog->Note("submit", static_cast<uint32_t>(lists.size), std::span<const TimelinePoint>(s.waits.data, s.waits.size),
-					std::span<const TimelinePoint>(s.signals.data, s.signals.size), named, qs->hasProgress ? qs->progressSubmitted + 1 : 0);
-			}
-			if (qs->hasProgress) {
-				if (auto* progress = dev->timelines.get(qs->progress)) {
-					const uint64_t value = qs->progressSubmitted + 1;
-					if (SUCCEEDED(qs->pNativeQueue->Signal(progress->fence.Get(), value))) {
-						qs->progressSubmitted = value;
-						progress->RaiseSubmittedSignal(value);
-						if (Dx12ListLifetimeMode() > 0) {
-							// The submission's first signal: the GPU signals it once the lists are done, before the later ones.
-							// A caller that waits on it may reuse the lists before the queue's progress fence follows.
-							ID3D12Fence* doneFence = progress->fence.Get();
-							uint64_t doneValue = value;
-							if (s.signals.size)
-								if (auto* first = dev->timelines.get(s.signals.data[0].t); first && first->fence) {
-									doneFence = first->fence.Get();
-									doneValue = s.signals.data[0].value;
-								}
-							for (auto& L : lists) {
-								auto* listState = dx12_detail::CL(&L);
-								listState->lastSubmitFence = doneFence;
-								listState->lastSubmitValue = doneValue;
-								listState->lastSubmitQueueKind = static_cast<int>(q->GetKind());
-								++listState->submitCount;
-							}
-						}
-					}
-				}
+					std::span<const TimelinePoint>(s.signals.data, s.signals.size), named, qs->hasProgress ? qs->progressSubmitted : 0);
 			}
 			return Result::Ok;
 		}
@@ -13510,7 +13552,7 @@ namespace rhi {
 		#if BASICRHI_ENABLE_STREAMLINE
 			if (s->dev->steamlineInitialized) {
 				IDXGISwapChain3* nativeSc3Raw = nullptr;
-				slGetNativeInterface(s->pSlProxySC.Get(), reinterpret_cast<void**>(&nativeSc3Raw));
+				g_dx12Streamline.getNativeInterface(s->pSlProxySC.Get(), reinterpret_cast<void**>(&nativeSc3Raw));
 				nativeSc3.Attach(nativeSc3Raw);
 			}
 			else {
@@ -13674,6 +13716,7 @@ namespace rhi {
 			ComPtr<IDXGISwapChain4> sc4;
 			caps.hdrMetadata = SUCCEEDED(s->pSlProxySC.As(&sc4));
 			caps.presentationLayer = s->presentationLayer;
+			caps.presentMode = "flip";
 			return caps;
 		}
 
@@ -14614,21 +14657,18 @@ namespace rhi {
 
 		bool InitSL() noexcept
 		{
-			// IMPORTANT: Always securely load SL library, see source/core/sl.security/secureLoadLibrary for more details
-	// Always secure load SL modules
-			if (!sl::security::verifyEmbeddedSignature(L"sl.interposer.dll"))
-			{
-				// SL module not signed, disable SL
+			// Builds of Streamline that are not NVIDIA's are allowed.
+			if (!sl::security::verifyEmbeddedSignature(L"sl.interposer.dll")) {
+				spdlog::warn("sl.interposer.dll has no valid NVIDIA signature.");
 			}
-			else
-			{
-				auto mod = LoadLibraryW(L"sl.interposer.dll");
-
-				if (!mod) {
-					spdlog::error("Failed to load sl.interposer.dll, ensure it is in the correct directory.");
-					return false;
-				}
-
+			HMODULE module = LoadLibraryW(L"sl.interposer.dll");
+			if (!module) {
+				spdlog::error("Failed to load sl.interposer.dll, ensure it is in the correct directory.");
+				return false;
+			}
+			if (!g_dx12Streamline.Resolve(module) || !g_dx12Streamline.init || !g_dx12Streamline.shutdown) {
+				spdlog::error("sl.interposer.dll lacks Streamline's D3D12 entry points.");
+				return false;
 			}
 
 			sl::Preferences pref{};
@@ -14650,7 +14690,7 @@ namespace rhi {
 			pref.numFeaturesToLoad = _countof(myFeatures);
 			pref.renderAPI = sl::RenderAPI::eD3D12;
 			pref.flags |= sl::PreferenceFlags::eUseManualHooking;
-			if (SL_FAILED(res, slInit(pref)))
+			if (SL_FAILED(res, g_dx12Streamline.init(pref, sl::kSDKVersion)))
 			{
 				// Handle error, check the logs
 				if (res == sl::Result::eErrorDriverOutOfDate) { /* inform user */ }
@@ -14747,7 +14787,7 @@ namespace rhi {
 
 	#if BASICRHI_ENABLE_STREAMLINE
 		if (steamlineInitialized && !streamlineHostOwned) {
-			slShutdown();
+			g_dx12Streamline.shutdown();
 		}
 	#endif
 
@@ -15315,6 +15355,8 @@ namespace rhi {
 					static_cast<uint32_t>(createDeviceHr));
 				RHI_FAIL(ToRHI(createDeviceHr));
 			}
+			if (ci.d3d12DeviceCreated)
+				ci.d3d12DeviceCreated(base.Get());
 
 			auto hasDevice10 = base.As(&impl->pNativeDevice);
 			if (FAILED(hasDevice10)) {
@@ -15345,7 +15387,7 @@ namespace rhi {
 		#if BASICRHI_ENABLE_STREAMLINE
 			// A prewarmed slInit this device was meant to take is not used.
 			if (auto& prewarm = StreamlinePrewarm(); prewarm.valid() && prewarm.get()) {
-				slShutdown();
+				g_dx12Streamline.shutdown();
 			}
 		#endif
 		}
@@ -15355,7 +15397,15 @@ namespace rhi {
 		{
 	#if BASICRHI_ENABLE_STREAMLINE
 			// The host's Streamline is initialized already (DeviceCreateInfo::streamlineHost).
-			if (!ci.streamlineHost && !TakeOrInitSL())
+			if (ci.streamlineHost)
+			{
+				if (!g_dx12Streamline.Resolve(static_cast<HMODULE>(ci.streamlineHost->interposer)))
+				{
+					spdlog::error("DX12 device setup: the host's Streamline interposer has no D3D12 entry points.");
+					RHI_FAIL(Result::Failed);
+				}
+			}
+			else if (!TakeOrInitSL())
 			{
 				spdlog::error("Failed to initialize NVIDIA Streamline. DLSS will not be available.");
 				l_enableStreamline = false;
@@ -15364,7 +15414,7 @@ namespace rhi {
 		if (l_enableStreamline)
 		{
 			// Tell SL which native device to use
-			if (SL_FAILED(res, slSetD3DDevice(impl->pNativeDevice.Get()))) {
+			if (SL_FAILED(res, g_dx12Streamline.setD3DDevice(impl->pNativeDevice.Get()))) {
 				RHI_FAIL(Result::Failed);
 			}
 
@@ -15373,7 +15423,7 @@ namespace rhi {
 			// without any device having been provided via slSetD3DDevice.
 			{
 				IDXGIFactory* fac = impl->pSLProxyFactory.Get();
-				if (SL_FAILED(res, slUpgradeInterface(reinterpret_cast<void**>(&fac)))) {
+				if (SL_FAILED(res, g_dx12Streamline.upgradeInterface(reinterpret_cast<void**>(&fac)))) {
 					RHI_FAIL(Result::Failed);
 				}
 				impl->pSLProxyFactory.Attach(static_cast<IDXGIFactory7*>(fac));
@@ -15383,7 +15433,7 @@ namespace rhi {
 			impl->pSLProxyDevice = impl->pNativeDevice;
 			{
 				ID3D12Device* dev = impl->pSLProxyDevice.Get();
-				if (SL_FAILED(res, slUpgradeInterface(reinterpret_cast<void**>(&dev)))) {
+				if (SL_FAILED(res, g_dx12Streamline.upgradeInterface(reinterpret_cast<void**>(&dev)))) {
 					RHI_FAIL(Result::Failed);
 				}
 				impl->pSLProxyDevice.Attach(dev);
@@ -15410,7 +15460,7 @@ namespace rhi {
 		{
 	#if BASICRHI_ENABLE_STREAMLINE
 			ID3D12Device* extractedNativeDevice = nullptr;
-			if (SL_FAILED(res, slGetNativeInterface(impl->pSLProxyDevice.Get(), reinterpret_cast<void**>(&extractedNativeDevice))) || !extractedNativeDevice) {
+			if (SL_FAILED(res, g_dx12Streamline.getNativeInterface(impl->pSLProxyDevice.Get(), reinterpret_cast<void**>(&extractedNativeDevice))) || !extractedNativeDevice) {
 				spdlog::warn(
 					"DX12 device setup: slGetNativeInterface(proxyDevice) failed proxyDevice={}",
 					static_cast<const void*>(impl->pSLProxyDevice.Get()));
@@ -15486,7 +15536,7 @@ namespace rhi {
 				{
 				#if BASICRHI_ENABLE_STREAMLINE
 					ID3D12CommandQueue* qNative = nullptr;
-					if (SL_FAILED(res, slGetNativeInterface(out.pSLProxyQueue.Get(), (void**)&qNative)))
+					if (SL_FAILED(res, g_dx12Streamline.getNativeInterface(out.pSLProxyQueue.Get(), (void**)&qNative)))
 					{
 						out.pNativeQueue = out.pSLProxyQueue;
 					}

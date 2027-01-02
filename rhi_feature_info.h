@@ -51,6 +51,10 @@ struct AdapterFeatureInfo {
     uint64_t dedicatedVideoMemory = 0;
     uint64_t dedicatedSystemMemory = 0;
     uint64_t sharedSystemMemory = 0;
+
+    uint64_t driverVersion = 0;       // Vulkan's 32 bits, packed as the vendor does, or D3D12's four 16-bit parts from the highest down
+    uint32_t apiVersion = 0;          // Vulkan's, 0 on D3D12
+    float    timestampPeriodNs = 0.f; // Vulkan's, 0 on D3D12, where each queue has a frequency
 };
 
 struct ArchitectureFeatureInfo {

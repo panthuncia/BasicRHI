@@ -11,6 +11,9 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <utility>
+
+#include "rhi_pipeline_cache.h"
 
 namespace rhi {
 
@@ -49,6 +52,33 @@ namespace rhi {
 		private:
 			std::intptr_t handle_ = -1;
 		};
+
+#ifdef _WIN32
+		/**
+		 * @brief A cache file's payload, mapped instead of read: its bytes take no memory of the process's own. The file may be replaced or
+		 * deleted meanwhile, and the view keeps the bytes it was opened on.
+		 */
+		class PipelineCacheFileView {
+		public:
+			PipelineCacheFileView() = default;
+			PipelineCacheFileView(PipelineCacheFileView&& other) noexcept { *this = std::move(other); }
+			PipelineCacheFileView& operator=(PipelineCacheFileView&& other) noexcept;
+			~PipelineCacheFileView() { Close(); }
+
+			/** @brief As ReadPipelineCacheFile, with the same results. The payload is there only after Loaded. */
+			PipelineCacheLoadResult Open(const char* utf8Path, const PipelineCacheIdentity& identity) noexcept;
+			void Close() noexcept;
+
+			const uint8_t* data() const noexcept { return payload_; }
+			size_t size() const noexcept { return bytes_; }
+			bool empty() const noexcept { return bytes_ == 0; }
+
+		private:
+			void* view_ = nullptr;
+			const uint8_t* payload_ = nullptr;
+			size_t bytes_ = 0;
+		};
+#endif
 
 		/** @brief Which unused sets a start keeps. */
 		struct PipelineCacheKeep {

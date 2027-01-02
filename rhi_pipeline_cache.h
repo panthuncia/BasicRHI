@@ -218,6 +218,17 @@ namespace rhi::detail {
 		return defaultMegabytes << 20;
 	}
 
+	/** @brief Whether a cache file of `fileBytes` bytes with this header may be used: Loaded, Stale or Corrupt. Its payload's hash is not checked. */
+	inline PipelineCacheLoadResult CheckPipelineCacheHeader(const PipelineCacheFileHeader& header, uint64_t fileBytes, const PipelineCacheIdentity& identity) noexcept {
+		if (header.magic != PipelineCacheFileHeader::kMagic || header.version != PipelineCacheFileHeader::kVersion) {
+			return PipelineCacheLoadResult::Corrupt;
+		}
+		if (!SamePipelineCacheIdentity(header.identity, identity)) {
+			return PipelineCacheLoadResult::Stale;
+		}
+		return fileBytes == sizeof(header) + header.payloadBytes ? PipelineCacheLoadResult::Loaded : PipelineCacheLoadResult::Corrupt;
+	}
+
 	/**
 	 * @brief Reads a cache file into `payload`. Returns Empty when there is no file, Stale when it is for another device
 	 * or driver, Corrupt when it is damaged, and Loaded with the payload otherwise. `payloadHash`, when given, receives the
@@ -237,16 +248,12 @@ namespace rhi::detail {
 				return PipelineCacheLoadResult::Corrupt;
 			}
 			PipelineCacheFileHeader header{};
-			if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) ||
-				header.magic != PipelineCacheFileHeader::kMagic || header.version != PipelineCacheFileHeader::kVersion) {
+			if (!file.read(reinterpret_cast<char*>(&header), sizeof(header))) {
 				return PipelineCacheLoadResult::Corrupt;
-			}
-			if (!SamePipelineCacheIdentity(header.identity, identity)) {
-				return PipelineCacheLoadResult::Stale;
 			}
 			const uint64_t fileBytes = static_cast<uint64_t>(std::filesystem::file_size(path, error));
-			if (error || fileBytes != sizeof(header) + header.payloadBytes) {
-				return PipelineCacheLoadResult::Corrupt;
+			if (const PipelineCacheLoadResult check = CheckPipelineCacheHeader(header, error ? 0 : fileBytes, identity); check != PipelineCacheLoadResult::Loaded) {
+				return check;
 			}
 			payload.resize(static_cast<size_t>(header.payloadBytes));
 			if (!payload.empty() && !file.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()))) {
@@ -267,6 +274,9 @@ namespace rhi::detail {
 			return PipelineCacheLoadResult::Corrupt;
 		}
 	}
+
+	/** @brief What follows a cache file's name while a save has moved it out of the way. */
+	inline constexpr const char* kPipelineCacheReplacedSuffix = ".old";
 
 	/** @brief Writes a cache file: a temporary file beside it, then a rename, so a crash never leaves half a file. */
 	inline Result WritePipelineCacheFile(const char* utf8Path, const PipelineCacheIdentity& identity, const void* payload, size_t payloadBytes) noexcept {
@@ -295,6 +305,23 @@ namespace rhi::detail {
 				}
 			}
 			std::filesystem::rename(temporary, path, error);
+			if (error) {
+				// Some systems don't replace a file that is mapped (PipelineCacheFileView), but let it move away.
+				std::filesystem::path aside = path;
+				aside += kPipelineCacheReplacedSuffix;
+				std::error_code asideError;
+				std::filesystem::remove(aside, asideError);
+				std::filesystem::rename(path, aside, asideError);
+				if (!asideError) {
+					std::filesystem::rename(temporary, path, error);
+					if (error) {
+						std::filesystem::rename(aside, path, asideError);
+					} else {
+						// Fails while it is mapped. The next save or the set's removal deletes it.
+						std::filesystem::remove(aside, asideError);
+					}
+				}
+			}
 			if (error) {
 				std::filesystem::remove(temporary, error);
 				return Result::Failed;

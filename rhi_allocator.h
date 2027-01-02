@@ -898,6 +898,9 @@ namespace rhi::ma
         /** \brief For testing: caps the budget the allocator sees for a segment group (0 removes the cap), so the
         WithinBudget and spillable decisions behave as on a smaller GPU. */
         void SetBudgetLimit(MemorySegmentGroup segmentGroup, uint64_t bytes) noexcept;
+        /** \brief How much of the local budget AllocationFlagWithinBudget and spillable allocations leave free, for the allocations
+        that have no other place to go. 0, the start value, leaves none. */
+        void SetLocalReserve(uint64_t bytes) noexcept;
         /** \brief Fetches the device's usage and budget now. GetBudget otherwise reuses the last fetch until 30 allocator
         operations have passed, so with no allocations it does not see a budget that changed. */
         void RefreshBudget() noexcept;

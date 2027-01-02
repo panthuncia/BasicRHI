@@ -117,7 +117,6 @@ namespace {
 namespace rhi {
 	namespace {
 		thread_local const char* t_pipelineStatisticsLabel = nullptr;
-		thread_local std::vector<std::byte>* t_pipelineCacheDataSink = nullptr;
 
 		// Whether a graphics capture tool is in the process: Nsight Graphics' interception or RenderDoc. They load before any device is made.
 		bool VkCaptureToolLoaded() noexcept {
@@ -543,6 +542,8 @@ namespace rhi {
 		static bool g_vkSlHostOwned = false;
 		// The union of the host's features' requirements, which g_vkSlDlssRequirements points into.
 		static std::vector<const char*> g_vkSlUnionInstanceExtensions, g_vkSlUnionDeviceExtensions, g_vkSlUnionFeatures12, g_vkSlUnionFeatures13;
+		// The host's features that the last device made has too few graphics queues for.
+		static std::vector<uint32_t> g_vkSlFeaturesLackingQueues;
 
 		static void VkClearStreamlineVulkanProxies() noexcept {
 			g_vkSlGetDeviceProcAddr = nullptr;
@@ -628,10 +629,12 @@ namespace rhi {
 		 * @brief Combines the host's features' requirements into g_vkSlDlssRequirements (the one requirements record the device creation
 		 * reads): every extension and feature name once, and the largest queue count of each kind, since Streamline takes one queue of
 		 * each kind (slSetVulkanInfo). A feature whose extensions physicalDevice lacks is left out: Streamline's plugins ask for
-		 * extensions when any GPU in the system has them. slSetVulkanInfo leaves the same plugins unloaded. A null physicalDevice takes
-		 * every feature.
+		 * extensions when any GPU in the system has them. slSetVulkanInfo leaves the same plugins unloaded. A feature that asks for more
+		 * than spareGraphicsQueues is left out too, but its plugin still loads: the host must not use it (StreamlineLacksQueues). A null
+		 * physicalDevice takes every feature.
 		 */
-		static void VkMergeHostRequirements(const DeviceCreateInfo::StreamlineHost& host, VkPhysicalDevice physicalDevice) noexcept {
+		static void VkMergeHostRequirements(const DeviceCreateInfo::StreamlineHost& host, VkPhysicalDevice physicalDevice, uint32_t spareGraphicsQueues) noexcept {
+			g_vkSlFeaturesLackingQueues.clear();
 			g_vkSlUnionInstanceExtensions.clear();
 			g_vkSlUnionDeviceExtensions.clear();
 			g_vkSlUnionFeatures12.clear();
@@ -661,6 +664,12 @@ namespace rhi {
 							missing = requirements.vkDeviceExtensions[i];
 					if (missing) {
 						spdlog::info("CreateVulkanDevice: Streamline feature {} is left out: the device has no {}.", host.features[f], missing);
+						continue;
+					}
+					if (requirements.vkNumGraphicsQueuesRequired > spareGraphicsQueues) {
+						spdlog::info("CreateVulkanDevice: Streamline feature {} is left out: it needs {} graphics queues of its own, and {} are spare.",
+							host.features[f], requirements.vkNumGraphicsQueuesRequired, spareGraphicsQueues);
+						g_vkSlFeaturesLackingQueues.push_back(host.features[f]);
 						continue;
 					}
 				}
@@ -713,7 +722,7 @@ namespace rhi {
 			g_vkSlHostOwned = true;
 			if (host.pluginDirectory)
 				VkResolveStreamlineCommonHooks(host.pluginDirectory);
-			VkMergeHostRequirements(host, VK_NULL_HANDLE);
+			VkMergeHostRequirements(host, VK_NULL_HANDLE, 0);
 			return true;
 		}
 
@@ -1764,12 +1773,16 @@ namespace rhi {
 			return VkSwapchainState(impl, swapchain ? swapchain->GetHandle() : SwapChainHandle{});
 		}
 
+		// The slot to write, under descriptorViewsMutex.
 		static VulkanImageViewSlot* VkImageViewSlotState(VulkanDevice* impl, DescriptorSlot slot, DescriptorHeapType expectedType) noexcept {
 			VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, slot.heap);
-			if (!heap || heap->type != expectedType || slot.index >= heap->imageViewSlots.size()) {
-				return nullptr;
-			}
-			return &heap->imageViewSlots[slot.index];
+			return heap && heap->type == expectedType ? heap->imageViewSlots.Write(slot.index) : nullptr;
+		}
+
+		// The slot to read. An empty slot if nothing was written there.
+		static const VulkanImageViewSlot* VkReadImageViewSlot(VulkanDevice* impl, DescriptorSlot slot, DescriptorHeapType expectedType) noexcept {
+			const VulkanDescriptorHeap* heap = VkDescriptorHeapState(impl, slot.heap);
+			return heap && heap->type == expectedType ? heap->imageViewSlots.Read(slot.index) : nullptr;
 		}
 
 		// ---------------------------------------------------------------------------------------------------------------
@@ -2158,9 +2171,11 @@ namespace rhi {
 		static void VkFreeDeviceMemory(VkDevice device, VkDeviceMemory memory) noexcept {
 			if (memory == VK_NULL_HANDLE) return;
 			ZoneScopedN("RHI.Vulkan.FreeMemory");
+			uint64_t bytes = 0;
 			{
 				std::scoped_lock lock(g_liveMemoryMutex);
 				if (auto it = g_liveMemory.find(memory); it != g_liveMemory.end()) {
+					bytes = it->second.bytes;
 					g_liveSiteBytes[it->second.site][it->second.kind] -= it->second.bytes;
 					g_liveSiteCount[it->second.site][it->second.kind] -= 1;
 					ZoneValue(it->second.bytes);
@@ -2171,6 +2186,7 @@ namespace rhi {
 			}
 			vkFreeMemory(device, memory, nullptr);
 			CountDriverCall(g_driverCalls.memoryFreed);
+			NoteFreedMemory(bytes);
 		}
 		// Frees memory nothing uses any more, or queues the free while the device defers frees (Device::SetDeferredFrees). The
 		// ledger keeps a queued entry until the real free: the memory still exists. Nothing else may touch the memory object
@@ -2232,14 +2248,63 @@ namespace rhi {
 		static std::unordered_map<uint64_t, VkReportedMemory> g_reportLive;
 		static uint64_t g_reportEvents = 0;
 		static bool g_reportActive = false;
+
+		// The last calls that let the driver free or reuse memory of its own, and the driver's own allocations and frees. The device
+		// loss report logs them: a fault in memory no resource of ours held may be in what one of them released.
+		struct VkDriverEvent {
+			const char* what = "";
+			uint64_t handle = 0;
+			uint64_t bytes = 0;
+			int64_t ticks = 0;  // QueryPerformanceCounter
+			uint32_t objectType = 0;
+			uint32_t heapIndex = 0;
+			uint32_t thread = 0;
+			std::array<char, 64> name{};
+		};
+		static std::mutex g_driverEventsMutex;
+		static std::array<VkDriverEvent, 4096> g_driverEvents;
+		static uint64_t g_driverEventCount = 0;
+		static void VkNoteDriverEvent(const char* what, VkObjectType type, uint64_t handle, uint64_t bytes = 0, uint32_t heapIndex = 0, std::string_view name = {}) noexcept {
+			VkDriverEvent event;
+			event.what = what;
+			event.handle = handle;
+			event.bytes = bytes;
+			event.objectType = static_cast<uint32_t>(type);
+			event.heapIndex = heapIndex;
+			event.thread = static_cast<uint32_t>(GetCurrentThreadId());
+			std::copy_n(name.data(), (std::min)(name.size(), event.name.size() - 1), event.name.data());
+			LARGE_INTEGER now{};
+			QueryPerformanceCounter(&now);
+			event.ticks = now.QuadPart;
+			const std::scoped_lock lock(g_driverEventsMutex);
+			g_driverEvents[g_driverEventCount++ % g_driverEvents.size()] = event;
+		}
+
 		static void VKAPI_PTR VkDeviceMemoryReportCallback(const VkDeviceMemoryReportCallbackDataEXT* data, void*) {
-			std::scoped_lock lock(g_reportMutex);
-			++g_reportEvents;
-			// A free's size is undefined: the allocation's is kept.
-			if (data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT)
-				g_reportLive[data->memoryObjectId] = { static_cast<uint32_t>(data->objectType), data->heapIndex, data->size };
-			else if (data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT)
-				g_reportLive.erase(data->memoryObjectId);
+			const bool allocated = data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT;
+			const bool freed = data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT || data->type == VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT;
+			VkReportedMemory memory{ static_cast<uint32_t>(data->objectType), data->heapIndex, data->size };
+			{
+				std::scoped_lock lock(g_reportMutex);
+				++g_reportEvents;
+				if (allocated) {
+					g_reportLive[data->memoryObjectId] = memory;
+				} else if (freed) {
+					// A free's size is undefined: the allocation's is kept.
+					const auto live = g_reportLive.find(data->memoryObjectId);
+					memory.bytes = 0;
+					if (live != g_reportLive.end()) {
+						memory = live->second;
+						g_reportLive.erase(live);
+					}
+				}
+			}
+			// vkAllocateMemory's own are in the address binding events. Command buffers and images come by the thousand a second and
+			// would push everything else out.
+			const bool noise = memory.objectType == VK_OBJECT_TYPE_COMMAND_BUFFER || memory.objectType == VK_OBJECT_TYPE_IMAGE;
+			if ((allocated || freed) && !noise && memory.objectType != VK_OBJECT_TYPE_DEVICE_MEMORY)
+				VkNoteDriverEvent(allocated ? "driver allocates for" : "driver frees memory of", static_cast<VkObjectType>(memory.objectType), data->objectHandle,
+					memory.bytes, memory.heapIndex);
 		}
 		struct VkReportTotal {
 			uint32_t objectType = 0;
@@ -2280,6 +2345,37 @@ namespace rhi {
 			case VK_OBJECT_TYPE_COMMAND_POOL: return "command pool";
 			case VK_OBJECT_TYPE_SWAPCHAIN_KHR: return "swap chain";
 			default: return std::to_string(type);
+			}
+		}
+		// The driver events of the last seconds, newest first. The lock is only tried: a lost device may leave it held.
+		static void VkLogDriverEvents() noexcept {
+			constexpr uint64_t kLogged = 200;
+			constexpr double kSeconds = 10.0;
+			try {
+				std::vector<VkDriverEvent> events;
+				uint64_t count = 0;
+				{
+					const std::unique_lock lock(g_driverEventsMutex, std::try_to_lock);
+					if (!lock.owns_lock()) {
+						spdlog::error("Vulkan driver events: another thread holds them");
+						return;
+					}
+					count = g_driverEventCount;
+					const uint64_t kept = (std::min<uint64_t>)({ count, g_driverEvents.size(), kLogged });
+					for (uint64_t k = 0; k < kept; ++k)
+						events.push_back(g_driverEvents[(count - 1 - k) % g_driverEvents.size()]);
+				}
+				LARGE_INTEGER now{}, frequency{};
+				QueryPerformanceCounter(&now);
+				QueryPerformanceFrequency(&frequency);
+				spdlog::error("Vulkan driver events: {} so far; the newest first, at most {} and {:.0f} s back:", count, kLogged, kSeconds);
+				for (const auto& event : events) {
+					const double seconds = double(now.QuadPart - event.ticks) / double(frequency.QuadPart);
+					if (seconds > kSeconds) break;
+					spdlog::error("Vulkan driver events:   {:.4f} s before this report, thread {}: {} {} 0x{:x} '{}', {} bytes in heap {}", seconds, event.thread,
+						event.what, VkReportTypeName(event.objectType), event.handle, event.name.data(), event.bytes, event.heapIndex);
+				}
+			} catch (...) {
 			}
 		}
 		static std::string VkDeviceMemoryReportText() {
@@ -2405,6 +2501,15 @@ namespace rhi {
 			}();
 			return bytes;
 		}
+		// For tests: with BASICRHI_LOCAL_BUDGET_ONLY=1, nothing refused by the test cap finds a place in system memory, as when that is
+		// full too. Staging and readback memory is not refused.
+		static bool VkTestNoSystemMemory() noexcept {
+			static const bool on = [] {
+				char value[8]{};
+				return VkTestLocalBudgetBytes() != 0 && GetEnvironmentVariableA("BASICRHI_LOCAL_BUDGET_ONLY", value, sizeof(value)) > 0 && value[0] == '1';
+			}();
+			return on;
+		}
 		static uint32_t VkLargestLocalHeap(const VkPhysicalDeviceMemoryProperties& memory) noexcept {
 			uint32_t largest = UINT32_MAX;
 			for (uint32_t heapIndex = 0; heapIndex < (std::min)(memory.memoryHeapCount, static_cast<uint32_t>(VK_MAX_MEMORY_HEAPS)); ++heapIndex) {
@@ -2432,6 +2537,49 @@ namespace rhi {
 					cap >> 20, info->allocationSize / 1048576.0, budget.heapUsage[heapIndex] / 1048576.0);
 			return true;
 		}
+		static bool VkOutOfMemory(VkResult result) noexcept {
+			return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS;
+		}
+		static const char* VkOutOfMemoryName(VkResult result) noexcept {
+			return result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? "out of device memory" :
+				result == VK_ERROR_OUT_OF_HOST_MEMORY ? "out of host memory" : "too many allocations";
+		}
+		// A resource that ended without memory, with what tells the causes apart: which call and which heap refused, the types it could
+		// use, and the number of allocations against the device's limit. typeIndex is UINT32_MAX for a call that names no memory type.
+		static void VkWarnRefused(const VulkanDevice* impl, const char* call, VkResult result, const ResourceDesc* desc, const char* name,
+			uint64_t bytes, uint32_t memoryTypeBits, uint32_t typeIndex) noexcept {
+			// Someone who waits for memory asks again and again: the first ones, then one in 64.
+			static std::atomic<uint32_t> refusals{ 0 };
+			const uint32_t number = refusals.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (number > 32 && number % 64 != 0) return;
+			try {
+				std::string what;
+				if (desc && desc->type == ResourceType::Buffer) {
+					what = "a buffer";
+				} else if (desc) {
+					what = std::format("a texture of {}x{}x{}, {} mips, format {}, flags {:#x}", desc->texture.width, desc->texture.height,
+						desc->texture.depthOrLayers, desc->texture.mipLevels, static_cast<uint32_t>(desc->texture.format),
+						static_cast<uint32_t>(desc->resourceFlags));
+				} else {
+					what = "memory";
+				}
+				std::string where = "no memory type asked for";
+				if (typeIndex < impl->memoryProperties.memoryTypeCount) {
+					const auto& type = impl->memoryProperties.memoryTypes[typeIndex];
+					where = std::format("memory type {} in heap {} ({})", typeIndex, type.heapIndex,
+						kLiveKindNames[VkMemoryKind(impl->memoryProperties, typeIndex)]);
+				}
+				uint64_t allocations = 0;
+				{
+					std::scoped_lock lock(g_liveMemoryMutex);
+					allocations = g_liveMemory.size();
+				}
+				spdlog::warn("BasicRHI Vulkan: refusal {}: '{}', {}, {:.1f} MiB: {} says {}; {}, allowed types {:#x}, {} of {} allocations in use",
+					number, name ? name : "", what, bytes / 1048576.0, call, VkOutOfMemoryName(result), where, memoryTypeBits, allocations,
+					impl->physicalDeviceProperties.limits.maxMemoryAllocationCount);
+			} catch (...) {
+			}
+		}
 		static VkResult VkAllocateDeviceMemory(VulkanDevice* impl, const VkMemoryAllocateInfo* info, VkDeviceMemory* memory) noexcept {
 			const VkAllocationSite site = t_nextAllocationSite;
 			const char* name = t_nextAllocationName;
@@ -2446,8 +2594,7 @@ namespace rhi {
 			};
 			VkResult result = allocate();
 			// Out of memory or of allocations while frees wait in the queue: free them, then try once more.
-			if ((result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS) &&
-				impl->deferredFrees.FreeAll() > 0)
+			if (VkOutOfMemory(result) && impl->deferredFrees.FreeAll() > 0)
 				result = allocate();
 			if (result == VK_SUCCESS) {
 				g_memoryAllocations.fetch_add(1, std::memory_order_relaxed);
@@ -3018,9 +3165,10 @@ namespace rhi {
 		// kind. Under descriptorViewsMutex.
 		static void VkStoreViewRefSlot(VulkanDevice* impl, VulkanDescriptorHeap& heap, uint32_t slot, const std::byte* bytes) noexcept {
 			auto& r = impl->viewRefs;
-			if (slot >= heap.capacity || slot >= heap.imageViewSlots.size())
+			if (slot >= heap.capacity)
 				return;
-			VkResetDescriptorSlot(impl, heap.imageViewSlots[slot]);
+			if (VulkanImageViewSlot* previous = heap.imageViewSlots.Existing(slot))
+				VkResetDescriptorSlot(impl, *previous);
 			if (VkDescriptorSetsModel(impl)) {
 				VkSetsWrite write{};
 				write.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -4035,6 +4183,8 @@ namespace rhi {
 			}
 
 			if (pipeline.pipeline != VK_NULL_HANDLE) {
+				VkNoteDriverEvent("vkDestroyPipeline", VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(pipeline.pipeline), 0, 0,
+					pipeline.crashMarkerName);
 				vkDestroyPipeline(impl->device, pipeline.pipeline, nullptr);
 				NotePipelines(-1);
 				CountDriverCall(g_driverCalls.pipelinesDestroyed);
@@ -4555,12 +4705,12 @@ namespace rhi {
 							}
 						}
 						if (below)
-							spdlog::error("Vulkan fault attribution: nearest live buffer below: {} ({}, {} bytes at 0x{:x}): {}", belowIndex,
-								below->ownsBuffer ? "owned" : "imported", below->bufferSize, static_cast<uint64_t>(below->deviceAddress),
+							spdlog::error("Vulkan fault attribution: nearest live buffer below: {} '{}' ({}, {} bytes at 0x{:x}): {}", belowIndex,
+								below->name.data(), below->ownsBuffer ? "owned" : "imported", below->bufferSize, static_cast<uint64_t>(below->deviceAddress),
 								where(below->deviceAddress, below->bufferSize));
 						if (above)
-							spdlog::error("Vulkan fault attribution: nearest live buffer above: {} ({}, {} bytes at 0x{:x}): {}", aboveIndex,
-								above->ownsBuffer ? "owned" : "imported", above->bufferSize, static_cast<uint64_t>(above->deviceAddress),
+							spdlog::error("Vulkan fault attribution: nearest live buffer above: {} '{}' ({}, {} bytes at 0x{:x}): {}", aboveIndex,
+								above->name.data(), above->ownsBuffer ? "owned" : "imported", above->bufferSize, static_cast<uint64_t>(above->deviceAddress),
 								where(above->deviceAddress, above->bufferSize));
 						if (!inside)
 							spdlog::error("Vulkan fault attribution: no live buffer holds the address");
@@ -4707,7 +4857,9 @@ namespace rhi {
 								if (e)
 									spdlog::error("Vulkan fault attribution: nearest address {} {} {} 0x{:x} '{}' ({} bytes at 0x{:x}): {}", e == below ? "below" : "above",
 										e->bound ? "bind" : "UNBIND", typeName(e->objectType), e->handle, e->name.data(), e->size, e->address, where(e->address, e->size));
-							spdlog::error("Vulkan fault attribution: the lowest address any binding event named is 0x{:x}", lowest);
+							const auto& oldest = ring.entries[(ring.next - count) % ring.entries.size()];
+							spdlog::error("Vulkan fault attribution: the lowest address any binding event named is 0x{:x}; {} events, {} kept, the oldest {:.1f} ms before the report",
+								lowest, ring.next, count, frequency.QuadPart ? 1000.0 * double(now.QuadPart - oldest.ticks) / double(frequency.QuadPart) : 0.0);
 						}
 						// An address under 4 GiB that nothing holds may be a real address whose high word was lost: the objects whose
 						// ranges hold its low word.
@@ -4896,8 +5048,9 @@ namespace rhi {
 		// completed value holds the queue; one past every signal submitted so far waits for work nobody has submitted yet.
 		// timelinesMutex must be held. Returns the lines logged.
 		// only: log just the submission that signalled this progress value, pending or not.
+		// a_all: log the completed ones the log still holds too, and leave out where the waits' timelines stand.
 		static uint32_t VkLogPendingSubmissionsLocked(VulkanDevice* impl, const VulkanQueueState& queue, uint64_t completed, spdlog::level::level_enum level,
-			uint64_t only = 0) noexcept {
+			uint64_t only = 0, bool a_all = false) noexcept {
 			uint32_t lines = 0;
 			try {
 				const auto names = submittrace::TimelineNames();
@@ -4905,7 +5058,7 @@ namespace rhi {
 					const auto name = names.find(a_point.t.index);
 					std::string text = std::format(" t{} '{}'{}{}", a_point.t.index, name != names.end() ? name->second : std::string("?"), a_wait ? ">=" : "=",
 						a_point.value);
-					if (!a_wait) return text;
+					if (!a_wait || a_all) return text;
 					const VulkanTimeline* timeline = VkTimelineState(impl, a_point.t);
 					uint64_t reached = 0;
 					if (!timeline || timeline->semaphore == VK_NULL_HANDLE || vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &reached) != VK_SUCCESS)
@@ -4920,7 +5073,7 @@ namespace rhi {
 				const uint64_t first = log.count > VulkanSubmitLog::kEntries ? log.count - VulkanSubmitLog::kEntries : 0;
 				for (uint64_t index = first; index < log.count; ++index) {
 					const auto& entry = log.entries[index % VulkanSubmitLog::kEntries];
-					if (only ? entry.progress != only : entry.progress <= completed) continue;
+					if (only ? entry.progress != only : !a_all && entry.progress <= completed) continue;
 					std::string text = std::format("Vulkan queue family {} index {}: {} {} (progress {}) on thread {}, {} lists, waits:", queue.familyIndex,
 						queue.queueIndex, entry.progress <= completed ? "completed" : "pending", entry.kind, entry.progress, entry.thread, entry.lists);
 					for (uint8_t w = 0; w < entry.waitCount; ++w) text += describe(entry.waits[w], true);
@@ -4952,6 +5105,26 @@ namespace rhi {
 			} catch (...) {
 			}
 			return lines;
+		}
+
+		// Every queue's logged submissions with their waits, for the device loss report. A lost device's timelines read as completed,
+		// so which of them the GPU reached is not known here. The lock is only tried: a lost device may leave it held.
+		static void VkLogLastSubmissions(VulkanDevice* impl) noexcept {
+			try {
+				const std::unique_lock lock(impl->timelinesMutex, std::try_to_lock);
+				if (!lock.owns_lock()) {
+					spdlog::error("Vulkan last submissions: another thread holds the timelines");
+					return;
+				}
+				for (auto& slot : impl->queues.slots) {
+					if (!slot.alive || !slot.obj.hasProgress) continue;
+					const VulkanTimeline* progress = VkTimelineState(impl, slot.obj.progress);
+					spdlog::error("Vulkan last submissions: queue family {} index {}: progress submitted {}, last read as completed {}", slot.obj.familyIndex,
+						slot.obj.queueIndex, slot.obj.progressSubmitted, progress ? progress->lastCompletedRead : 0);
+					VkLogPendingSubmissionsLocked(impl, slot.obj, progress ? progress->lastCompletedRead : 0, spdlog::level::err, 0, true);
+				}
+			} catch (...) {
+			}
 		}
 
 		// A list is reset or submitted again only once its last submission completed: every submission signals its queue's progress
@@ -5135,10 +5308,27 @@ namespace rhi {
 						std::vector<VkCheckpointDataNV> data(count, { VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV });
 						if (count) vkGetQueueCheckpointDataNV(slot.obj.queue, &count, data.data());
 						const std::lock_guard lock(markers.mutex);
+						// A queue without one may still be the queue that faulted.
+						if (deviceLost && count == 0) {
+							spdlog::log(level, "Vulkan crash markers: queue family {} index {}: no checkpoint", slot.obj.familyIndex, slot.obj.queueIndex);
+							++lines;
+						}
 						for (uint32_t i = 0; i < count; ++i) {
 							const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(data[i].pCheckpointMarker));
-							spdlog::log(level, "Vulkan crash markers: queue family {} index {}: checkpoint #{} '{}' at stage 0x{:x}", slot.obj.familyIndex,
-								slot.obj.queueIndex, id, VkCrashMarkerName(markers, id), static_cast<uint32_t>(data[i].stage));
+							// The list whose recording holds the marker, and what it recorded just before.
+							std::string where;
+							for (uint32_t s = 0; s < VulkanCrashMarkers::kSlots; ++s) {
+								const auto& own = markers.slotMarkers[s];
+								const auto found = std::lower_bound(own.begin(), own.end(), id, [](const auto& a, uint32_t b) { return a.first < b; });
+								if (found == own.end() || found->first != id) continue;
+								where = std::format(", '{}' in list {} '{}'", found->second ? found->second : "", s, markers.slotNames[s] ? markers.slotNames[s] : "");
+								const auto at = static_cast<size_t>(found - own.begin());
+								for (size_t k = at >= 4 ? at - 4 : 0; k < at; ++k)
+									where += std::format("{}'{}'", k + 4 == at || k == 0 ? " after " : ", ", own[k].second ? own[k].second : "");
+								break;
+							}
+							spdlog::log(level, "Vulkan crash markers: queue family {} index {}: checkpoint #{} '{}' at stage 0x{:x}{}", slot.obj.familyIndex,
+								slot.obj.queueIndex, id, VkCrashMarkerName(markers, id), static_cast<uint32_t>(data[i].stage), where);
 							++lines;
 						}
 					}
@@ -5167,6 +5357,8 @@ namespace rhi {
 			if (impl->crashMarkers.enabled && !impl->crashMarkers.lossReported.exchange(true)) {
 				spdlog::critical("{}: {}; its crash markers follow", where, header);
 				VkDumpCrashMarkers(impl, true, &summary);
+				VkLogLastSubmissions(impl);
+				VkLogDriverEvents();
 			}
 			VkTapReport(impl, "device lost", true);
 			DeviceLossInfo info;
@@ -5796,21 +5988,33 @@ namespace rhi {
 		// Allocates a committed resource's memory. Vulkan drivers (NVIDIA's on Windows) refuse device-local memory once the card is
 		// full rather than demote it, so a device-local resource that is refused takes a type in system RAM instead (a GPU upload
 		// buffer the upload heap's): slower to reach, but the resource exists, as the allocator's system-memory pool does for placed ones.
+		// A descriptor heap is allocated here too, as host-visible device-local memory. Without resizable BAR that is a window of 256 MB,
+		// which can be full while the card is not. There are few heaps and every shader reads them, so each one that moves is a warning.
 		static VkResult VkAllocateCommittedMemory(VulkanDevice* impl, VkMemoryAllocateInfo& info, uint32_t memoryTypeBits, HeapType heapType,
-			VkAllocationSite site, const char* name, VkDeviceMemory* memory) noexcept {
+			VkAllocationSite site, const char* name, VkDeviceMemory* memory, const ResourceDesc* desc = nullptr) noexcept {
 			VkNoteAllocationSite(site, info.allocationSize, name);
-			VkResult result = VkAllocateDeviceMemory(impl, &info, memory);
-			if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY || (heapType != HeapType::DeviceLocal && heapType != HeapType::HostVisibleDeviceLocal)) return result;
+			VkResult result = heapType == HeapType::SystemMemory && VkTestNoSystemMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY :
+				VkAllocateDeviceMemory(impl, &info, memory);
+			if (result == VK_SUCCESS) return result;
+			const auto refused = [&] {
+				if (VkOutOfMemory(result))
+					VkWarnRefused(impl, "vkAllocateMemory", result, desc, name, info.allocationSize, memoryTypeBits, info.memoryTypeIndex);
+				return result;
+			};
+			if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY || (heapType != HeapType::DeviceLocal && heapType != HeapType::HostVisibleDeviceLocal)) return refused();
 			const HeapType fallback = heapType == HeapType::DeviceLocal ? HeapType::SystemMemory : HeapType::HostVisibleCoherent;
 			uint32_t fallbackType = 0;
-			if (!VkFindMemoryTypeForHeapType(impl->memoryProperties, memoryTypeBits, fallback, fallbackType) || fallbackType == info.memoryTypeIndex) return result;
+			if (fallback == HeapType::SystemMemory && VkTestNoSystemMemory()) return refused();
+			if (!VkFindMemoryTypeForHeapType(impl->memoryProperties, memoryTypeBits, fallback, fallbackType) || fallbackType == info.memoryTypeIndex) return refused();
 			const uint32_t wanted = info.memoryTypeIndex;
 			info.memoryTypeIndex = fallbackType;
 			VkNoteAllocationSite(site, info.allocationSize, name);
 			result = VkAllocateDeviceMemory(impl, &info, memory);
-			spdlog::log(FirstSystemMemoryFallback() ? spdlog::level::warn : spdlog::level::debug,
-				"BasicRHI Vulkan: video memory is full; '{}' ({:.1f} MiB) takes memory type {} in system memory instead of {}: {}. {}", name ? name : "",
-				info.allocationSize / 1048576.0, fallbackType, wanted, result == VK_SUCCESS ? "made" : "refused there too", kSystemMemoryFallbackNote);
+			if (result != VK_SUCCESS) return refused();
+			const bool first = FirstSystemMemoryFallback();
+			spdlog::log(first || site == kAllocDescriptorHeap ? spdlog::level::warn : spdlog::level::debug,
+				"BasicRHI Vulkan: video memory is full; '{}' ({:.1f} MiB) takes memory type {} in system memory instead of {}. {}", name ? name : "",
+				info.allocationSize / 1048576.0, fallbackType, wanted, kSystemMemoryFallbackNote);
 			return result;
 		}
 
@@ -6640,6 +6844,104 @@ namespace rhi {
 			VkQueueAccessGuard& operator=(const VkQueueAccessGuard&) = delete;
 		};
 
+		// Notes that a signal was given to the driver, or made by the CPU. timelinesMutex must be held.
+		static void VkNoteDriverSignal(VulkanDevice* impl, VulkanTimeline* timeline, uint64_t value) noexcept {
+			if (!impl->orderedQueue || !timeline) return;
+			timeline->driverSignalValue = (std::max)(timeline->driverSignalValue, value);
+			impl->orderedProgress.fetch_add(1, std::memory_order_release);
+			impl->orderedProgress.notify_all();
+		}
+
+		// Whether a batch that waits for this point can go to the driver on an ordered queue. A timeline destroyed since has
+		// nothing left to wait for, and an imported fence is signalled where BasicRHI does not see it. timelinesMutex must be held.
+		static bool VkWaitIsReleased(VulkanDevice* impl, const TimelinePoint& wait) noexcept {
+			const VulkanTimeline* timeline = VkTimelineState(impl, wait.t);
+			if (!timeline || timeline->semaphore == VK_NULL_HANDLE || timeline->importedD3D12Fence || timeline->driverSignalValue >= wait.value) return true;
+			uint64_t reached = 0;
+			return vkGetSemaphoreCounterValue(impl->device, timeline->semaphore, &reached) == VK_SUCCESS && reached >= wait.value;
+		}
+
+		// Gives the driver every held batch whose waits are released, each queue's in its order. The queue's lock and timelinesMutex
+		// must be held; timelinesMutex is open during the queue calls. Returns the first failure.
+		static Result VkReleaseHeldBatches(VulkanDevice* impl, VulkanQueueLock& lock, std::unique_lock<std::mutex>& timelineLock) noexcept {
+			Result result = Result::Ok;
+			for (;;) {
+				std::array<QueueHandle, 2> blocked{};
+				size_t blockedCount = 0;
+				auto next = lock.held.begin();
+				for (; next != lock.held.end(); ++next) {
+					const auto same = [&](const QueueHandle& other) { return other.index == next->queue.index && other.generation == next->queue.generation; };
+					if (std::any_of(blocked.begin(), blocked.begin() + blockedCount, same)) continue;
+					if (std::all_of(next->waits.begin(), next->waits.end(), [&](const TimelinePoint& wait) { return VkWaitIsReleased(impl, wait); })) break;
+					blocked[blockedCount++] = next->queue;
+					if (blockedCount == blocked.size()) return result;
+				}
+				if (next == lock.held.end()) return result;
+				const VulkanHeldBatch batch = std::move(*next);
+				lock.held.erase(next);
+				--impl->heldBatches;
+
+				VkTimelineSemaphoreSubmitInfo timelineInfo{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+				timelineInfo.waitSemaphoreValueCount = static_cast<uint32_t>(batch.waitValues.size());
+				timelineInfo.pWaitSemaphoreValues = batch.waitValues.data();
+				timelineInfo.signalSemaphoreValueCount = static_cast<uint32_t>(batch.signalValues.size());
+				timelineInfo.pSignalSemaphoreValues = batch.signalValues.data();
+				const std::vector<VkPipelineStageFlags> stages(batch.waitSemaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+				VkSubmitInfo submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+				submitInfo.pNext = &timelineInfo;
+				submitInfo.waitSemaphoreCount = static_cast<uint32_t>(batch.waitSemaphores.size());
+				submitInfo.pWaitSemaphores = batch.waitSemaphores.data();
+				submitInfo.pWaitDstStageMask = stages.data();
+				submitInfo.commandBufferCount = static_cast<uint32_t>(batch.commandBuffers.size());
+				submitInfo.pCommandBuffers = batch.commandBuffers.data();
+				submitInfo.signalSemaphoreCount = static_cast<uint32_t>(batch.signalSemaphores.size());
+				submitInfo.pSignalSemaphores = batch.signalSemaphores.data();
+				VkResult submitted = VK_SUCCESS;
+				{
+					ZoneScopedN("RHI.Vulkan.QueueSubmit");
+					const VkQueueAccessGuard queueAccess(impl, lock.queue, timelineLock);
+					submitted = VkCheckDeviceLost(impl, vkQueueSubmit(lock.queue, 1, &submitInfo, VK_NULL_HANDLE), "Queue::Submit");
+				}
+				if (submitted != VK_SUCCESS) {
+					spdlog::critical("Vulkan queue submit: the driver refused a batch of the shared queue ({})", static_cast<int>(submitted));
+					if (result == Result::Ok) result = ToRHI(submitted);
+				}
+				// Also after a failure, which only a lost device or no memory gives: whoever waits for the order must go on.
+				for (const TimelinePoint& signal : batch.signals) VkNoteDriverSignal(impl, VkTimelineState(impl, signal.t), signal.value);
+			}
+		}
+
+		// Releases what a CPU signal lets go. The caller holds no lock.
+		static void VkReleaseHeldBatches(VulkanDevice* impl) noexcept {
+			const std::lock_guard submitLock(impl->orderedQueue->mutex);
+			std::unique_lock timelineLock(impl->timelinesMutex);
+			(void)VkReleaseHeldBatches(impl, *impl->orderedQueue, timelineLock);
+		}
+
+		// Locks a queue for a call that goes to the driver now: a present, or a batch with a binary semaphore. On an ordered queue
+		// it first waits, without the lock, until the queue holds no earlier batch and the call's own wait and the carried ones
+		// are released.
+		static std::unique_lock<std::mutex> VkLockQueueInOrder(VulkanDevice* impl, VulkanQueueState& queueState, QueueHandle handle, const TimelinePoint* wait) noexcept {
+			std::unique_lock submitLock(queueState.lock->mutex);
+			while (queueState.lock->ordered) {
+				const uint64_t seen = impl->orderedProgress.load(std::memory_order_acquire);
+				{
+					std::unique_lock timelineLock(impl->timelinesMutex);
+					(void)VkReleaseHeldBatches(impl, *queueState.lock, timelineLock);
+					const auto& held = queueState.lock->held;
+					if (std::none_of(held.begin(), held.end(), [&](const VulkanHeldBatch& batch) { return batch.queue.index == handle.index && batch.queue.generation == handle.generation; }) &&
+						(!wait || VkWaitIsReleased(impl, *wait)) &&
+						std::all_of(queueState.carriedWaits.begin(), queueState.carriedWaits.end(), [&](const TimelinePoint& carried) { return VkWaitIsReleased(impl, carried); }))
+						break;
+				}
+				submitLock.unlock();
+				ZoneScopedN("RHI.Vulkan.WaitQueueOrder");
+				impl->orderedProgress.wait(seen, std::memory_order_acquire);
+				submitLock.lock();
+			}
+			return submitLock;
+		}
+
 #include "rhi_vulkan_memory_tap.inl"
 
 		// Waits for every acquire slot's batch, so their semaphores and command buffers are free.
@@ -6886,7 +7188,11 @@ namespace rhi {
 				timelineLock.lock();
 				if (submitResult == VK_SUCCESS && signalsAcquire) {
 					swapchain.acquireValue = acquireSignalValue;
-					if (VulkanTimeline* signalled = VkTimelineState(impl, swapchain.acquireTimeline)) signalled->lastSubmittedSignalValue = acquireSignalValue;
+					if (VulkanTimeline* signalled = VkTimelineState(impl, swapchain.acquireTimeline)) {
+						signalled->lastSubmittedSignalValue = acquireSignalValue;
+						VkNoteDriverSignal(impl, signalled, acquireSignalValue);
+					}
+					if (queueState->lock->ordered) (void)VkReleaseHeldBatches(impl, *queueState->lock, timelineLock);
 				}
 			}
 			if (submitResult != VK_SUCCESS) {
@@ -7029,11 +7335,11 @@ namespace rhi {
 		// Whether the next image is acquired when it is first needed, not right after a present. An acquire picks its image at the
 		// call. Right after a present the display can still hold every image, so an unsynced present's copy could then wait for the
 		// next refresh, and the queue behind it too. With vsync the acquire itself may block, so the acquire thread takes it. A
-		// presentation layer keeps the early acquire. Only with BASICRHI_VK_LATE_ACQUIRE=1: no measurement shows yet that it helps.
+		// presentation layer keeps the early acquire. BASICRHI_VK_LATE_ACQUIRE=0 acquires early always.
 		static bool VkAcquiresAtUse(const VulkanSwapchain& swapchain) noexcept {
 			static const bool requested = [] {
 				char value[8]{};
-				return GetEnvironmentVariableA("BASICRHI_VK_LATE_ACQUIRE", value, sizeof(value)) > 0 && value[0] == '1';
+				return !(GetEnvironmentVariableA("BASICRHI_VK_LATE_ACQUIRE", value, sizeof(value)) > 0 && value[0] == '0');
 			}();
 			return requested && !swapchain.presentationLayer &&
 				(swapchain.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR || swapchain.presentMode == VK_PRESENT_MODE_MAILBOX_KHR);
@@ -7052,6 +7358,7 @@ namespace rhi {
 					swapchain.acquireError = slotResult;
 					return;
 				}
+				ZoneScopedN("RHI.Vulkan.LateAcquire");
 				acquired = VkAcquireImageOnHost(impl, swapchain.swapchain, swapchain.acquireSemaphores[slot], imageIndex);
 			} else {
 				if (!swapchain.acquireInFlight) return;
@@ -7697,16 +8004,19 @@ namespace rhi {
 			uint64_t value = 0;
 			const VkResult result = vkGetSemaphoreCounterValue(impl->device, semaphore, &value);
 			bool poisoned = false;
-			uint64_t lastSubmitted = 0;
+			uint64_t lastSubmitted = 0, lastCompleted = 0;
 			bool importedD3D12Fence = false;
 			bool notify = false;
 			{
 				const std::lock_guard lock(impl->timelinesMutex);
 				VulkanTimeline* timelineState = VkUnpinTimelineLocked(impl, handle, notify);
+				if (result == VK_SUCCESS && value != UINT64_MAX && timelineState)
+					timelineState->lastCompletedRead = (std::max)(timelineState->lastCompletedRead, value);
 				if (result == VK_SUCCESS && value == UINT64_MAX && timelineState && timelineState->lastSubmittedSignalValue != UINT64_MAX &&
 					!std::atomic_ref<bool>(timelineState->poisonReported).exchange(true)) {
 					poisoned = true;
 					lastSubmitted = timelineState->lastSubmittedSignalValue;
+					lastCompleted = timelineState->lastCompletedRead;
 					importedD3D12Fence = timelineState->importedD3D12Fence;
 				}
 			}
@@ -7718,10 +8028,11 @@ namespace rhi {
 			}
 			if (poisoned) {
 				spdlog::critical(
-					"Vulkan timeline(idx={}, gen={}) reports completed UINT64_MAX, but BasicRHI highest submitted signal is {}. Raw semaphore={}, suggesting an external signal path or semaphore object corruption.",
+					"Vulkan timeline(idx={}, gen={}) reports completed UINT64_MAX, but BasicRHI highest submitted signal is {} and the last value read before was {}. Raw semaphore={}, suggesting an external signal path or semaphore object corruption.",
 					handle.index,
 					handle.generation,
 					lastSubmitted,
+					lastCompleted,
 					reinterpret_cast<uint64_t>(semaphore));
 				spdlog::critical("Vulkan poisoned timeline kind={}", importedD3D12Fence ? "imported-d3d12-fence" : "native-vulkan");
 				// Windows sets a removed device's fences to UINT64_MAX: on an adopted device this is often the first sign of a lost
@@ -7752,16 +8063,20 @@ namespace rhi {
 			signal.value = value;
 			const VkResult result = vkSignalSemaphore(impl->device, &signal);
 			bool notify = false;
+			bool releases = false;
 			{
 				const std::lock_guard lock(impl->timelinesMutex);
 				VulkanTimeline* timelineState = VkUnpinTimelineLocked(impl, handle, notify);
 				if (result == VK_SUCCESS && timelineState) {
 					timelineState->lastSubmittedSignalValue = (std::max)(timelineState->lastSubmittedSignalValue, value);
+					VkNoteDriverSignal(impl, timelineState, value);
+					releases = impl->heldBatches != 0;
 				}
 			}
 			if (notify) {
 				impl->timelinesCondition.notify_all();
 			}
+			if (releases) VkReleaseHeldBatches(impl);
 			if (result != VK_SUCCESS) {
 				RHI_FAIL(ToRHI(result));
 			}
@@ -8498,6 +8813,21 @@ namespace rhi {
 				submitResult = ToRHI(hooks->submit(hooks->user, queueState->queue, submitInfo2));
 				timelineLock.lock();
 			}
+			else if (queueState->lock->ordered) {
+				VulkanHeldBatch batch;
+				batch.queue = queue->GetQueueHandle();
+				batch.waits.assign(submit.waits.begin(), submit.waits.end());
+				batch.signals.assign(submit.signals.begin(), submit.signals.end());
+				if (signalProgress) batch.signals.push_back({ queueState->progress, queueState->progressSubmitted + 1 });
+				batch.waitSemaphores = std::move(waitSemaphores);
+				batch.waitValues = std::move(waitValues);
+				batch.signalSemaphores = std::move(signalSemaphores);
+				batch.signalValues = std::move(signalValues);
+				batch.commandBuffers = std::move(commandBuffers);
+				queueState->lock->held.push_back(std::move(batch));
+				++impl->heldBatches;
+				submitResult = VkReleaseHeldBatches(impl, *queueState->lock, timelineLock);
+			}
 			else {
 				ZoneScopedN("RHI.Vulkan.QueueSubmit");
 				const VkSubmitDiagnostics& diagnostics = VkReadSubmitDiagnostics();
@@ -8624,7 +8954,7 @@ namespace rhi {
 			auto* impl = queue ? static_cast<VulkanDevice*>(queue->impl) : nullptr;
 			VulkanQueueState* queueState = VkQueueStateForHandle(impl, queue ? queue->GetQueueHandle() : QueueHandle{});
 			// Adopted queues belong to the host; renaming them would mislabel the host's own submissions.
-			if (queueState && !queueState->external) {
+			if (queueState && !queueState->external && !queueState->lock->ordered) {
 				VkSetObjectName(impl, reinterpret_cast<uint64_t>(queueState->queue), VK_OBJECT_TYPE_QUEUE, name);
 #if BASICRHI_ENABLE_TRACY_GPU_PROFILING
 				if (queueState->tracyGpuContext && name) {
@@ -9304,7 +9634,7 @@ namespace rhi {
 
 			for (const ColorAttachment& color : passInfo.colors) {
 				VulkanDescriptorHeap* descriptorHeap = VkDescriptorHeapState(impl, color.rtv.heap);
-				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, color.rtv, DescriptorHeapType::RTV);
+				const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, color.rtv, DescriptorHeapType::RTV);
 				VulkanResource* resource = VkResourceState(impl, viewSlot ? viewSlot->resource : ResourceHandle{});
 				if (!viewSlot || viewSlot->view == VK_NULL_HANDLE || !resource) {
 					spdlog::error("Vulkan BeginPass: invalid RTV slot {} heap=({}, {}) heapValid={} heapType={} slotCount={} viewValid={} resourceHandle=({}, {}) resourceValid={}",
@@ -9350,7 +9680,7 @@ namespace rhi {
 			const VkRenderingAttachmentInfo* depthAttachmentPtr = nullptr;
 			const VkRenderingAttachmentInfo* stencilAttachmentPtr = nullptr;
 			if (passInfo.depth) {
-				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, passInfo.depth->dsv, DescriptorHeapType::DSV);
+				const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, passInfo.depth->dsv, DescriptorHeapType::DSV);
 				VulkanResource* resource = VkResourceState(impl, viewSlot ? viewSlot->resource : ResourceHandle{});
 				if (!viewSlot || viewSlot->view == VK_NULL_HANDLE || !resource) {
 					spdlog::error("Vulkan BeginPass: invalid DSV slot {}", passInfo.depth->dsv.index);
@@ -10064,7 +10394,7 @@ namespace rhi {
 				}
 				for (uint32_t k = 0; k < count; ++k) {
 					infos[k] = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
-					const VulkanImageViewSlot* view = heap && slots[k] < heap->capacity && slots[k] < heap->imageViewSlots.size() ? &heap->imageViewSlots[slots[k]] : nullptr;
+					const VulkanImageViewSlot* view = heap ? heap->imageViewSlots.Read(slots[k]) : nullptr;
 					const VulkanResource* resource = view && view->kind == VulkanImageViewSlot::Kind::ConstantBuffer ? view->descriptorResource : nullptr;
 					if (resource && resource->buffer != VK_NULL_HANDLE && view->bufferOffset < resource->bufferSize) {
 						// The CBV's size is rounded up to 256 bytes, which may pass the buffer's end.
@@ -11036,7 +11366,7 @@ namespace rhi {
 		static void cl_clearRTV_slot(CommandList* commandList, DescriptorSlot slot, const ClearValue& clearValue) noexcept {
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
-			VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, slot, DescriptorHeapType::RTV);
+			const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, slot, DescriptorHeapType::RTV);
 			VulkanResource* resource = VkResourceState(impl, viewSlot ? viewSlot->resource : ResourceHandle{});
 			if (!commandListState || !commandListState->isRecording || !viewSlot || !resource || resource->image == VK_NULL_HANDLE) {
 				return;
@@ -11076,7 +11406,7 @@ namespace rhi {
 		static void cl_clearDSV_slot(CommandList* commandList, DescriptorSlot slot, bool clearDepth, bool clearStencil, float depth, uint8_t stencil) noexcept {
 			auto* impl = commandList ? static_cast<VulkanDevice*>(commandList->impl) : nullptr;
 			VulkanCommandList* commandListState = VkCommandListState(commandList);
-			VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, slot, DescriptorHeapType::DSV);
+			const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, slot, DescriptorHeapType::DSV);
 			VulkanResource* resource = VkResourceState(impl, viewSlot ? viewSlot->resource : ResourceHandle{});
 			if (!commandListState || !commandListState->isRecording || !viewSlot || !resource || resource->image == VK_NULL_HANDLE) {
 				return;
@@ -11617,9 +11947,9 @@ namespace rhi {
 			}
 			VkTapTouch(*commandListState, clearInfo.resource.GetHandle());
 			if (clearInfo.resource.IsTexture() && resource->image != VK_NULL_HANDLE) {
-				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
+				const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
 				if (!viewSlot) {
-					viewSlot = VkImageViewSlotState(impl, clearInfo.shaderVisible, DescriptorHeapType::CbvSrvUav);
+					viewSlot = VkReadImageViewSlot(impl, clearInfo.shaderVisible, DescriptorHeapType::CbvSrvUav);
 				}
 				VkClearColorValue clearValue{};
 				std::memcpy(clearValue.uint32, value.v, sizeof(clearValue.uint32));
@@ -11649,9 +11979,9 @@ namespace rhi {
 			}
 			VkTapTouch(*commandListState, clearInfo.resource.GetHandle());
 			if (clearInfo.resource.IsTexture() && resource->image != VK_NULL_HANDLE) {
-				VulkanImageViewSlot* viewSlot = VkImageViewSlotState(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
+				const VulkanImageViewSlot* viewSlot = VkReadImageViewSlot(impl, clearInfo.cpuVisible, DescriptorHeapType::CbvSrvUav);
 				if (!viewSlot) {
-					viewSlot = VkImageViewSlotState(impl, clearInfo.shaderVisible, DescriptorHeapType::CbvSrvUav);
+					viewSlot = VkReadImageViewSlot(impl, clearInfo.shaderVisible, DescriptorHeapType::CbvSrvUav);
 				}
 				VkClearColorValue clearValue{};
 				std::memcpy(clearValue.float32, value.v, sizeof(clearValue.float32));
@@ -12229,6 +12559,7 @@ namespace rhi {
 			if (!impl || impl->device == VK_NULL_HANDLE || !allocatorState || allocatorState->pool == VK_NULL_HANDLE || !vkTrimCommandPool) {
 				return;
 			}
+			VkNoteDriverEvent("vkTrimCommandPool", VK_OBJECT_TYPE_COMMAND_POOL, reinterpret_cast<uint64_t>(allocatorState->pool));
 			vkTrimCommandPool(impl->device, allocatorState->pool, 0);
 		}
 
@@ -12357,7 +12688,8 @@ namespace rhi {
 				}
 				// As q_submit: the queue's lock orders the queue, and timelinesMutex is released around the queue calls. The present
 				// can take the driver long, and holds this queue's lock only.
-				const std::lock_guard submitLock(signalQueueState->lock->mutex);
+				const auto submitLock = VkLockQueueInOrder(impl, *signalQueueState,
+					waitOnGraph ? sync->queue.GetQueueHandle() : VkPrimaryQueueHandleForKind(impl, QueueKind::Graphics), waitOnGraph ? &sync->wait : nullptr);
 				std::unique_lock timelineLock(impl->timelinesMutex);
 				if (swapchainState->currentImageIndex >= swapchainState->presentWaitSemaphores.size()) {
 					RHI_FAIL(Result::InvalidArgument);
@@ -12440,8 +12772,10 @@ namespace rhi {
 				signalQueueState->carriedWaits.clear();
 				if (hasProgress) {
 					signalQueueState->progressSubmitted = progressValue;
-					if (VulkanTimeline* progress = VkTimelineState(impl, signalQueueState->progress))
+					if (VulkanTimeline* progress = VkTimelineState(impl, signalQueueState->progress)) {
 						progress->lastSubmittedSignalValue = progressValue;
+						VkNoteDriverSignal(impl, progress, progressValue);
+					}
 					TimelinePoint relayWait = waitTimeline ? sync->wait : TimelinePoint{};
 					signalQueueState->submitLog.Note("present relay", progressValue, static_cast<uint32_t>(GetCurrentThreadId()), 0,
 						{ &relayWait, waitTimeline ? 1u : 0u }, {});
@@ -12618,6 +12952,14 @@ namespace rhi {
 			caps.presentWait = VkHasPresentWait(impl, *swapchainState);
 			caps.hdrMetadata = impl->hdrMetadataEnabled;
 			caps.presentationLayer = swapchainState->presentationLayer;
+			caps.lateAcquire = VkAcquiresAtUse(*swapchainState);
+			switch (swapchainState->presentMode) {
+			case VK_PRESENT_MODE_IMMEDIATE_KHR: caps.presentMode = "IMMEDIATE"; break;
+			case VK_PRESENT_MODE_MAILBOX_KHR: caps.presentMode = "MAILBOX"; break;
+			case VK_PRESENT_MODE_FIFO_KHR: caps.presentMode = "FIFO"; break;
+			case VK_PRESENT_MODE_FIFO_RELAXED_KHR: caps.presentMode = "FIFO_RELAXED"; break;
+			default: caps.presentMode = "other"; break;
+			}
 			return caps;
 		}
 
@@ -14454,32 +14796,6 @@ namespace rhi {
 			return Result::Ok;
 		}
 
-		// Creates one pipeline through an empty cache of its own and hands over that cache's data (set_pipeline_cache_data_sink).
-		template<class CreateFn>
-		static VkResult VkCreatePipelineForCacheData(VkDevice device, std::vector<std::byte>& data, CreateFn&& create) noexcept {
-			data.clear();
-			const VkPipelineCacheCreateInfo cacheInfo{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-			VkPipelineCache cache = VK_NULL_HANDLE;
-			if (const VkResult made = vkCreatePipelineCache(device, &cacheInfo, nullptr, &cache); made != VK_SUCCESS) {
-				return made;
-			}
-			const VkResult result = create(cache);
-			if (result == VK_SUCCESS) {
-				try {
-					size_t bytes = 0;
-					if (vkGetPipelineCacheData(device, cache, &bytes, nullptr) == VK_SUCCESS) {
-						data.resize(bytes);
-						if (vkGetPipelineCacheData(device, cache, &bytes, data.data()) != VK_SUCCESS) bytes = 0;
-						data.resize(bytes);
-					}
-				} catch (...) {
-					data.clear();
-				}
-			}
-			vkDestroyPipelineCache(device, cache, nullptr);
-			return result;
-		}
-
 		// Creates one pipeline through the open pipeline cache, if any, and counts the hit or miss. `create` makes the
 		// vkCreate*Pipelines call with the cache it is given.
 		template<class CreateInfo, class CreateFn>
@@ -15168,7 +15484,7 @@ namespace rhi {
 				std::array<std::string, 3> entryNames{};
 				// With the pipeline binary store, lowering waits until the store has been asked: a stored pipeline needs no modules.
 				// Each stage keeps the SPIR-V it would be lowered from (with capture names, if any) and its lowering entry point.
-				const bool useBinaryStore = bufferModel && !t_pipelineCacheDataSink && VkPipelineBinaryStoreUsable(impl);
+				const bool useBinaryStore = bufferModel && VkPipelineBinaryStoreUsable(impl);
 				// With the module identifier store, too: a pipeline made from identifiers needs no modules.
 				const bool useIdentifiers = bufferModel && !useBinaryStore && VkModuleIdentifierStoreUsable(impl);
 				const bool deferLowering = useBinaryStore || useIdentifiers;
@@ -15470,10 +15786,6 @@ namespace rhi {
 				};
 				const auto createGraphicsPipeline = [&](VkPipelineCache cache) {
 					ZoneScopedN("RHI.Vulkan.CreateGraphicsPipelines");
-					if (t_pipelineCacheDataSink) {
-						return VkCreatePipelineForCacheData(impl->device, *t_pipelineCacheDataSink,
-							[&](VkPipelineCache own) { return vkCreateGraphicsPipelines(impl->device, own, 1, &pipelineInfo, nullptr, &nativePipeline); });
-					}
 					return vkCreateGraphicsPipelines(impl->device, cache, 1, &pipelineInfo, nullptr, &nativePipeline);
 				};
 				// The store key: what each stage's lowering reads, the layout, the create flags and the fixed-function state.
@@ -16549,6 +16861,9 @@ namespace rhi {
 					out->dedicatedVideoMemory = VkSumHeapBudget(impl->memoryProperties, true);
 					out->dedicatedSystemMemory = 0;
 					out->sharedSystemMemory = VkSumHeapBudget(impl->memoryProperties, false);
+					out->driverVersion = impl->physicalDeviceProperties.driverVersion;
+					out->apiVersion = impl->physicalDeviceProperties.apiVersion;
+					out->timestampPeriodNs = impl->physicalDeviceProperties.limits.timestampPeriod;
 				} break;
 
 				case FeatureInfoStructType::Architecture: {
@@ -17432,8 +17747,8 @@ namespace rhi {
 			allocateInfo.pNext = &allocateFlagsInfo;
 			allocateInfo.allocationSize = memoryRequirements.size;
 			allocateInfo.memoryTypeIndex = memoryTypeIndex;
-			VkNoteAllocationSite(kAllocDescriptorHeap, allocateInfo.allocationSize);
-			VkResult result = VkAllocateDeviceMemory(impl, &allocateInfo, &heap.memory);
+			VkResult result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, HeapType::HostVisibleDeviceLocal, kAllocDescriptorHeap,
+				samplerHeap ? "sampler descriptor heap" : "resource descriptor heap", &heap.memory);
 			if (result == VK_SUCCESS) {
 				result = VkBindBufferMemorySynchronized(impl, heap.buffer, heap.memory, 0);
 			}
@@ -17494,7 +17809,7 @@ namespace rhi {
 					RHI_FAIL(Result::Unsupported);
 				}
 			}
-			heap.imageViewSlots.resize(desc.capacity);
+			heap.imageViewSlots = VulkanImageViewSlots(desc.capacity);
 
 			if (VkUniversalLayoutModel(impl) && (desc.type == DescriptorHeapType::CbvSrvUav || desc.type == DescriptorHeapType::Sampler)) {
 				if (const Result result = VkCreateBufferModelHeapBacking(impl, heap); result != Result::Ok) {
@@ -17551,8 +17866,8 @@ namespace rhi {
 				allocateInfo.allocationSize = memoryRequirements.size;
 				allocateInfo.memoryTypeIndex = memoryTypeIndex;
 
-				VkNoteAllocationSite(kAllocDescriptorHeap, allocateInfo.allocationSize);
-				const VkResult allocateResult = VkAllocateDeviceMemory(impl, &allocateInfo, &heap.memory);
+				const VkResult allocateResult = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, HeapType::HostVisibleDeviceLocal, kAllocDescriptorHeap,
+					desc.type == DescriptorHeapType::Sampler ? "sampler descriptor heap" : "resource descriptor heap", &heap.memory);
 				if (allocateResult != VK_SUCCESS) {
 					vkDestroyBuffer(impl->device, heap.buffer, nullptr);
 					out.Reset();
@@ -17582,13 +17897,7 @@ namespace rhi {
 				heap.deviceAddress = vkGetBufferDeviceAddress(impl->device, &addressInfo);
 			}
 
-			const DescriptorHeapHandle handle = impl->descriptorHeaps.alloc(heap);
-			// A host-memory heap's descriptors were copied with it: point at the registry's copy.
-			if (!heap.hostDescriptors.empty()) {
-				if (VulkanDescriptorHeap* stored = VkDescriptorHeapState(impl, handle)) {
-					stored->mappedData = stored->hostDescriptors.data();
-				}
-			}
+			const DescriptorHeapHandle handle = impl->descriptorHeaps.alloc(std::move(heap));
 			if (desc.shaderVisible && desc.type == DescriptorHeapType::CbvSrvUav) {
 				const VulkanDescriptorHeap* stored = VkDescriptorHeapState(impl, handle);
 				spdlog::info("Vulkan CreateDescriptorHeap: shader-visible resource heap '{}': {} descriptors, bytes [0x{:x}, 0x{:x})",
@@ -17613,9 +17922,7 @@ namespace rhi {
 				return;
 			}
 
-			for (VulkanImageViewSlot& slot : heap->imageViewSlots) {
-				VkResetDescriptorSlot(impl, slot);
-			}
+			heap->imageViewSlots.ForEachExisting([impl](VulkanImageViewSlot& slot) { VkResetDescriptorSlot(impl, slot); });
 			if (impl->viewRefs.ready) {
 				std::unique_lock write(impl->viewRefs.lock);
 				if (VkSameHeap(impl->viewRefs.heap, handle))
@@ -18358,6 +18665,7 @@ namespace rhi {
 
 			if (allocatorState->pool != VK_NULL_HANDLE && impl->device != VK_NULL_HANDLE) {
 				VkNotePoolSite(allocatorState->pool, false);
+				VkNoteDriverEvent("vkDestroyCommandPool", VK_OBJECT_TYPE_COMMAND_POOL, reinterpret_cast<uint64_t>(allocatorState->pool));
 				vkDestroyCommandPool(impl->device, allocatorState->pool, nullptr);
 				NoteCommandPools(-1);
 				CountDriverCall(g_driverCalls.commandPoolsDestroyed);
@@ -18486,7 +18794,7 @@ namespace rhi {
 			}
 
 			VkDeviceMemory memory = VK_NULL_HANDLE;
-			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocBuffer, desc.debugName, &memory);
+			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocBuffer, desc.debugName, &memory, &desc);
 			if (result != VK_SUCCESS) {
 				vkDestroyBuffer(impl->device, buffer, nullptr);
 				out.Reset();
@@ -18585,6 +18893,7 @@ namespace rhi {
 			VkImage image = VK_NULL_HANDLE;
 			VkResult result = vkCreateImage(impl->device, &createInfo, nullptr, &image);
 			if (result != VK_SUCCESS) {
+				if (VkOutOfMemory(result)) VkWarnRefused(impl, "vkCreateImage", result, &desc, desc.debugName, 0, 0, UINT32_MAX);
 				out.Reset();
 				return ToRHI(result);
 			}
@@ -18604,7 +18913,7 @@ namespace rhi {
 			allocateInfo.memoryTypeIndex = memoryTypeIndex;
 
 			VkDeviceMemory memory = VK_NULL_HANDLE;
-			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocTexture, desc.debugName, &memory);
+			result = VkAllocateCommittedMemory(impl, allocateInfo, memoryRequirements.memoryTypeBits, desc.heapType, kAllocTexture, desc.debugName, &memory, &desc);
 			if (result != VK_SUCCESS) {
 				vkDestroyImage(impl->device, image, nullptr);
 				out.Reset();
@@ -18613,6 +18922,8 @@ namespace rhi {
 
 			result = VkBindImageMemorySynchronized(impl, image, memory, 0);
 			if (result != VK_SUCCESS) {
+				if (VkOutOfMemory(result))
+					VkWarnRefused(impl, "vkBindImageMemory", result, &desc, desc.debugName, memoryRequirements.size, memoryRequirements.memoryTypeBits, allocateInfo.memoryTypeIndex);
 				VkFreeDeviceMemory(impl->device, memory);
 				vkDestroyImage(impl->device, image, nullptr);
 				out.Reset();
@@ -18699,7 +19010,7 @@ namespace rhi {
 			TimelineHandle handle{};
 			{
 				const std::lock_guard lock(impl->timelinesMutex);
-				handle = impl->timelines.alloc(VulkanTimeline{ semaphore, initialValue });
+				handle = impl->timelines.alloc(VulkanTimeline{ semaphore, initialValue, initialValue });
 			}
 			std::scoped_lock memoryLifetimeLock(impl->deviceMemoryMutex);
 			Timeline timeline{ handle };
@@ -18811,6 +19122,10 @@ namespace rhi {
 				RHI_FAIL(Result::InvalidArgument);
 			}
 
+			if (desc.memory == HeapType::SystemMemory && VkTestNoSystemMemory()) {
+				out.Reset();
+				return Result::OutOfMemory;
+			}
 			// A heap has no resource yet to ask for its memory types, so one in system memory is told them.
 			uint32_t memoryTypeBits = 0;
 			for (uint32_t index = 0; index < impl->memoryProperties.memoryTypeCount; ++index) {
@@ -18836,6 +19151,9 @@ namespace rhi {
 			VkNoteAllocationSite(kAllocHeap, allocateInfo.allocationSize, desc.debugName);
 			const VkResult result = VkAllocateDeviceMemory(impl, &allocateInfo, &memory);
 			if (result != VK_SUCCESS) {
+				// The allocator tries smaller blocks and then system memory when video memory refuses; system memory is the end.
+				if (VkOutOfMemory(result) && VkMemoryKind(impl->memoryProperties, memoryTypeIndex) == 2u)
+					VkWarnRefused(impl, "vkAllocateMemory", result, nullptr, desc.debugName, desc.sizeBytes, memoryTypeBits, memoryTypeIndex);
 				out.Reset();
 				return ToRHI(result);
 			}
@@ -19433,6 +19751,26 @@ namespace rhi {
 			return { written, offset - range.baseOffset };
 		}
 
+		// The memory an image of this description needs. Asked without an image where the device can: NVIDIA's driver leaves GPU work
+		// behind in vkCreateImage, which it sends with a later submission. An image destroyed before then does not take that work back,
+		// and once Windows asks for memory the driver may have freed what the work writes to, which loses the device.
+		static VkResult VkImageMemoryNeeds(VulkanDevice* impl, const VkImageCreateInfo& createInfo, VkMemoryRequirements& requirements) noexcept {
+			if (impl->maintenance4Enabled) {
+				VkDeviceImageMemoryRequirements query{ VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS };
+				query.pCreateInfo = &createInfo;
+				VkMemoryRequirements2 answer{ VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+				vkGetDeviceImageMemoryRequirements(impl->device, &query, &answer);
+				requirements = answer.memoryRequirements;
+				return VK_SUCCESS;
+			}
+			VkImage image = VK_NULL_HANDLE;
+			const VkResult result = vkCreateImage(impl->device, &createInfo, nullptr, &image);
+			if (result != VK_SUCCESS) return result;
+			vkGetImageMemoryRequirements(impl->device, image, &requirements);
+			vkDestroyImage(impl->device, image, nullptr);
+			return VK_SUCCESS;
+		}
+
 		static Result VkResourceAllocationInfo(const Device* device, const ResourceDesc* resources, uint32_t resourceCount, ResourceAllocationInfo* outInfos) noexcept {
 			auto* impl = device ? static_cast<VulkanDevice*>(device->impl) : nullptr;
 			if (!impl || !resources || resourceCount == 0 || !outInfos) {
@@ -19489,13 +19827,9 @@ namespace rhi {
 					createInfo.usage = VkImageUsageForDesc(desc, format);
 					createInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 					createInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-					VkImage image = VK_NULL_HANDLE;
-					VkResult result = vkCreateImage(impl->device, &createInfo, nullptr, &image);
-					if (result != VK_SUCCESS) {
+					if (const VkResult result = VkImageMemoryNeeds(impl, createInfo, requirements); result != VK_SUCCESS) {
 						return ToRHI(result);
 					}
-					vkGetImageMemoryRequirements(impl->device, image, &requirements);
-					vkDestroyImage(impl->device, image, nullptr);
 					// A buffer and an image in one heap may not share a page of bufferImageGranularity bytes. Images take whole pages,
 					// so whatever a caller places next to one keeps off them.
 					const VkDeviceSize granularity = (std::max<VkDeviceSize>)(impl->physicalDeviceProperties.limits.bufferImageGranularity, 1);
@@ -19741,9 +20075,7 @@ namespace rhi {
 				continue;
 			}
 
-			for (VulkanImageViewSlot& descriptorSlot : slot.obj.imageViewSlots) {
-				VkResetDescriptorSlot(this, descriptorSlot);
-			}
+			slot.obj.imageViewSlots.ForEachExisting([this](VulkanImageViewSlot& descriptorSlot) { VkResetDescriptorSlot(this, descriptorSlot); });
 			VkDestroyDescriptorHeapBacking(this, slot.obj);
 			slot.obj = VulkanDescriptorHeap{};
 			slot.alive = false;
@@ -20434,6 +20766,7 @@ namespace rhi {
 		impl->partitionedAccelerationStructureFeatures.pNext = nullptr;
 #endif
 		impl->bufferDeviceAddressEnabled = e.vulkan12.bufferDeviceAddress == VK_TRUE;
+		impl->maintenance4Enabled = e.vulkan13.maintenance4 == VK_TRUE && vkGetDeviceImageMemoryRequirements;
 		impl->bufferDeviceAddressCaptureReplayEnabled = e.vulkan12.bufferDeviceAddressCaptureReplay == VK_TRUE;
 		impl->timelineSemaphoreEnabled = e.vulkan12.timelineSemaphore == VK_TRUE;
 		impl->externalMemoryWin32Enabled = e.externalMemoryWin32;
@@ -21688,16 +22021,16 @@ namespace rhi {
 				(family.queueFlags & VK_QUEUE_TRANSFER_BIT) ? ", transfer" : "",
 				static_cast<uint32_t>(family.queueFlags));
 		}
-#if BASICRHI_ENABLE_STREAMLINE
-		if (streamlineInitialized && ci.streamlineHost)
-			VkMergeHostRequirements(*ci.streamlineHost, physicalDevice);
-#endif
 		// BASICRHI_VK_SPARE_COPY_QUEUE tests the kept copy queue (DeviceCreateInfo::vulkanSpareSingleCopyQueue) on any device.
 		// 1: queue 0 of a larger transfer family is kept too. compute: the device is taken to have no transfer-only family. compute1:
-		// and one queue in each of the graphics and compute families.
+		// and one queue in each of the graphics and compute families. single: the device is taken to have one queue in all.
 		const char* const spareCopyQueueTest = std::getenv("BASICRHI_VK_SPARE_COPY_QUEUE");
 		if (ci.vulkanSpareSingleCopyQueue && spareCopyQueueTest) {
 			const bool oneComputeQueue = std::strcmp(spareCopyQueueTest, "compute1") == 0;
+			if (std::strcmp(spareCopyQueueTest, "single") == 0) {
+				selectedQueueFamilies.fill(selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Graphics)]);
+				queueFamilyProperties[selectedQueueFamilies[0]].queueCount = 1;
+			}
 			if (oneComputeQueue || std::strcmp(spareCopyQueueTest, "compute") == 0)
 				selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Copy)] = selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Graphics)];
 			if (oneComputeQueue) {
@@ -21726,6 +22059,15 @@ namespace rhi {
 				++rhiPrimaryQueueCounts[familyIndex];
 			}
 		}
+
+#if BASICRHI_ENABLE_STREAMLINE
+		if (streamlineInitialized && ci.streamlineHost) {
+			const uint32_t graphicsFamily = selectedQueueFamilies[static_cast<uint32_t>(QueueKind::Graphics)];
+			const uint32_t graphicsQueues = queueFamilyProperties[graphicsFamily].queueCount;
+			VkMergeHostRequirements(*ci.streamlineHost, physicalDevice,
+				graphicsQueues - (std::min)(graphicsQueues, (std::max)(1u, rhiPrimaryQueueCounts[graphicsFamily])));
+		}
+#endif
 
 		// Native optical flow for DLSS-G (Streamline's manual hooking guide, 5.2.1): the first queue of the first optical flow
 		// family, which must be none of BasicRHI's own families. Without it DLSS-G runs its optical flow through CUDA interop.
@@ -22058,6 +22400,7 @@ namespace rhi {
 			enabledVulkan13Features.shaderDemoteToHelperInvocation = VK_TRUE;
 		}
 		enabledVulkan13Features.subgroupSizeControl = supportedVulkan13Features.subgroupSizeControl;
+		enabledVulkan13Features.maintenance4 = supportedVulkan13Features.maintenance4;
 		// Pipelines made from module identifiers fail instead of compiling when the pipeline cache lacks them.
 		enabledVulkan13Features.pipelineCreationCacheControl = supportedVulkan13Features.pipelineCreationCacheControl;
 		if (supportedVulkan12Features.timelineSemaphore == VK_TRUE) {
@@ -22459,13 +22802,70 @@ namespace rhi {
 				enabledShaderModuleIdentifierFeatures.shaderModuleIdentifier = VK_TRUE;
 			}
 		}
+		// What machine-learning upscalers and frame generation a host runs on this device compute with (FidelityFX's FSR 4, as AMD's
+		// own sample makes its device): small integers and floats in shaders and buffers, and cooperative matrices.
+		VkPhysicalDeviceVulkan11Features enabledVulkan11Features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+		{
+			VkPhysicalDeviceVulkan11Features supported{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+			VkPhysicalDeviceFeatures2 query{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+			query.pNext = &supported;
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+			enabledVulkan11Features.storageBuffer16BitAccess = supported.storageBuffer16BitAccess;
+			enabledVulkan11Features.uniformAndStorageBuffer16BitAccess = supported.uniformAndStorageBuffer16BitAccess;
+			enabledVulkan11Features.variablePointersStorageBuffer = supported.variablePointersStorageBuffer;
+			enabledVulkan11Features.variablePointers = supported.variablePointers;
+		}
+		enabledVulkan12Features.shaderInt8 = supportedVulkan12Features.shaderInt8;
+		enabledVulkan12Features.storageBuffer8BitAccess = supportedVulkan12Features.storageBuffer8BitAccess;
+		enabledVulkan12Features.uniformAndStorageBuffer8BitAccess = supportedVulkan12Features.uniformAndStorageBuffer8BitAccess;
+		enabledVulkan12Features.vulkanMemoryModel = supportedVulkan12Features.vulkanMemoryModel;
+		enabledVulkan12Features.vulkanMemoryModelDeviceScope = supportedVulkan12Features.vulkanMemoryModelDeviceScope;
+		enabledVulkan13Features.computeFullSubgroups = supportedVulkan13Features.computeFullSubgroups;
+		enabledVulkan13Features.shaderIntegerDotProduct = supportedVulkan13Features.shaderIntegerDotProduct;
+		VkPhysicalDeviceCooperativeMatrixFeaturesKHR enabledCooperativeMatrixFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+		if (enabledVulkan12Features.vulkanMemoryModel == VK_TRUE && VkHasDeviceExtension(physicalDevice, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+			VkPhysicalDeviceCooperativeMatrixFeaturesKHR supported{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+			VkPhysicalDeviceFeatures2 query{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+			query.pNext = &supported;
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+			if (supported.cooperativeMatrix == VK_TRUE) {
+				appendUniqueName(enabledDeviceExtensions, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+				enabledCooperativeMatrixFeatures.cooperativeMatrix = VK_TRUE;
+			}
+		}
+#if defined(VK_EXT_shader_float8)
+		VkPhysicalDeviceShaderFloat8FeaturesEXT enabledShaderFloat8Features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT };
+		if (VkHasDeviceExtension(physicalDevice, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+			VkPhysicalDeviceShaderFloat8FeaturesEXT supported{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT };
+			VkPhysicalDeviceFeatures2 query{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+			query.pNext = &supported;
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+			if (supported.shaderFloat8 == VK_TRUE) {
+				appendUniqueName(enabledDeviceExtensions, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+				enabledShaderFloat8Features.shaderFloat8 = VK_TRUE;
+				enabledShaderFloat8Features.shaderFloat8CooperativeMatrix =
+					enabledCooperativeMatrixFeatures.cooperativeMatrix == VK_TRUE ? supported.shaderFloat8CooperativeMatrix : VK_FALSE;
+			}
+		}
+#endif
 
 		VkDeviceCreateInfo deviceCreateInfo{};
 		deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 		deviceCreateInfo.queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size());
 		deviceCreateInfo.pQueueCreateInfos = queueCreateInfos.data();
 		deviceCreateInfo.pEnabledFeatures = &supportedFeatures;
-		deviceCreateInfo.pNext = &enabledVulkan12Features;
+		enabledVulkan11Features.pNext = &enabledVulkan12Features;
+		deviceCreateInfo.pNext = &enabledVulkan11Features;
+		if (enabledCooperativeMatrixFeatures.cooperativeMatrix == VK_TRUE) {
+			enabledCooperativeMatrixFeatures.pNext = const_cast<void*>(deviceCreateInfo.pNext);
+			deviceCreateInfo.pNext = &enabledCooperativeMatrixFeatures;
+		}
+#if defined(VK_EXT_shader_float8)
+		if (enabledShaderFloat8Features.shaderFloat8 == VK_TRUE) {
+			enabledShaderFloat8Features.pNext = const_cast<void*>(deviceCreateInfo.pNext);
+			deviceCreateInfo.pNext = &enabledShaderFloat8Features;
+		}
+#endif
 		if (enabledPipelineBinaryFeatures.pipelineBinaries == VK_TRUE) {
 			enabledMaintenance5Features.pNext = const_cast<void*>(deviceCreateInfo.pNext);
 			enabledPipelineBinaryFeatures.pNext = &enabledMaintenance5Features;
@@ -22811,6 +23211,19 @@ namespace rhi {
 					selectedComputeFamily);
 			}
 		}
+		// One queue in all (Apple's GPUs under KosmicKrisp): CreateQueue(Copy) gives a second queue of ours on the same VkQueue, and
+		// BasicRHI orders what the two submit (VulkanQueueLock::ordered).
+		if (ci.vulkanSpareSingleCopyQueue && selectedCopyFamily == selectedGraphicsFamily && selectedComputeFamily == selectedGraphicsFamily &&
+			impl->queueFamilyNextQueueIndex[selectedGraphicsFamily] >= requestedQueueCounts[selectedGraphicsFamily] && impl->compHandle.index == impl->gfxHandle.index) {
+			const VulkanQueueState* graphics = impl->queues.get(impl->gfxHandle);
+			VulkanQueueState spare = VkMakeQueueState(impl.get(), graphics->queue, graphics->familyIndex, graphics->queueIndex);
+			spare.spare = true;
+			spare.lock->ordered = true;
+			impl->orderedQueue = spare.lock;
+			impl->spareQueues.push_back(spare);
+			spdlog::info("CreateVulkanDevice: the device has one queue: CreateQueue(Copy) shares it, and a batch waits on the CPU until the signals it "
+						 "waits for were submitted");
+		}
 		for (uint32_t familyIndex = 0; familyIndex < impl->queueFamilyNextQueueIndex.size(); ++familyIndex) {
 			const uint32_t requestedQueueCount = familyIndex < requestedQueueCounts.size() ? requestedQueueCounts[familyIndex] : 0u;
 			if (requestedQueueCount > 0 && impl->queueFamilyNextQueueIndex[familyIndex] > requestedQueueCount) {
@@ -22991,6 +23404,9 @@ namespace rhi {
 						break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
 						e.vulkan13.dynamicRendering |= reinterpret_cast<const VkPhysicalDeviceDynamicRenderingFeatures*>(node)->dynamicRendering;
+						break;
+					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES:
+						e.vulkan13.maintenance4 |= reinterpret_cast<const VkPhysicalDeviceMaintenance4Features*>(node)->maintenance4;
 						break;
 					case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES:
 						e.vulkan13.pipelineCreationCacheControl |= reinterpret_cast<const VkPhysicalDevicePipelineCreationCacheControlFeatures*>(node)->pipelineCreationCacheControl;
@@ -23313,6 +23729,26 @@ namespace rhi {
 			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return false;
 			const auto* impl = static_cast<const VulkanDevice*>(device.impl);
 			return VkDescriptorSetsModel(impl) && impl->descriptorSets.boundUniforms;
+		}
+
+		bool SupportsMutableDescriptors(Device device) noexcept {
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return false;
+			const VkPhysicalDevice physicalDevice = static_cast<const VulkanDevice*>(device.impl)->physicalDevice;
+			// A structure of an extension the device lacks must not be chained into the query.
+			if (!VkHasDeviceExtension(physicalDevice, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)) return false;
+			VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutableDescriptors{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT };
+			VkPhysicalDeviceFeatures2 features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mutableDescriptors };
+			vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
+			return mutableDescriptors.mutableDescriptorType == VK_TRUE;
+		}
+
+		bool StreamlineLacksQueues([[maybe_unused]] Device device, [[maybe_unused]] uint32_t feature) noexcept {
+#if BASICRHI_ENABLE_STREAMLINE
+			if (!device || rhi::memcheck::BackendDeviceVTable(device.vt) != &g_vkdevvt || !device.impl) return false;
+			return std::find(g_vkSlFeaturesLackingQueues.begin(), g_vkSlFeaturesLackingQueues.end(), feature) != g_vkSlFeaturesLackingQueues.end();
+#else
+			return false;
+#endif
 		}
 
 		uint32_t QueryMemoryHeapBudgets(Device device, MemoryHeapBudget* out, uint32_t capacity) noexcept {
@@ -23658,14 +24094,11 @@ namespace rhi {
 			createInfo.usage = query.usage;
 			createInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			createInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-			VkImage image = VK_NULL_HANDLE;
-			if (vkCreateImage(impl->device, &createInfo, nullptr, &image) == VK_SUCCESS) {
-				VkMemoryRequirements requirements{};
-				vkGetImageMemoryRequirements(impl->device, image, &requirements);
+			VkMemoryRequirements requirements{};
+			if (VkImageMemoryNeeds(impl, createInfo, requirements) == VK_SUCCESS) {
 				support.allocationSize = requirements.size;
 				support.alignment = requirements.alignment;
 				support.memoryTypeBits = requirements.memoryTypeBits;
-				vkDestroyImage(impl->device, image, nullptr);
 			}
 #else
 			(void)device; (void)desc; (void)handleType;
@@ -24123,7 +24556,7 @@ namespace rhi {
 			if (!queueState || queueState->queue == VK_NULL_HANDLE) return Result::InvalidArgument;
 			const VkQueue vkQueue = queueState->queue;
 			// As q_submit: the queue's lock orders the queue.
-			const std::lock_guard submitLock(queueState->lock->mutex);
+			const auto submitLock = VkLockQueueInOrder(impl, *queueState, queue.GetQueueHandle(), nullptr);
 			const VulkanDevice::SubmissionHooks* hooks = impl->submissionHooks.load(std::memory_order_acquire);
 			if (hooks && hooks->submit) return Result::Unsupported;  // The host orders its own stream.
 			std::vector<VkSemaphore> waitSemaphores;
@@ -24217,6 +24650,5 @@ namespace rhi {
 
 namespace rhi::vulkan {
 	void set_pipeline_statistics_label(const char* label) noexcept { t_pipelineStatisticsLabel = label; }
-	void set_pipeline_cache_data_sink(std::vector<std::byte>* data) noexcept { t_pipelineCacheDataSink = data; }
 }
 
